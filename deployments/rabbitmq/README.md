@@ -115,7 +115,11 @@ writes, not handler throughput. Use the cache (or MySQL) before any storm test.
   this shared host. One filter takes ~3 s and CONNECT-only ~2 s. QoS 0 does not
   help (bindings are still registered) and old queue deletion is not the driver.
   Fewer, wider filters and reconnect jitter are the useful levers.
+- **MySQL was probed locally** (single node, MySQL 8.0.23): see
+  [mysql-comparison.md](mysql-comparison.md). It stayed stable with the auth
+  cache and still failed without it, with a different error (MySQL read
+  timeout → auth denial).
 - **Not tested here:** RabbitMQ cluster, TLS/mTLS, proxy protocol, quorum
-  queues, two Tio instances competing on the durable queues, real MySQL.
+  queues, two Tio instances competing on the durable queues.
 - Docker Desktop's port forwarding adds its own connection limits; run the
   load generator in the broker's network namespace for meaningful numbers.
