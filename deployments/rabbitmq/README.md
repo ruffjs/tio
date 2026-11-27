@@ -82,10 +82,13 @@ With `rabbitmq_auth_backend_cache` enabled (`cache_ttl = 60000`):
 | 2 | 5,000 | 0 | 10.9 s | 10.6 s | 10.8 s | 10.9 s |
 | 3 | 5,000 | 0 | 13.7 s | 13.2 s | 13.7 s | 13.7 s |
 
-Scaling of the reconnect gate (one round, same shape): 500 devices 0.5 s;
-2,500 devices 3.5 s; 5,000 devices 9 s. The flat p50/p99 within one round shows
-a broker-side gate (deleting the previous clean-session queues and their
-bindings) rather than per-client latency.
+Scaling of the reconnect cost (one round, same shape): 500 devices 0.5 s;
+2,500 devices 3.5 s; 5,000 devices 9 s. A follow-up experiment
+([reconnect-window-investigation.md](reconnect-window-investigation.md)) shows
+the dominant cost is the broker processing 5,000 simultaneous CONNECTs plus six
+SUBSCRIBE bindings each, not clean-session queue deletion. Queue deletion adds
+at most ~1–3 s and is inside run-to-run noise on this host. CONNECT-only takes
+~2 s; one filter ~3 s; six filters ~6–10 s.
 
 Without the auth cache the same run was not stable: 6 / 20 / 224 reconnect
 failures in rounds 1–3, with 35–54 s wall times and `bad user name or password`
@@ -107,9 +110,11 @@ writes, not handler throughput. Use the cache (or MySQL) before any storm test.
   Management API snapshot every `reconcileIntervalSeconds`. On broker loss all
   devices are marked offline after `reconcileFailureLimit` failed snapshots.
   `presenceGraceSeconds` prevents reconnect flapping.
-- **Clean-session churn is the cost centre.** RabbitMQ deletes one queue and
-  six bindings per device; 5,000 devices reconnecting take ~9 s. QoS 0
-  subscriptions avoid the queue process but Tio needs QoS 1 for downlinks.
+- **Mass reconnect is CPU-bound in the broker.** 5,000 simultaneous CONNECTs
+  with six QoS 1 filters each take roughly 6–10 s of broker CPU (3–5 cores) on
+  this shared host. One filter takes ~3 s and CONNECT-only ~2 s. QoS 0 does not
+  help (bindings are still registered) and old queue deletion is not the driver.
+  Fewer, wider filters and reconnect jitter are the useful levers.
 - **Not tested here:** RabbitMQ cluster, TLS/mTLS, proxy protocol, quorum
   queues, two Tio instances competing on the durable queues, real MySQL.
 - Docker Desktop's port forwarding adds its own connection limits; run the
