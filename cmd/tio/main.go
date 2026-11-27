@@ -24,6 +24,7 @@ import (
 	"ruff.io/tio/broker"
 	"ruff.io/tio/connector"
 	natsConn "ruff.io/tio/connector/nats"
+	rabbitmqConn "ruff.io/tio/connector/rabbitmq"
 
 	restfulspec "github.com/emicklei/go-restful-openapi/v2"
 	"github.com/emicklei/go-restful/v3"
@@ -120,50 +121,88 @@ func main() {
 		log.Fatalf("Create codec error: %v", err)
 	}
 
-	natsConnector, err := natsConn.NewConnector(cfg.Connector.Nats, deviceCodec, cfg.Protocol.Mode)
-	if err != nil {
-		log.Fatalf("Create NATS connector error: %v", err)
+	var (
+		conn            connector.Connector
+		natsConnector   *natsConn.Connector
+		rabbitConnector *rabbitmqConn.Connector
+		closeAll        func(string) error
+		shutdown        func() error
+		superUsers      []config.UserPassword
+	)
+	switch cfg.Connector.Typ {
+	case config.ConnectorNats:
+		c, err := natsConn.NewConnector(cfg.Connector.Nats, deviceCodec, cfg.Protocol.Mode)
+		if err != nil {
+			log.Fatalf("Create NATS connector error: %v", err)
+		}
+		natsConnector, conn = c, c
+		closeAll, shutdown = c.CloseAll, c.Shutdown
+		superUsers = cfg.Connector.Nats.SuperUsers
+	case config.ConnectorRabbitMQ:
+		c, err := rabbitmqConn.NewConnector(cfg.Connector.RabbitMQ, deviceCodec, cfg.Protocol.Mode)
+		if err != nil {
+			log.Fatalf("Create RabbitMQ connector error: %v", err)
+		}
+		rabbitConnector, conn = c, c
+		closeAll, shutdown = c.CloseAll, c.Shutdown
+		superUsers = cfg.Connector.RabbitMQ.SuperUsers
+	default:
+		log.Fatalf("Unknown connector type: %v", cfg.Connector.Typ)
 	}
-	var conn connector.Connector = natsConnector
 
-	shadowSvc := shadowWire.InitSvc(dbConn, natsConnector, cfg.Shadow)
-	thingSvc := thingWire.InitSvc(ctx, dbConn, shadowSvc, natsConnector)
+	shadowSvc := shadowWire.InitSvc(dbConn, conn, cfg.Shadow)
+	thingSvc := thingWire.InitSvc(ctx, dbConn, shadowSvc, conn)
 
 	provisionSvc := thing.NewProvision(thingSvc, cfg.ProvisionSecret)
 	if cfg.ProvisionSecret == "" {
 		provisionSvc = nil
 	}
-	authzFn := auth.AuthzMqttClient(ctx, cfg.Connector.Nats.SuperUsers, thingSvc, provisionSvc,
+	authzFn := auth.AuthzMqttClient(ctx, superUsers, thingSvc, provisionSvc,
 		cfg.Auth.AllowPasswordBootstrap)
-
-	if err := natsConnector.ConfigureAuth(authzFn, thingSvc); err != nil {
-		log.Fatalf("Configure NATS auth error: %v", err)
-	}
-	natsConnector.OnLocalPresence(func(ci connector.ClientInfo) {
+	presenceHandler := func(ci connector.ClientInfo) {
 		go shadowSvc.HandleLocalPresence(ctx, ci)
-	})
-	if err := natsConnector.Start(ctx); err != nil {
-		log.Fatalf("NATS connector start error: %v", err)
 	}
-	brokerMonitor := broker.New(natsConnector.Server().Server(), natsConnector.JetStream(), broker.Options{
-		ServerDefaultMaxConsumers: cfg.Connector.Nats.Server.JetStreamDefaultMaxConsumers,
-	})
-	brokerMonitor.Start(ctx)
-	if cfg.Connector.NatsConfigFile != "" {
-		slog.Info("NATS configuration", "file", cfg.Connector.NatsConfigFile)
-	} else {
-		slog.Info("NATS configuration", "source", "embedded defaults")
+
+	var brokerMonitor api.BrokerMonitor
+	switch {
+	case natsConnector != nil:
+		if err := natsConnector.ConfigureAuth(authzFn, thingSvc); err != nil {
+			log.Fatalf("Configure NATS auth error: %v", err)
+		}
+		natsConnector.OnLocalPresence(presenceHandler)
+		if err := natsConnector.Start(ctx); err != nil {
+			log.Fatalf("NATS connector start error: %v", err)
+		}
+		bm := broker.New(natsConnector.Server().Server(), natsConnector.JetStream(), broker.Options{
+			ServerDefaultMaxConsumers: cfg.Connector.Nats.Server.JetStreamDefaultMaxConsumers,
+		})
+		bm.Start(ctx)
+		brokerMonitor = bm
+		if cfg.Connector.NatsConfigFile != "" {
+			slog.Info("NATS configuration", "file", cfg.Connector.NatsConfigFile)
+		} else {
+			slog.Info("NATS configuration", "source", "embedded defaults")
+		}
+	case rabbitConnector != nil:
+		if err := rabbitConnector.ConfigureAuth(authzFn, auth.TopicAcl(thingSvc, superUsers, cfg.Protocol.Mode)); err != nil {
+			log.Fatalf("Configure RabbitMQ auth error: %v", err)
+		}
+		rabbitConnector.OnLocalPresence(presenceHandler)
+		startRabbitMQAuthSvr(ctx, cfg.Connector.RabbitMQ, rabbitConnector.AuthHandler())
+		if err := rabbitConnector.Start(ctx); err != nil {
+			log.Fatalf("RabbitMQ connector start error: %v", err)
+		}
 	}
 	defer func() {
-		if err := natsConnector.Shutdown(); err != nil {
-			slog.Error("NATS connector shutdown error", "error", err)
+		if err := shutdown(); err != nil {
+			slog.Error("Connector shutdown error", "error", err)
 		}
 	}()
 
 	shadowSvc.Init(ctx)
 
 	ruleMgr := rule.NewRuleMgr()
-	ruleMgr.Boot(ctx, shadowSvc, natsConnector)
+	ruleMgr.Boot(ctx, shadowSvc, conn)
 
 	var methodHandler shadow.MethodHandler
 	profiles := thing.DeviceProfiles{Service: thingSvc, DefaultCodec: cfg.Protocol.DefaultEncoding, Mode: cfg.Protocol.Mode}
@@ -220,7 +259,7 @@ func main() {
 	metricsWs := metrics.Service()
 
 	httpCon.Add(thingWs)
-	httpCon.Add(api.MQTTBrokerService(natsConnector.CloseAll, thingSvc, brokerMonitor).Filter(api.LoggingMiddleware).Filter(azf))
+	httpCon.Add(api.MQTTBrokerService(closeAll, thingSvc, brokerMonitor).Filter(api.LoggingMiddleware).Filter(azf))
 	httpCon.Add(cfgWs)
 	httpCon.Add(ruleWs)
 	httpCon.Add(metricsWs)
@@ -321,4 +360,28 @@ func signalHandler(ctx context.Context) error {
 	case <-ctx.Done():
 		return nil
 	}
+}
+
+func startRabbitMQAuthSvr(ctx context.Context, cfg config.RabbitMQConfig, h *rabbitmqConn.AuthHandler) {
+	addr := cfg.AuthListen
+	if addr == "" {
+		addr = ":18080"
+	}
+	prefix := cfg.AuthPathPrefix
+	if prefix == "" {
+		prefix = "/auth"
+	}
+	mux := http.NewServeMux()
+	h.Register(mux, prefix)
+	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		slog.Info("RabbitMQ auth listening", "addr", addr, "prefix", prefix)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			slog.Error("RabbitMQ auth server error", "error", err)
+		}
+	}()
+	go func() {
+		<-ctx.Done()
+		_ = srv.Close()
+	}()
 }

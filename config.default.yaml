@@ -45,7 +45,8 @@ protocol:
   mode: legacy
 
 connector:
-  # Connector type: "nats" (embedded NATS server with MQTT gateway)
+  # Connector type: "nats" (embedded NATS server with MQTT gateway) or
+  # "rabbitmq" (external RabbitMQ MQTT plugin, see config-rabbitmq.example.yaml)
   type: nats
 
 # Shadow (device state) configuration

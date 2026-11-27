@@ -1,0 +1,24 @@
+services:
+  rabbitmq:
+    image: rabbitmq:4-management
+    container_name: tio-rabbitmq
+    ports:
+      - "1883:1883"     # MQTT
+      - "5672:5672"     # AMQP (Tio server side)
+      - "15672:15672"   # management API
+    environment:
+      RABBITMQ_DEFAULT_USER: tio
+      RABBITMQ_DEFAULT_PASS: tio
+      TIO_AUTH_BASE: http://host.docker.internal:18080/auth
+      # MQTT consumes several Erlang processes and ports per connection.
+      RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: "+P 2000000"
+      ERL_MAX_PORTS: "2000000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./conf/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./conf/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+      - rabbitmq-data:/var/lib/rabbitmq
+
+volumes:
+  rabbitmq-data:

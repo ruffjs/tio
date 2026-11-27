@@ -1,0 +1,116 @@
+# RabbitMQ as Tio's MQTT broker — integration probe
+
+This worktree adds a `rabbitmq` connector to Tio and records what was actually
+verified against RabbitMQ 4.4.1 (MQTT plugin). It is a probe, not a finished
+production connector: TLS, clusters and multi-instance Tio were not exercised.
+
+## What was added
+
+| Path | Purpose |
+| --- | --- |
+| `connector/rabbitmq/` | AMQP pub/sub, MQTT topic ↔ routing-key mapping, presence, Management API client |
+| `connector/rabbitmq/auth.go` | HTTP auth/ACL endpoints RabbitMQ calls |
+| `connector/rabbitmq/presence.go` | `amq.rabbitmq.event` consumer + Management API reconciliation |
+| `connector/rabbitmq/mqtt_publisher.go` | retained publishes (AMQP cannot set the retain flag) |
+| `cmd/mqttload/` | 5,000-client connect/subscribe/reconnect load generator |
+| `deployments/rabbitmq/` | docker-compose, `rabbitmq.conf`, plugins file |
+| `config-rabbitmq.example.yaml` | Tio config example |
+
+Wiring is in `cmd/tio/main.go`: `connector.type: rabbitmq` starts the connector,
+the internal auth HTTP server and the presence loop. The NATS path is unchanged.
+
+## Run it
+
+```bash
+# 1. broker (the auth URLs point at Tio on the host)
+cd deployments/rabbitmq
+docker compose up -d
+
+# 2. Tio
+cp config-rabbitmq.example.yaml config.yaml   # adjust paths/users
+go run ./cmd/tio
+
+# 3. load generator (inside the broker network namespace avoids Docker
+#    Desktop port-forwarding limits)
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /tmp/mqttload ./cmd/mqttload
+docker cp /tmp/mqttload tio-rabbitmq:/tmp/mqttload
+docker exec tio-rabbitmq /tmp/mqttload -n 5000 -rounds 3 -hold 8s -downlink 256
+```
+
+`rabbitmq.conf` maps `auth_http.*_path` to `$(TIO_AUTH_BASE)/user` etc. The
+Tio side listens on `authListen`/`authPathPrefix` from the config.
+
+## Verified behaviour
+
+| Check | Result |
+| --- | --- |
+| Password auth through HTTP backend | pass (wrong password → `deny`, CONNACK 4) |
+| Topic ACL: own topics | pass |
+| Topic ACL: other thing's topic | pass (denied, connection closed) |
+| Topic ACL: global `#` subscription | pass (denied) |
+| Queue ACL (`mqtt-subscription-<id>qos*`) | pass, other IDs denied |
+| Shadow update → accepted reply to device | pass (MQTT → AMQP → Tio → AMQP → MQTT) |
+| Presence connect / disconnect / remote address | pass |
+| Kick device (`DELETE /api/v1/mqttBroker/clients/{id}`) | pass |
+| Tio restart while devices stay connected | presence recovers 100/100 from snapshot |
+| Broker restart | presence drops to 0; subscriptions restore automatically |
+| Device reconnect after broker restart | presence returns 100/100 |
+| Presence at 5,000 devices | 5,000/5,000 connected rows while online, 0 after all disconnect, no update errors |
+| Retained publish | pass, but only through the MQTT publisher |
+| Downlink fan-out (256 sampled devices) | 256/256 |
+
+Observed auth backend traffic per device connection with six QoS 1
+subscriptions: one `user`, one `vhost`, one exchange + one queue `resource`
+check, one `topic` check per filter. RabbitMQ sends form-encoded POST bodies
+including `username`, `password`, `client_id`, `ip`, `routing_key` (dots),
+`resource`, `name` and `permission`.
+
+## Load test
+
+Environment: macOS, 8 CPU, Docker Desktop, RabbitMQ 4.4.1 (management + MQTT +
+event exchange + HTTP auth), Tio with SQLite, 5,000 devices, one MQTT 3.1.1
+connection each with `CleanSession=true` and six QoS 1 subscriptions in one
+SUBSCRIBE. Reconnects use the same client IDs immediately after all connections
+close. Times are connect + all six SUBACKs.
+
+With `rabbitmq_auth_backend_cache` enabled (`cache_ttl = 60000`):
+
+| Round | OK | Failed | Wall | p50 | p95 | p99 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 (128 concurrent) | 5,000 | 0 | 13.1 s | 303 ms | 579 ms | 731 ms |
+| 1 | 5,000 | 0 | 9.7 s | 9.1 s | 9.6 s | 9.7 s |
+| 2 | 5,000 | 0 | 10.9 s | 10.6 s | 10.8 s | 10.9 s |
+| 3 | 5,000 | 0 | 13.7 s | 13.2 s | 13.7 s | 13.7 s |
+
+Scaling of the reconnect gate (one round, same shape): 500 devices 0.5 s;
+2,500 devices 3.5 s; 5,000 devices 9 s. The flat p50/p99 within one round shows
+a broker-side gate (deleting the previous clean-session queues and their
+bindings) rather than per-client latency.
+
+Without the auth cache the same run was not stable: 6 / 20 / 224 reconnect
+failures in rounds 1–3, with 35–54 s wall times and `bad user name or password`
+/ `not Authorized` CONNACKs from auth requests that timed out while Tio was
+writing 5,000 presence rows to SQLite. The HTTP handler alone does ~22k req/s
+at 200 concurrency when idle, so the failure is contention with presence
+writes, not handler throughput. Use the cache (or MySQL) before any storm test.
+
+## Known limits
+
+- **Retained messages are node-local.** A retained publish is visible only on
+  the node that stored it, and wildcard subscriptions never receive retained
+  messages. Keep authoritative state in Tio/MySQL and resync on reconnect.
+- **AMQP cannot set retain.** `PublishRetained` uses a separate MQTT client
+  (`mqttUrl`/`mqttUser`). Without those settings retained publishes fail.
+- **Auth cache staleness.** A disabled device or changed password stays
+  authorized for up to `auth_cache.cache_ttl`.
+- **Presence is eventually consistent.** Live events are repaired by a
+  Management API snapshot every `reconcileIntervalSeconds`. On broker loss all
+  devices are marked offline after `reconcileFailureLimit` failed snapshots.
+  `presenceGraceSeconds` prevents reconnect flapping.
+- **Clean-session churn is the cost centre.** RabbitMQ deletes one queue and
+  six bindings per device; 5,000 devices reconnecting take ~9 s. QoS 0
+  subscriptions avoid the queue process but Tio needs QoS 1 for downlinks.
+- **Not tested here:** RabbitMQ cluster, TLS/mTLS, proxy protocol, quorum
+  queues, two Tio instances competing on the durable queues, real MySQL.
+- Docker Desktop's port forwarding adds its own connection limits; run the
+  load generator in the broker's network namespace for meaningful numbers.

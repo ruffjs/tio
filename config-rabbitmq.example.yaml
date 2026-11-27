@@ -1,0 +1,26 @@
+connector:
+  type: rabbitmq
+  rabbitmq:
+    # Tio's own AMQP connection. The user is an internal RabbitMQ user with
+    # configure/write/read on the vhost; devices never use it.
+    amqpUrl: amqp://tio:tio@127.0.0.1:5672/
+    managementUrl: http://127.0.0.1:15672
+    managementUser: tio
+    managementPassword: tio
+    vhost: /
+    # Retained publishes must go through MQTT; AMQP cannot set the retain flag.
+    mqttUrl: tcp://127.0.0.1:1883
+    mqttUser: tio
+    mqttPassword: tio
+    # Internal auth server RabbitMQ calls for device auth and topic ACL.
+    # Point auth_http.*_path in rabbitmq.conf at <host>:<port><prefix>/...
+    authListen: ":18080"
+    authPathPrefix: /auth
+    # Presence: live connection events plus periodic Management API snapshot.
+    reconcileIntervalSeconds: 10
+    reconcileFailureLimit: 3
+    presenceGraceSeconds: 3
+    publishTimeoutSeconds: 5
+    superUsers:
+      - name: $admin
+        password: change-me

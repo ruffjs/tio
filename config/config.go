@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"time"
 
 	"ruff.io/tio"
 
@@ -42,6 +43,8 @@ const (
 	ConnectorMqttEmbed = "embed"
 	// ConnectorNats NATS connector
 	ConnectorNats = "nats"
+	// ConnectorRabbitMQ RabbitMQ broker with MQTT plugin
+	ConnectorRabbitMQ = "rabbitmq"
 )
 
 type UserPassword struct {
@@ -212,6 +215,47 @@ type Connector struct {
 	Emqx           EmqxAdapterConfig `json:"emqx"`
 	NatsConfigFile string            `json:"natsConfigFile"`
 	Nats           NatsConfig        `json:"nats" mapstructure:"-"`
+	RabbitMQ       RabbitMQConfig    `json:"rabbitmq" mapstructure:"rabbitmq"`
+}
+
+type RabbitMQConfig struct {
+	AMQPURL                  string         `json:"amqpUrl" mapstructure:"amqpUrl"`
+	ManagementURL            string         `json:"managementUrl" mapstructure:"managementUrl"`
+	ManagementUser           string         `json:"managementUser" mapstructure:"managementUser"`
+	ManagementPassword       string         `json:"-" mapstructure:"managementPassword"`
+	VHost                    string         `json:"vhost" mapstructure:"vhost"`
+	MQTTURL                  string         `json:"mqttUrl" mapstructure:"mqttUrl"`
+	MQTTUser                 string         `json:"mqttUser" mapstructure:"mqttUser"`
+	MQTTPassword             string         `json:"-" mapstructure:"mqttPassword"`
+	MQTTClientID             string         `json:"mqttClientId" mapstructure:"mqttClientId"`
+	AuthListen               string         `json:"authListen" mapstructure:"authListen"`
+	AuthPathPrefix           string         `json:"authPathPrefix" mapstructure:"authPathPrefix"`
+	ReconcileIntervalSeconds int            `json:"reconcileIntervalSeconds" mapstructure:"reconcileIntervalSeconds"`
+	ReconcileFailureLimit    int            `json:"reconcileFailureLimit" mapstructure:"reconcileFailureLimit"`
+	PublishTimeoutSeconds    int            `json:"publishTimeoutSeconds" mapstructure:"publishTimeoutSeconds"`
+	PresenceGraceSeconds     int            `json:"presenceGraceSeconds" mapstructure:"presenceGraceSeconds"`
+	SuperUsers               []UserPassword `json:"superUsers" mapstructure:"superUsers"`
+}
+
+func (c RabbitMQConfig) ReconcileEvery() time.Duration {
+	if c.ReconcileIntervalSeconds <= 0 {
+		return 10 * time.Second
+	}
+	return time.Duration(c.ReconcileIntervalSeconds) * time.Second
+}
+
+func (c RabbitMQConfig) PresenceGrace() time.Duration {
+	if c.PresenceGraceSeconds <= 0 {
+		return 3 * time.Second
+	}
+	return time.Duration(c.PresenceGraceSeconds) * time.Second
+}
+
+func (c RabbitMQConfig) PublishTimeout() time.Duration {
+	if c.PublishTimeoutSeconds <= 0 {
+		return 5 * time.Second
+	}
+	return time.Duration(c.PublishTimeoutSeconds) * time.Second
 }
 
 type MqttClientConfig struct {
