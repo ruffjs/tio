@@ -54,7 +54,7 @@ func (m *Management) Connections(ctx context.Context) ([]mgmtConnection, error) 
 	}
 	result := all[:0]
 	for _, c := range all {
-		if c.VHost == m.VHost && strings.HasPrefix(c.Protocol, "MQTT") {
+		if c.VHost == m.VHost && strings.Contains(c.Protocol, "MQTT") {
 			result = append(result, c)
 		}
 	}

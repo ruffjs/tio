@@ -29,6 +29,7 @@ type session struct {
 	Node        string
 	ConnectedAt time.Time
 	SeenAt      time.Time
+	Misses      int
 }
 
 type presenceRecord struct {
@@ -287,7 +288,17 @@ func (p *presence) applySnapshot(conns []mgmtConnection, snapshotStart, now time
 
 	for thingID, rec := range p.records {
 		for name, s := range rec.Sessions {
-			if seen[thingID][name] || s.SeenAt.After(snapshotStart) {
+			if seen[thingID][name] {
+				s.Misses = 0
+				continue
+			}
+			if s.SeenAt.After(snapshotStart) {
+				continue
+			}
+			// The management snapshot lags live connections; require two
+			// consecutive misses before dropping a session seen by events.
+			s.Misses++
+			if s.Misses < 2 {
 				continue
 			}
 			delete(rec.Sessions, name)
@@ -552,7 +563,10 @@ func (c *Connector) emitPresence(events []connector.ClientInfo) {
 			}
 		}
 		if h := c.pres.handler; h != nil {
-			h(ci)
+			// conn_status is keyed by thing ID, not by the MQTT client ID.
+			handlerInfo := ci
+			handlerInfo.ClientId = ci.Username
+			h(handlerInfo)
 		}
 	}
 }

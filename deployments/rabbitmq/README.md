@@ -22,7 +22,8 @@ the internal auth HTTP server and the presence loop. The NATS path is unchanged.
 ## Run it yourself
 
 The compose file starts RabbitMQ 4.4.1 with the MQTT plugin, event exchange,
-HTTP auth backend and auth cache. Ports: 1883 MQTT, 5672 AMQP, 15672 management.
+HTTP auth backend and auth cache. Ports: 1883 MQTT, 5672 AMQP,
+15672 management, 15675 MQTT over WebSocket.
 
 ```bash
 cd deployments/rabbitmq
@@ -93,12 +94,42 @@ cd deployments/rabbitmq && docker compose down
 | Presence at 5,000 devices | 5,000/5,000 connected rows while online, 0 after all disconnect, no update errors |
 | Retained publish | pass, but only through the MQTT publisher |
 | Downlink fan-out (256 sampled devices) | 256/256 |
+| WebSocket connect / subscribe / publish | pass (`ws://host:15675/ws`) |
+| WebSocket wrong password | pass (CONNACK 4) |
+| WebSocket cross-thing subscribe | pass (denied, connection closed) |
+| WebSocket presence and kick | pass (`protocol` is `Web MQTT 3-1-1`) |
 
 Observed auth backend traffic per device connection with six QoS 1
 subscriptions: one `user`, one `vhost`, one exchange + one queue `resource`
 check, one `topic` check per filter. RabbitMQ sends form-encoded POST bodies
 including `username`, `password`, `client_id`, `ip`, `routing_key` (dots),
 `resource`, `name` and `permission`.
+
+## MQTT over WebSocket
+
+The compose file enables `rabbitmq_web_mqtt` on port 15675. Browser clients use
+the same thing ID, password, topic ACL and presence handling as TCP devices:
+
+```text
+ws://<host>:15675/ws
+```
+
+No Tio config change is needed: RabbitMQ delegates Web MQTT authentication and
+authorization to the same HTTP backend as TCP MQTT.
+
+- Browser example: serve `deployments/rabbitmq/` and open
+  `web-mqtt-example.html` (it loads mqtt.js from unpkg):
+  `python3 -m http.server 8080` then <http://localhost:8080/web-mqtt-example.html>.
+- CLI check without a browser:
+  `go build -o /tmp/wsprobe ./cmd/wsprobe` then
+  `/tmp/wsprobe -url ws://127.0.0.1:15675/ws -user dev0001 -pass pw123 -id web1 -sub '$iothub/things/dev0001/#'`.
+- If the web app is served over HTTPS, browsers block `ws://`. Configure
+  `web_mqtt.ssl.port/certfile/keyfile/cacertfile` and use `wss://`.
+
+Presence for Web MQTT connections is supported: the management snapshot filter
+accepts the `Web MQTT` protocol and connection status is keyed by thing ID (the
+browser client ID may differ). A snapshot that lags one interval no longer
+marks a live connection offline.
 
 ## Load test
 

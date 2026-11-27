@@ -54,18 +54,42 @@ func TestPresenceSnapshotAddsAndRemoves(t *testing.T) {
 	start := now.Add(-time.Second)
 
 	p.connected("gone", &session{Name: "old", ConnectedAt: now.Add(-time.Minute), SeenAt: now.Add(-time.Minute)})
-	events := p.applySnapshot([]mgmtConnection{{
+	conns := []mgmtConnection{{
 		Name: "fresh", User: "d2", Protocol: "MQTT 3-1-1", PeerHost: "10.0.0.1", PeerPort: 1883,
 		ConnectedAt: now.UnixMilli(), ClientProperties: map[string]any{"client_id": "d2"},
-	}}, start, now)
-	if len(events) != 2 {
-		t.Fatalf("expected one disconnect and one connect, got %+v", events)
+	}}
+
+	events := p.applySnapshot(conns, start, now)
+	if len(events) != 1 || !events[0].Connected {
+		t.Fatalf("expected the new connection only, got %+v", events)
+	}
+	events = p.applySnapshot(conns, start, now.Add(time.Second))
+	if len(events) != 1 || events[0].Connected {
+		t.Fatalf("expected one disconnect after the second miss, got %+v", events)
 	}
 	if connected := connectedOf(p, "gone"); connected {
 		t.Fatal("gone must be disconnected")
 	}
 	if connected := connectedOf(p, "d2"); !connected {
 		t.Fatal("d2 must be connected")
+	}
+}
+
+func TestPresenceSnapshotToleratesOneStaleMiss(t *testing.T) {
+	p := newPresence(0)
+	now := time.Now()
+	old := now.Add(-time.Minute)
+	p.connected("d1", &session{Name: "A", ConnectedAt: old, SeenAt: old})
+
+	if events := p.applySnapshot(nil, now, now); len(events) != 0 {
+		t.Fatalf("one stale snapshot must not disconnect: %+v", events)
+	}
+	if connected := connectedOf(p, "d1"); !connected {
+		t.Fatal("device must stay connected after one miss")
+	}
+	events := p.applySnapshot(nil, now.Add(time.Second), now.Add(time.Second))
+	if len(events) != 1 || events[0].Connected {
+		t.Fatalf("second miss must disconnect: %+v", events)
 	}
 }
 
@@ -115,11 +139,26 @@ func TestPresenceSnapshotDisconnectCarriesRevision(t *testing.T) {
 	p := newPresence(0)
 	base := time.Now().Add(-time.Minute)
 	p.connected("d1", &session{Name: "A", ConnectedAt: base, SeenAt: base})
-	events := p.applySnapshot(nil, time.Now(), time.Now())
+	now := time.Now()
+	p.applySnapshot(nil, now, now)
+	events := p.applySnapshot(nil, now.Add(time.Second), now.Add(time.Second))
 	if len(events) != 1 || events[0].Connected {
 		t.Fatalf("expected one disconnect, got %+v", events)
 	}
 	if events[0].PresenceRevision == 0 || events[0].PresenceEpoch == 0 {
 		t.Fatalf("snapshot disconnect must carry a revision: %+v", events[0])
+	}
+}
+
+func TestEmitPresenceHandlerUsesThingID(t *testing.T) {
+	c := &Connector{pres: newPresence(0)}
+	var got []connector.ClientInfo
+	c.OnLocalPresence(func(ci connector.ClientInfo) { got = append(got, ci) })
+	now := time.Now()
+	c.emitPresence([]connector.ClientInfo{{
+		ClientId: "web-client-id", Username: "dev0001", Connected: true, ConnectedAt: &now,
+	}})
+	if len(got) != 1 || got[0].ClientId != "dev0001" {
+		t.Fatalf("handler must key by thing ID: %+v", got)
 	}
 }

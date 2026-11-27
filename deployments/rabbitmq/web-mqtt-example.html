@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Tio MQTT over WebSocket</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; margin: 2rem; max-width: 900px; }
+  label { display: block; margin: .5rem 0; }
+  input { width: 100%; padding: .4rem; box-sizing: border-box; }
+  button { padding: .5rem 1rem; margin-right: .5rem; }
+  #log { background: #111; color: #d6f5d6; padding: 1rem; height: 320px; overflow: auto; white-space: pre-wrap; }
+</style>
+<script src="https://unpkg.com/mqtt@5/dist/mqtt.min.js"></script>
+</head>
+<body>
+<h3>RabbitMQ / Tio — MQTT over WebSocket</h3>
+<label>Broker URL <input id="url" value="ws://127.0.0.1:15675/ws"></label>
+<label>Thing ID / username <input id="user" value="dev0001"></label>
+<label>Password <input id="pass" type="password" value="pw123"></label>
+<label>Topic filter <input id="topic" value="$iothub/things/dev0001/#"></label>
+<button id="connect">Connect &amp; subscribe</button>
+<button id="disconnect">Disconnect</button>
+<pre id="log"></pre>
+
+<script>
+const log = (m) => {
+  const el = document.getElementById('log');
+  el.textContent += new Date().toISOString() + ' ' + m + '\n';
+  el.scrollTop = el.scrollHeight;
+};
+let client;
+
+document.getElementById('connect').onclick = () => {
+  const url = document.getElementById('url').value;
+  const topic = document.getElementById('topic').value;
+  const clientId = 'web-' + Math.random().toString(16).slice(2, 10);
+
+  client = mqtt.connect(url, {
+    clientId,
+    username: document.getElementById('user').value,
+    password: document.getElementById('pass').value,
+    clean: true,
+    keepalive: 30,
+    connectTimeout: 5000,
+  });
+
+  client.on('connect', () => {
+    log('connected as ' + clientId);
+    client.subscribe(topic, { qos: 1 }, (err, granted) => {
+      if (err) return log('subscribe error: ' + err.message);
+      log('subscribed ' + JSON.stringify(granted));
+    });
+  });
+  client.on('message', (t, payload) => log(t + ' ' + payload.toString()));
+  client.on('error', (e) => log('error: ' + e.message));
+  client.on('close', () => log('connection closed'));
+};
+
+document.getElementById('disconnect').onclick = () => client && client.end(true);
+</script>
+</body>
+</html>
