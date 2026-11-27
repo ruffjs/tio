@@ -1,0 +1,54 @@
+api:
+  port: 9001
+  cors: true
+  basicAuth:
+    name: admin
+    password: public
+
+db:
+  type: mysql
+  mysql:
+    host: 127.0.0.1
+    port: "3306"
+    user: tio
+    password: public
+    db: tio_rmq_probe
+    charset: utf8mb4
+    timezone: Asia%2FShanghai
+    maxIdleConns: 20
+    maxOpenConns: 100
+    connMaxLifetime: 60
+    showSql: false
+
+protocol:
+  mode: legacy
+
+connector:
+  type: rabbitmq
+  rabbitmq:
+    # Tio's own AMQP connection. The user is an internal RabbitMQ user with
+    # configure/write/read on the vhost; devices never use it.
+    amqpUrl: amqp://tio:tio@127.0.0.1:5672/
+    managementUrl: http://127.0.0.1:15672
+    managementUser: tio
+    managementPassword: tio
+    vhost: /
+    # Retained publishes must go through MQTT; AMQP cannot set the retain flag.
+    mqttUrl: tcp://127.0.0.1:1883
+    mqttUser: tio
+    mqttPassword: tio
+    # Internal auth server RabbitMQ calls for device auth and topic ACL.
+    # The compose file points RabbitMQ at host.docker.internal:18080/auth.
+    authListen: ":18080"
+    authPathPrefix: /auth
+    # Presence: live connection events plus periodic Management API snapshot.
+    reconcileIntervalSeconds: 10
+    reconcileFailureLimit: 3
+    presenceGraceSeconds: 3
+    publishTimeoutSeconds: 5
+    superUsers:
+      - name: $admin
+        password: change-me
+
+log:
+  level: info

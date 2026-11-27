@@ -19,26 +19,61 @@ production connector: TLS, clusters and multi-instance Tio were not exercised.
 Wiring is in `cmd/tio/main.go`: `connector.type: rabbitmq` starts the connector,
 the internal auth HTTP server and the presence loop. The NATS path is unchanged.
 
-## Run it
+## Run it yourself
+
+The compose file starts RabbitMQ 4.4.1 with the MQTT plugin, event exchange,
+HTTP auth backend and auth cache. Ports: 1883 MQTT, 5672 AMQP, 15672 management.
 
 ```bash
-# 1. broker (the auth URLs point at Tio on the host)
 cd deployments/rabbitmq
 docker compose up -d
+docker compose ps
+curl -s -u tio:tio http://127.0.0.1:15672/api/overview | head -c 80
+```
 
-# 2. Tio
-cp config-rabbitmq.example.yaml config.yaml   # adjust paths/users
-go run ./cmd/tio
+Start Tio from a directory that contains `config.yaml` (the repo root has its
+own NATS config, so do not overwrite it):
 
-# 3. load generator (inside the broker network namespace avoids Docker
-#    Desktop port-forwarding limits)
+```bash
+cd /Users/liuyc/code/tio/.worktrees/rabbitmq-probe
+go build -o /tmp/tio-run-tio ./cmd/tio
+mkdir -p /tmp/tio-run
+cp config-rabbitmq.example.yaml /tmp/tio-run/config.yaml          # SQLite
+# or: cp config-rabbitmq-mysql.example.yaml /tmp/tio-run/config.yaml  # MySQL
+cd /tmp/tio-run && /tmp/tio-run-tio
+```
+
+- SQLite creates `/tmp/tio-run/tio.sqlite` and starts with no things.
+- The MySQL example uses the local `tio_rmq_probe` database that already
+  contains 5,000 test things (`dev0001`..`dev5000`, password `pw123`).
+- Tio listens on API `:9001` and its auth backend on `:18080`. RabbitMQ reaches
+  it as `host.docker.internal:18080`; change `TIO_AUTH_BASE` in the compose
+  file and `authListen` if you move either side.
+
+Verify:
+
+```bash
+curl -s -u admin:public 'http://127.0.0.1:9001/api/v1/things?pageSize=1'
+mosquitto_pub -h 127.0.0.1 -p 1883 -u dev0001 -P pw123 -i dev0001 \
+  -t '$iothub/things/dev0001/shadows/name/default/update' -q 1 \
+  -m '{"state":{"reported":{"temp":21}}}'
+```
+
+Load generator (run it inside the broker network namespace to avoid Docker
+Desktop port-forwarding limits):
+
+```bash
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /tmp/mqttload ./cmd/mqttload
-docker cp /tmp/mqttload tio-rabbitmq:/tmp/mqttload
+docker exec -i tio-rabbitmq sh -c 'cat > /tmp/mqttload && chmod +x /tmp/mqttload' < /tmp/mqttload
 docker exec tio-rabbitmq /tmp/mqttload -n 5000 -rounds 3 -hold 8s -downlink 256
 ```
 
-`rabbitmq.conf` maps `auth_http.*_path` to `$(TIO_AUTH_BASE)/user` etc. The
-Tio side listens on `authListen`/`authPathPrefix` from the config.
+Stop:
+
+```bash
+pkill -f /tmp/tio-run-tio
+cd deployments/rabbitmq && docker compose down
+```
 
 ## Verified behaviour
 
