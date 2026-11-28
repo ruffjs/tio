@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"ruff.io/tio/config"
@@ -45,6 +46,8 @@ type Bridge struct {
 	appConn *nats.Conn
 	srv     *NatsServer
 	js      nats.JetStreamContext
+
+	lastDropWarn atomic.Int64
 }
 
 func New(cfg Config, superUsers []config.UserPassword) (*Bridge, error) {

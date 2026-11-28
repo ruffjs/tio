@@ -61,6 +61,8 @@ subscribe:
 
 NATS bridge 是单向出口：`nats.enabled: true` 时只转发白名单内的设备上行（`up/` 中非控制面 type、`event`、`data`、`custom/#`）和一条 `tio.{thingId}.presence`。设备下行、控制面消息和 MQTT retained 状态都只留在 comqtt，且没有 NATS → MQTT 回灌路径。设备消息始终经内嵌 comqtt 接入。
 
+映射到 NATS subject 时，每一级不能包含 `.`、空格、空段或结尾 `/`，也不能包含 `+`/`#`/`*`/`>`。这类 MQTT topic 在 MQTT 侧正常，但 bridge 无法映射，消息会丢弃并计入 `bridge_dropped_total{bridge="nats",reason="invalid_topic"}`。payload 超过 NATS `maxPayload`（默认 1 MB）或 NATS 连接不可用时同样丢弃，计入 `reason="publish"`；该计数器是判断出口是否丢数据的地方。LWT（遗嘱消息）由 broker 代发，不经过 bridge，需要离线事件请使用 Presence。
+
 ## Presence
 
 三种模式都会为所有 Thing 发布在线状态，供后端服务对接：

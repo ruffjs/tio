@@ -167,6 +167,14 @@ var (
 		},
 	)
 
+	BridgeDropped = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "bridge_dropped_total",
+			Help: "Total device uplinks dropped by an outbound bridge, by bridge and reason",
+		},
+		[]string{"bridge", "reason"},
+	)
+
 	MQTTBrokerPacketsSent = prometheus.NewCounter(
 		prometheus.CounterOpts{
 			Name: "mqtt_broker_packets_sent_total",
@@ -203,6 +211,9 @@ func init() {
 		MQTTBrokerSubscriptions,
 		MQTTBrokerPacketsReceived,
 		MQTTBrokerPacketsSent,
+
+		// Outbound bridge metrics
+		BridgeDropped,
 	)
 }
 
