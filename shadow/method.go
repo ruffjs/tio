@@ -2,6 +2,8 @@ package shadow
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"log/slog"
 	"strings"
 	"sync"
@@ -22,7 +24,6 @@ const (
 type MethodReqMsg struct {
 	ThingId     string `json:"thingId"`
 	Method      string `json:"method"`
-	ConnTimeout int    `json:"connTimeout"`     // seconds
 	RespTimeout int    `json:"responseTimeout"` // seconds
 	Req         MethodReq
 }
@@ -61,6 +62,14 @@ func TopicMethodAllResponse() string {
 	s := strings.Replace(TopicMethodPrefix, "{thingId}", "+", -1) + TopicMethodResp
 	s = strings.Replace(s, "{methodName}", "+", -1)
 	return s
+}
+
+// NewClientToken returns the opaque 16-character Base64URL token used to match
+// a method request with its response.
+func NewClientToken() string {
+	var b [12]byte
+	rand.Read(b[:])
+	return base64.RawURLEncoding.EncodeToString(b[:])
 }
 
 func topicMethodPrefix(thingId, methodName string) string {
@@ -127,7 +136,10 @@ func (h *mqttMethod) doInvokeMethod(ctx context.Context,
 		return MethodResp{}, errors.WithMessage(err, "request json marshal")
 	}
 
-	outCh := h.addPending(msg.ThingId, msg.Req.ClientToken, c)
+	outCh, added := h.addPending(msg.ThingId, msg.Req.ClientToken, c)
+	if !added {
+		return MethodResp{}, errors.Errorf("duplicate client token %q", msg.Req.ClientToken)
+	}
 	defer h.removePending(msg.ThingId, msg.Req.ClientToken)
 
 	if err = h.connector.PublishReliable(topic, j); err != nil {
@@ -161,11 +173,16 @@ func (h *mqttMethod) removePending(thingId, clientToken string) {
 	}
 }
 
-func (h *mqttMethod) addPending(thingId, clientToken string, c codec.Codec) <-chan MethodResp {
+// addPending registers a call unless the token is already in flight. Returning
+// false keeps a duplicate from overwriting another call's waiter.
+func (h *mqttMethod) addPending(thingId, clientToken string, c codec.Codec) (<-chan MethodResp, bool) {
 	outCh := make(chan MethodResp)
 	tokenMap, _ := h.pending.LoadOrStore(thingId, new(sync.Map))
-	tokenMap.(*sync.Map).Store(clientToken, pendingResp{respChan: outCh, done: make(chan struct{}), codec: c})
-	return outCh
+	if _, loaded := tokenMap.(*sync.Map).LoadOrStore(clientToken,
+		pendingResp{respChan: outCh, done: make(chan struct{}), codec: c}); loaded {
+		return nil, false
+	}
+	return outCh, true
 }
 
 func (h *mqttMethod) subscribeMethodResp(ctx context.Context) error {

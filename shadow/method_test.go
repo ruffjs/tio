@@ -40,6 +40,7 @@ func TestDirectMethodHandler_Invoke(t *testing.T) {
 
 	cases := []struct {
 		timeoutMs int
+		offline   bool
 		req       shadow.MethodReqMsg
 		resp      shadow.MethodResp
 		err       error
@@ -78,9 +79,9 @@ func TestDirectMethodHandler_Invoke(t *testing.T) {
 		},
 		{
 			timeoutMs: 1001,
+			offline:   true,
 			req: shadow.MethodReqMsg{
 				ThingId: "3333333", Method: "mmmm1",
-				ConnTimeout: 1,
 				RespTimeout: 1,
 				Req: shadow.MethodReq{
 					ClientToken: "3333333",
@@ -97,11 +98,7 @@ func TestDirectMethodHandler_Invoke(t *testing.T) {
 		mc := mock.NewMockConnector()
 		_ = mc.Start(ctx)
 
-		if c.req.ConnTimeout > 0 {
-			mc.SetConnected(c.req.ThingId, false)
-		} else {
-			mc.SetConnected(c.req.ThingId, true)
-		}
+		mc.SetConnected(c.req.ThingId, !c.offline)
 
 		handler := shadow.NewMethodHandler(mc, mustCodec(t), nil)
 		err := handler.InitMethodHandler(ctx)
@@ -122,5 +119,65 @@ func TestDirectMethodHandler_Invoke(t *testing.T) {
 			require.NoError(t, err, "should no error for %s", c.req.ThingId)
 			require.Equal(t, c.resp, resp, "response should be")
 		}
+	}
+}
+
+func TestDirectMethodDuplicateClientTokenRejected(t *testing.T) {
+	t.Parallel()
+
+	const thingId = "duplicate-token-thing"
+	const token = "same-token"
+
+	mc := mock.NewMockConnector()
+	require.NoError(t, mc.Start(ctx))
+	mc.SetConnected(thingId, true)
+
+	handler := shadow.NewMethodHandler(mc, mustCodec(t), nil)
+	require.NoError(t, handler.InitMethodHandler(ctx))
+
+	req := func() shadow.MethodReqMsg {
+		return shadow.MethodReqMsg{
+			ThingId: thingId, Method: "echo", RespTimeout: 1,
+			Req: shadow.MethodReq{ClientToken: token, Data: "first"},
+		}
+	}
+
+	type result struct {
+		resp shadow.MethodResp
+		err  error
+	}
+	firstCh := make(chan result, 1)
+	go func() {
+		resp, err := handler.InvokeMethod(ctx, req())
+		firstCh <- result{resp, err}
+	}()
+	require.Eventually(t, func() bool { return len(mc.PublishedMessages()) == 1 },
+		time.Second, 5*time.Millisecond, "first request was not published")
+
+	secondCh := make(chan error, 1)
+	go func() {
+		_, err := handler.InvokeMethod(ctx, req())
+		secondCh <- err
+	}()
+
+	// A duplicate in-flight token must be rejected before any response is sent.
+	// On overwrite behavior the second call would swallow the response below.
+	select {
+	case err := <-secondCh:
+		require.Error(t, err)
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("duplicate client token was not rejected")
+	}
+
+	payload, err := mustCodec(t).Marshal(shadow.MethodResp{ClientToken: token, Code: 200, Data: "first"})
+	require.NoError(t, err)
+	mc.SimulateMessage(shadow.TopicMethodResponse(thingId, "echo"), payload)
+
+	select {
+	case got := <-firstCh:
+		require.NoError(t, got.err)
+		require.Equal(t, "first", got.resp.Data)
+	case <-time.After(time.Second):
+		t.Fatal("first call did not receive its response")
 	}
 }

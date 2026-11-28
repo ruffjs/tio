@@ -2,8 +2,6 @@ package protocol
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"log/slog"
 	"reflect"
 	"sync"
@@ -363,9 +361,7 @@ func (h *SimpleHandler) Invoke(ctx context.Context, thingId string, method strin
 	replyCh := make(chan MethodResp, 1)
 	var callIDStr string
 	for {
-		var id [12]byte
-		rand.Read(id[:])
-		callIDStr = base64.RawURLEncoding.EncodeToString(id[:])
+		callIDStr = shadow.NewClientToken()
 		if h.addPendingCall(thingId, callIDStr, c, replyCh) {
 			break
 		}

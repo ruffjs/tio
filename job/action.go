@@ -13,7 +13,7 @@ func (r *runnerImpl) doInvokeDirectMethod(t Task, req InvokeDirectMethodReq) Tas
 		Method:      req.Method,
 		RespTimeout: req.RespTimeout,
 		Req: shadow.MethodReq{
-			ClientToken: fmt.Sprintf("job-%s-%d", t.ThingId, time.Now().Nanosecond()),
+			ClientToken: shadow.NewClientToken(),
 			Data:        req.Data,
 		},
 	})

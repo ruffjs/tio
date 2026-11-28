@@ -61,7 +61,6 @@ export const createShadowApis = (t) => ({
     },
     payloadResolver: () => {
       return {
-        connTimeout: 0,
         respTimeout: 10,
         data: {},
       };

@@ -2,11 +2,10 @@ package api
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
-	"time"
+	"strings"
 
 	"github.com/pkg/errors"
 	"ruff.io/tio/pkg/model"
@@ -209,7 +208,6 @@ func SetTagsHandler(ctx context.Context, svc shadow.Service) restful.RouteFuncti
 }
 
 type MethodInvokeReq struct {
-	ConnTimeout int `json:"connTimeout" description:"waiting time for the thing to come online, in seconds"`
 	RespTimeout int `json:"respTimeout" description:"waiting time for the thing to response, in seconds"`
 	Data        any `json:"data" description:"Any legal json data, including basic types, array, object, etc."`
 }
@@ -235,8 +233,8 @@ func InvokeMethodHandler(
 			rest.SendResp(w, 400, rest.Resp[any]{Code: 400, Message: err.Error()})
 			return
 		}
-		if req.ConnTimeout > 300 {
-			rest.SendResp(w, 400, rest.Resp[any]{Code: 400, Message: "connTimeout should between 0 and 300 second"})
+		if name == "" || strings.ContainsAny(name, "/+#") {
+			rest.SendResp(w, 400, rest.Resp[any]{Code: 400, Message: "method name must not contain /, + or #"})
 			return
 		}
 		if req.RespTimeout < 0 || req.RespTimeout > 300 {
@@ -247,10 +245,9 @@ func InvokeMethodHandler(
 		reqMsg := shadow.MethodReqMsg{
 			ThingId:     thingId,
 			Method:      name,
-			ConnTimeout: req.ConnTimeout,
 			RespTimeout: req.RespTimeout,
 			Req: shadow.MethodReq{
-				ClientToken: fmt.Sprintf("tk-sys-%d", time.Now().UnixNano()),
+				ClientToken: shadow.NewClientToken(),
 				Data:        req.Data,
 			},
 		}

@@ -17,6 +17,7 @@ import (
 	shadowapi "ruff.io/tio/shadow/api"
 	shadowmock "ruff.io/tio/shadow/mock"
 	"ruff.io/tio/shadow/wire"
+	"ruff.io/tio/thing"
 )
 
 func newShadowServer(t *testing.T) (*httptest.Server, shadow.Service) {
@@ -50,19 +51,42 @@ func doJSON(t *testing.T, svr *httptest.Server, method, path string, body any) i
 	return resp.StatusCode
 }
 
-func TestMethodRejectsNegativeResponseTimeout(t *testing.T) {
+func invokeMethod(t *testing.T, thingSvc thing.Service, name, body string) *httptest.ResponseRecorder {
+	t.Helper()
 	ws := new(restful.WebService).Path("/things")
-	ws.Route(ws.POST("/{id}/methods/{name}").To(shadowapi.InvokeMethodHandler(t.Context(), nil, nil)))
+	ws.Route(ws.POST("/{id}/methods/{name}").To(shadowapi.InvokeMethodHandler(t.Context(), nil, thingSvc)))
 	c := restful.NewContainer()
 	c.Add(ws)
-	req := httptest.NewRequest(http.MethodPost, "/things/device/methods/echo", bytes.NewBufferString(`{"respTimeout":-1}`))
+
+	req := httptest.NewRequest(http.MethodPost, "/things/device/methods/"+name, bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
 	resp := httptest.NewRecorder()
-
 	c.ServeHTTP(resp, req)
+	return resp
+}
 
+func TestMethodRejectsNegativeResponseTimeout(t *testing.T) {
+	resp := invokeMethod(t, nil, "echo", `{"respTimeout":-1}`)
 	require.Equal(t, http.StatusBadRequest, resp.Code)
 	require.Contains(t, resp.Body.String(), "respTimeout")
+}
+
+// connTimeout was removed from the API; clients that still send it must be
+// accepted and ignored rather than rejected.
+func TestMethodIgnoresRemovedConnTimeout(t *testing.T) {
+	db := mock.NewSqliteConnTest()
+	require.NoError(t, db.AutoMigrate(&thing.Entity{}))
+	svc := thing.NewSvc(thing.NewThingRepo(db), nil, nil, nil)
+
+	resp := invokeMethod(t, svc, "echo", `{"connTimeout":60}`)
+	require.Equal(t, http.StatusNotFound, resp.Code, "request should reach the thing lookup")
+	require.NotContains(t, resp.Body.String(), "connTimeout")
+}
+
+func TestMethodRejectsWildcardName(t *testing.T) {
+	resp := invokeMethod(t, nil, "a+b", `{}`)
+	require.Equal(t, http.StatusBadRequest, resp.Code)
+	require.Contains(t, resp.Body.String(), "method name")
 }
 
 func TestShadowAPIVersionConflictReturns409(t *testing.T) {
