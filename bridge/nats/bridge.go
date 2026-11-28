@@ -151,9 +151,16 @@ func (b *Bridge) ensureStream() error {
 	return nil
 }
 
+// Shutdown closes the bridge connections but keeps the fields non-nil:
+// Forward may still run concurrently and nats.Conn is safe to use after Close
+// (it returns ErrConnectionClosed), whereas nil-ing it would create a race.
 func (b *Bridge) Shutdown() error {
-	b.cleanup()
-	b.js = nil
+	if b.appConn != nil {
+		b.appConn.Close()
+	}
+	if b.srv != nil {
+		b.srv.Shutdown()
+	}
 	return nil
 }
 

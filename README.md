@@ -132,7 +132,7 @@ nats:
   configFile: ./nats.yaml
 ```
 
-`embedded` 启动内嵌 NATS Server（端口、集群、TLS 见 `nats.server`）；`external` 用 `url` 和 `appClient` 凭据连接外部 NATS。`appClient`/`systemClient` 是 tio 内部账号，与设备认证无关。
+`embedded` 启动内嵌 NATS Server（端口、集群、TLS 见 `nats.server`）；`external` 用 `url` 和 `appClient` 凭据连接外部 NATS。`appClient`/`systemClient` 是 tio 内部账号，与设备认证无关。NATS 只接受 `$tio-app`/`$tio-sys` 和配置的超级用户，设备/thing 凭证不再能认证 NATS。
 
 `nats.yaml` 只需保留要覆盖的字段，列表整体替换。文件引用路径相对于主配置；存储和证书路径相对于进程工作目录。修改源码中的默认文件需重新构建；日常定制使用 `nats.yaml` 后重启即可。
 

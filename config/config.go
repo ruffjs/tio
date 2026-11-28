@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"ruff.io/tio"
 
@@ -154,6 +155,9 @@ func loadConfig(main *viper.Viper) (Config, error) {
 	if main.InConfig("protocol.encoding") {
 		return Config{}, fmt.Errorf("rename protocol.encoding to protocol.defaultEncoding; Thing.payloadEncoding takes precedence in every mode")
 	}
+	if err := rejectLegacyConfig(main); err != nil {
+		return Config{}, err
+	}
 
 	v := viper.New()
 	v.SetConfigType("yaml")
@@ -168,6 +172,9 @@ func loadConfig(main *viper.Viper) (Config, error) {
 		return Config{}, fmt.Errorf("decode main config: %w", err)
 	}
 
+	if err := validateMqttBroker(cfg.Connector.MqttBroker); err != nil {
+		return Config{}, err
+	}
 	if err := loadNats(main, &cfg); err != nil {
 		return Config{}, err
 	}
@@ -175,6 +182,29 @@ func loadConfig(main *viper.Viper) (Config, error) {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+// rejectLegacyConfig turns removed keys into explicit migration errors instead
+// of silently starting with NATS or device ingress disabled.
+func rejectLegacyConfig(v *viper.Viper) error {
+	removed := []struct{ key, msg string }{
+		{"connector.type", "connector.type has been removed; devices connect through the embedded comqtt broker configured under connector.mqttBroker"},
+		{"connector.natsConfigFile", "move connector.natsConfigFile to nats.configFile"},
+		{"connector.nats", "move connector.nats to the top-level nats block"},
+		{"nats.server.mqttPort", "move nats.server.mqttPort to connector.mqttBroker.tcpPort"},
+		{"nats.server.wsPort", "move nats.server.wsPort to connector.mqttBroker.wsPort"},
+		{"nats.server.mqttTls", "move nats.server.mqttTls to connector.mqttBroker.certFile, keyFile, clientCaFile and requireClientCert"},
+		{"nats.server.mqttStreamReplicas", "remove nats.server.mqttStreamReplicas; the bridge stream is configured under nats.jetStream"},
+		{"nats.server.presenceReplicas", "remove nats.server.presenceReplicas; presence is no longer stored in NATS"},
+		{"nats.mqttPublisher", "remove nats.mqttPublisher; the bridge uses nats.appClient"},
+		{"nats.superUsers", "move nats.superUsers to connector.mqttBroker.superUsers"},
+	}
+	for _, r := range removed {
+		if v.InConfig(r.key) {
+			return fmt.Errorf("%s is no longer supported: %s", r.key, r.msg)
+		}
+	}
+	return nil
 }
 
 // loadNats decodes the NATS config by merging, in order: the embedded NATS
@@ -361,6 +391,22 @@ func natsTLSEmpty(t NatsTLSConfig) bool {
 	return t.CertFile == "" && t.KeyFile == "" && t.CAFile == ""
 }
 
+// validateMqttBroker fails fast on TLS settings that would otherwise be
+// silently ignored: a required client cert without a CA, or a TLS port with no
+// certificate/key.
+func validateMqttBroker(b InnerMqttBroker) error {
+	if b.RequireClientCert && b.ClientCAFile == "" {
+		return fmt.Errorf("connector.mqttBroker.requireClientCert requires connector.mqttBroker.clientCaFile")
+	}
+	if b.TcpSslPort > 0 && (b.CertFile == "" || b.KeyFile == "") {
+		return fmt.Errorf("connector.mqttBroker.tcpSslPort requires connector.mqttBroker.certFile and keyFile")
+	}
+	if b.WssPort > 0 && (b.CertFile == "" || b.KeyFile == "") {
+		return fmt.Errorf("connector.mqttBroker.wssPort requires connector.mqttBroker.certFile and keyFile")
+	}
+	return nil
+}
+
 func validateMqttBrokerSuperUsers(users []UserPassword) error {
 	for _, u := range users {
 		if u.Name == "" {
@@ -368,6 +414,11 @@ func validateMqttBrokerSuperUsers(users []UserPassword) error {
 		}
 		if u.Password == "" {
 			return fmt.Errorf("connector.mqttBroker.superUsers[%q].password must not be empty", u.Name)
+		}
+		// Thing ids cannot start with '$', so only '$'-prefixed names are
+		// unambiguous super users in the name-based ACL.
+		if !strings.HasPrefix(u.Name, "$") {
+			return fmt.Errorf("connector.mqttBroker.superUsers[%q].name must start with '$' to avoid colliding with a thing id", u.Name)
 		}
 	}
 	return nil

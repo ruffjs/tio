@@ -15,12 +15,12 @@ import (
 	"ruff.io/tio"
 	"ruff.io/tio/api"
 	"ruff.io/tio/auth"
-	"ruff.io/tio/broker"
 	natsbridge "ruff.io/tio/bridge/nats"
+	"ruff.io/tio/broker"
 	"ruff.io/tio/config"
 	"ruff.io/tio/connector"
-	"ruff.io/tio/connector/mqtt/embed"
 	mqtthttp "ruff.io/tio/connector/mqtt"
+	"ruff.io/tio/connector/mqtt/embed"
 	"ruff.io/tio/db/mysql"
 	"ruff.io/tio/db/sqlite"
 	"ruff.io/tio/metrics"
@@ -166,16 +166,21 @@ func main() {
 		log.Fatalf("MQTT broker start error: %v", err)
 	}
 	defer func() {
-		if err := brg.Shutdown(); err != nil {
-			slog.Error("NATS bridge shutdown error", "error", err)
-		}
+		// Ingress first: stop device publishes before the egress bridge closes.
 		if err := conn.Shutdown(); err != nil {
 			slog.Error("MQTT broker shutdown error", "error", err)
+		}
+		if err := brg.Shutdown(); err != nil {
+			slog.Error("NATS bridge shutdown error", "error", err)
 		}
 	}()
 
 	var brokerMonitor api.BrokerMonitor
-	if cfg.Nats.Enabled && cfg.Nats.Mode == "embedded" && brg.Server() != nil {
+	natsMode := cfg.Nats.Mode
+	if natsMode == "" {
+		natsMode = "embedded" // same default as bridge.Start
+	}
+	if cfg.Nats.Enabled && natsMode == "embedded" && brg.Server() != nil {
 		m := broker.New(brg.Server().Server(), brg.JetStream(), broker.Options{
 			ServerDefaultMaxConsumers: cfg.Nats.JetStream.DefaultMaxConsumers,
 		})

@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	// StreamName is the JetStream stream the embedded MQTT broker uses.
-	StreamName = "$MQTT_msgs"
+	// StreamName is the JetStream stream the NATS bridge uses.
+	StreamName = "TIO_MQTT"
 
 	DefaultInterval = 15 * time.Second
 	DefaultHistory  = time.Hour

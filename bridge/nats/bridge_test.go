@@ -2,6 +2,7 @@ package nats
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -52,6 +53,45 @@ func TestBridgeEmbeddedForward(t *testing.T) {
 
 	require.Equal(t, []byte("up-data"), got["tio.dev1.data"])
 	require.Equal(t, []byte("presence-payload"), got["tio.dev1.presence"])
+}
+
+func TestBridgeShutdownConcurrentForward(t *testing.T) {
+	cfg := testBridgeConfig(t)
+	b, err := New(cfg, nil)
+	require.NoError(t, err)
+	require.NoError(t, b.Start(context.Background()))
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for i := 0; i < 4; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					b.Forward("tio/dev1/data", []byte("x"))
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					b.ForwardPresence(connector.PresenceEvent{ThingId: "dev1"}, []byte("p"))
+				}
+			}
+		}()
+	}
+	time.Sleep(50 * time.Millisecond)
+	require.NoError(t, b.Shutdown())
+	close(stop)
+	wg.Wait()
 }
 
 func TestBridgeDisabled(t *testing.T) {

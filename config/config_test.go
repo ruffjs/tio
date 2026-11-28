@@ -89,6 +89,62 @@ func TestLoadConfigErrors(t *testing.T) {
 	}
 }
 
+func TestLoadConfigRejectsLegacyKeys(t *testing.T) {
+	cases := []struct {
+		name, yaml, oldKey, newKey string
+	}{
+		{"connector type", "connector:\n  type: nats\n", "connector.type", "connector.mqttBroker"},
+		{"connector nats file", "connector:\n  natsConfigFile: ./nats.yaml\n", "connector.natsConfigFile", "nats.configFile"},
+		{"connector nats block", "connector:\n  nats:\n    enabled: true\n", "connector.nats", "top-level nats"},
+		{"nats server mqtt port", "nats:\n  server:\n    mqttPort: 1883\n", "nats.server.mqttPort", "connector.mqttBroker.tcpPort"},
+		{"nats server ws port", "nats:\n  server:\n    wsPort: 8083\n", "nats.server.wsPort", "connector.mqttBroker.wsPort"},
+		{"nats server mqtt tls", "nats:\n  server:\n    mqttTls:\n      certFile: server.pem\n", "nats.server.mqttTls", "connector.mqttBroker.certFile"},
+		{"nats server mqtt stream replicas", "nats:\n  server:\n    mqttStreamReplicas: 3\n", "nats.server.mqttStreamReplicas", "nats.jetStream"},
+		{"nats server presence replicas", "nats:\n  server:\n    presenceReplicas: 3\n", "nats.server.presenceReplicas", "no longer stored in NATS"},
+		{"nats mqtt publisher", "nats:\n  mqttPublisher:\n    user: pub\n", "nats.mqttPublisher", "nats.appClient"},
+		{"nats super users", "nats:\n  superUsers:\n    - name: $biz\n      password: x\n", "nats.superUsers", "connector.mqttBroker.superUsers"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			filename := filepath.Join(dir, "config.yaml")
+			require.NoError(t, os.WriteFile(filename, []byte(tc.yaml), 0600))
+			_, err := LoadConfigFile(filename)
+			require.Error(t, err)
+			require.ErrorContains(t, err, tc.oldKey)
+			require.ErrorContains(t, err, tc.newKey)
+		})
+	}
+}
+
+func TestLoadConfigRejectsInvalidMqttTLS(t *testing.T) {
+	cases := []struct {
+		name, yaml, want string
+	}{
+		{"require client cert without CA", "connector:\n  mqttBroker:\n    requireClientCert: true\n", "clientCaFile"},
+		{"tcp ssl without cert", "connector:\n  mqttBroker:\n    tcpSslPort: 8883\n", "tcpSslPort requires"},
+		{"wss without key", "connector:\n  mqttBroker:\n    wssPort: 8443\n    certFile: server.pem\n", "wssPort requires"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			filename := filepath.Join(dir, "config.yaml")
+			require.NoError(t, os.WriteFile(filename, []byte(tc.yaml), 0600))
+			_, err := LoadConfigFile(filename)
+			require.Error(t, err)
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+
+	// Complete TLS settings still load.
+	dir := t.TempDir()
+	filename := filepath.Join(dir, "config.yaml")
+	require.NoError(t, os.WriteFile(filename, []byte(
+		"connector:\n  mqttBroker:\n    tcpSslPort: 8883\n    wssPort: 8443\n    certFile: server.pem\n    keyFile: server-key.pem\n    clientCaFile: ca.pem\n    requireClientCert: true\n"), 0600))
+	_, err := LoadConfigFile(filename)
+	require.NoError(t, err)
+}
+
 func TestValidateNatsConfig_DisabledSkipsValidation(t *testing.T) {
 	require.NoError(t, ValidateNatsConfig(NatsConfig{Enabled: false}, DBMySQL))
 	require.NoError(t, ValidateNatsConfig(NatsConfig{Enabled: false, Server: NatsServerConfig{Routes: []string{"nats://a:6222"}}}, DBSqlite))
@@ -107,7 +163,8 @@ func TestLoadConfigRejectsEmptyMqttBrokerSuperUser(t *testing.T) {
 		name, yaml, want string
 	}{
 		{"empty name", "connector:\n  mqttBroker:\n    superUsers:\n      - name: \"\"\n        password: x\n", "superUsers[].name"},
-		{"empty password", "connector:\n  mqttBroker:\n    superUsers:\n      - name: biz\n        password: \"\"\n", "superUsers[\"biz\"].password"},
+		{"empty password", "connector:\n  mqttBroker:\n    superUsers:\n      - name: $biz\n        password: \"\"\n", "superUsers[\"$biz\"].password"},
+		{"name without dollar", "connector:\n  mqttBroker:\n    superUsers:\n      - name: biz\n        password: x\n", "must start with '$'"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

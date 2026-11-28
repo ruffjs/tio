@@ -73,7 +73,7 @@ nats:
   configFile: ./nats.yaml
 ```
 
-`embedded` starts an in-process NATS server (`nats.server` holds port, cluster and TLS settings); `external` connects to `url` with the `appClient` credentials. `appClient`/`systemClient` are internal tio accounts, unrelated to device authentication.
+`embedded` starts an in-process NATS server (`nats.server` holds port, cluster and TLS settings); `external` connects to `url` with the `appClient` credentials. `appClient`/`systemClient` are internal tio accounts, unrelated to device authentication. NATS accepts only `$tio-app`/`$tio-sys` and configured super users; device/thing credentials no longer authenticate to NATS.
 
 Migrating from the old layout: `connector.type`, `connector.nats` and `connector.natsConfigFile` are gone — NATS is the top-level `nats` block; `nats.server.mqttPort`/`mqttTls` become `connector.mqttBroker` port/TLS fields; `nats.superUsers` moves to `connector.mqttBroker.superUsers`; `nats.mqttPublisher` is removed. Old NATS MQTT sessions/retained data and JetStream streams are not compatible with the new bridge; use a new or cleaned `jetStream.storeDir`.
 
