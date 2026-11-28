@@ -76,7 +76,9 @@ func TestMain(m *testing.M) {
 		cfg.Connector.MqttBroker.CertFile = filepath.Join(certDir, "server-cert.pem")
 		cfg.Connector.MqttBroker.KeyFile = filepath.Join(certDir, "server-key.pem")
 		cfg.Connector.MqttBroker.ClientCAFile = filepath.Join(certDir, "ca.pem")
-		cfg.Connector.MqttBroker.RequireClientCert = true
+		// Client certificates are optional but verified when presented, so
+		// password devices can share the TLS listener (matches the old NATS fixture).
+		cfg.Connector.MqttBroker.RequireClientCert = false
 	}
 
 	if envEncoding := os.Getenv("TIO_TEST_ENCODING"); envEncoding != "" {
@@ -265,21 +267,8 @@ func crateThing(thingId string) *thing.Thing {
 
 func newThingMqttClient(_ context.Context, thingId, password string) *mq.DeviceClient {
 	port := mqttPort()
-	if cfg.Connector.MqttBroker.CertFile != "" && cfg.Connector.MqttBroker.RequireClientCert {
-		client, err := mq.NewDeviceClientWithTLS(
-			fmt.Sprintf("tls://127.0.0.1:%d", cfg.Connector.MqttBroker.TcpSslPort),
-			thingId,
-			thingId,
-			password,
-			cfg.Connector.MqttBroker.ClientCAFile,
-			"",
-			"",
-		)
-		if err != nil {
-			panic(err)
-		}
-		return client
-	}
+	// Password-only clients can share the TLS listener when client certs are
+	// optional. When certs are required, they must use the plain TCP listener.
 	if cfg.Connector.MqttBroker.CertFile != "" && !cfg.Connector.MqttBroker.RequireClientCert {
 		client, err := mq.NewDeviceClientWithTLS(
 			fmt.Sprintf("tls://127.0.0.1:%d", cfg.Connector.MqttBroker.TcpSslPort),

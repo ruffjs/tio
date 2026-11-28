@@ -148,7 +148,7 @@ func (b *Broker) addListeners(svr *mqtt.Server) error {
 				return fmt.Errorf("load tcp-ssl client ca: %w", err)
 			}
 			tlsCfg.ClientCAs = pool
-			tlsCfg.ClientAuth = tls.RequestClientCert
+			tlsCfg.ClientAuth = tls.VerifyClientCertIfGiven
 			if b.opt.RequireClientCert {
 				tlsCfg.ClientAuth = tls.RequireAndVerifyClientCert
 			}
