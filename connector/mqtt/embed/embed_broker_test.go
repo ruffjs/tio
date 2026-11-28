@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -407,6 +408,112 @@ func TestBrokerAuthUsesPrincipal(t *testing.T) {
 			t.Fatalf("tio.principal = %q, want %q", got, "mtls-client")
 		}
 	})
+}
+
+func TestBrokerConnectWillTopicEnforced(t *testing.T) {
+	b := InitBroker(Options{TcpPort: freePort(t)})
+	ownTopicAcl := func(_, username, topic string, _ bool) bool {
+		return strings.HasPrefix(topic, "tio/"+username+"/") ||
+			strings.HasPrefix(topic, "$iothub/things/"+username+"/")
+	}
+	if err := b.ConfigureAuth(allowAllAuthzFn, ownTopicAcl); err != nil {
+		t.Fatalf("ConfigureAuth: %v", err)
+	}
+	if err := b.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = b.svr.Close() })
+
+	connectWill := func(clientID, username, willTopic string) error {
+		opts := mqtt.NewClientOptions().
+			AddBroker(fmt.Sprintf("tcp://127.0.0.1:%d", b.opt.TcpPort)).
+			SetClientID(clientID).
+			SetUsername(username).
+			SetCleanSession(true).
+			SetAutoReconnect(false).
+			SetWill(willTopic, "forged", 0, false)
+		c := mqtt.NewClient(opts)
+		tok := c.Connect()
+		if !tok.WaitTimeout(5 * time.Second) {
+			t.Fatal("connect will: timeout")
+		}
+		err := tok.Error()
+		if err == nil {
+			c.Disconnect(250)
+		}
+		return err
+	}
+
+	if err := connectWill("cid-forged", "thing-a", "tio/thing-b/up/shadow_update"); err == nil {
+		t.Fatal("CONNECT with another thing's will topic was accepted")
+	}
+	if err := connectWill("cid-own", "thing-a", "tio/thing-a/up/shadow_update"); err != nil {
+		t.Fatalf("CONNECT with own will topic rejected: %v", err)
+	}
+}
+
+func TestPresenceHandlerKeysByThingId(t *testing.T) {
+	fwd := make(chan connector.PresenceEvent, 8)
+	b := InitBroker(Options{TcpPort: freePort(t), Codec: mustJSONCodec(t), Bridge: testBridge{presence: fwd}})
+	if err := b.ConfigureAuth(allowAllAuthzFn, allowAllAclFn); err != nil {
+		t.Fatalf("ConfigureAuth: %v", err)
+	}
+	if err := b.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = b.svr.Close() })
+
+	events := make(chan connector.ClientInfo, 8)
+	b.OnLocalPresence(func(ci connector.ClientInfo) { events <- ci })
+
+	connectPahoAs(t, b.opt.TcpPort, "client-id-x", "thing-y")
+	waitClientInfo(t, b, "thing-y", true)
+
+	ci := waitPresenceEvent(t, events)
+	if ci.ClientId != "thing-y" || ci.Username != "thing-y" {
+		t.Fatalf("local presence = %+v, want ClientId/Username thing-y", ci)
+	}
+
+	select {
+	case evt := <-fwd:
+		if evt.ClientId != "client-id-x" || evt.ThingId != "thing-y" {
+			t.Fatalf("forwarded presence = %+v, want MQTT client id on PresenceEvent", evt)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for forwarded presence")
+	}
+}
+
+func TestPresenceKeepsThingOnlineWhileSecondSessionLives(t *testing.T) {
+	b := newPresenceBroker(t)
+	events := make(chan connector.ClientInfo, 16)
+	b.OnLocalPresence(func(ci connector.ClientInfo) { events <- ci })
+
+	c1 := connectPahoAs(t, b.opt.TcpPort, "cid-1", "shared-thing")
+	c2 := connectPahoAs(t, b.opt.TcpPort, "cid-2", "shared-thing")
+	waitConnected(t, b, "shared-thing")
+	for i := 0; i < 2; i++ {
+		if e := waitPresenceEvent(t, events); !e.Connected {
+			t.Fatalf("connect event %d = %+v, want connected", i, e)
+		}
+	}
+
+	c1.Disconnect(250)
+	waitDisconnected(t, c1)
+	waitBrokerDisconnected(t, b, "cid-1")
+	if got := collectEvents(t, events, 300*time.Millisecond); len(got) != 0 {
+		t.Fatalf("closing one of two sessions emitted %+v, want no disconnected event", got)
+	}
+
+	c2.Disconnect(250)
+	waitDisconnected(t, c2)
+	waitBrokerDisconnected(t, b, "cid-2")
+	if off := waitPresenceEvent(t, events); off.Connected {
+		t.Fatalf("final event = %+v, want disconnected", off)
+	}
+	if got := collectEvents(t, events, 300*time.Millisecond); len(got) != 0 {
+		t.Fatalf("unexpected extra presence events: %+v", got)
+	}
 }
 
 func connectPahoMTLS(t *testing.T, port int, clientID, certDir string) mqtt.Client {

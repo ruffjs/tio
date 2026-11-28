@@ -392,8 +392,12 @@ func (b *Broker) publishPresence(ci connector.ClientInfo) {
 	b.presenceMu.Lock()
 	handlers := append([]connector.PresenceHandler(nil), b.presenceHandlers...)
 	b.presenceMu.Unlock()
+	// Local handlers key state by thing id (username). The MQTT client id stays
+	// on PresenceEvent for NATS/MQTT consumers.
+	handlerInfo := ci
+	handlerInfo.ClientId = ci.Username
 	for _, h := range handlers {
-		h(ci)
+		h(handlerInfo)
 	}
 
 	if b.bridge != nil {

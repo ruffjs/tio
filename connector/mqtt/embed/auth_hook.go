@@ -3,6 +3,7 @@ package embed
 import (
 	"bytes"
 	"crypto/tls"
+	"log/slog"
 
 	"ruff.io/tio/connector"
 
@@ -47,6 +48,13 @@ func (a *authHook) OnConnectAuthenticate(cl *mqtt.Client, pk packets.Packet) boo
 
 	result, ok := a.authzFn(authCtx)
 	if !ok {
+		return false
+	}
+
+	// sendLWT publishes the will without OnACLCheck, so the will topic must be
+	// authorized at CONNECT time or a device could impersonate another thing.
+	if pk.Connect.WillFlag && !a.aclFn(cl.ID, result.Principal, pk.Connect.WillTopic, true) {
+		slog.Warn("MQTT ACL denied CONNECT will topic", "clientId", cl.ID, "username", result.Principal, "topic", pk.Connect.WillTopic)
 		return false
 	}
 

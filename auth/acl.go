@@ -28,7 +28,9 @@ func TopicAcl(bg connector.BindingGetter, superUsers []config.UserPassword, prot
 		}
 
 		pubAllow, pubDeny, subAllow, subDeny := thingTopicPermissions(protocolMode, username)
-		if bg != nil {
+		// Only a gateway acting on another concrete thing needs the binding
+		// lookup; own-topic traffic (the common case) must not hit the DB.
+		if target, ok := topicThingId(topic); bg != nil && ok && target != username && !strings.ContainsAny(target, "+#") {
 			boundIds, err := bg.GetBoundThingIds(context.Background(), username)
 			if err != nil {
 				slog.Error("get bound things for gateway ACL", "gateway", username, "error", err)
@@ -75,6 +77,23 @@ func thingTopicPermissions(mode, thingId string) (pubAllow, pubDeny, subAllow, s
 			connector.TopicPresenceEvent(thingId))
 	}
 	return
+}
+
+// topicThingId extracts the target thing id from a concrete or wildcard topic.
+// Unknown shapes and the root $SYS tree have no target.
+func topicThingId(topic string) (string, bool) {
+	parts := strings.Split(topic, "/")
+	switch {
+	case len(parts) >= 3 && parts[0] == "tio":
+		return parts[1], true
+	case len(parts) >= 3 && parts[0] == "$iothub" && parts[1] == "things":
+		return parts[2], true
+	case len(parts) >= 4 && parts[0] == "$iothub" && parts[1] == "events" && parts[2] == "things":
+		return parts[3], true
+	case len(parts) >= 4 && parts[0] == "$iothub" && parts[1] == "user" && parts[2] == "things":
+		return parts[3], true
+	}
+	return "", false
 }
 
 // filterAllowed reports whether filter is covered by an allow entry and not by

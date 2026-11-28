@@ -82,8 +82,37 @@ func TestTopicAclDual(t *testing.T) {
 	require.False(t, aclFn("c", "c", "$iothub/things/other/x", true), "cannot access another thing")
 }
 
+func TestTopicAclSkipsBindingLookupForOwnThing(t *testing.T) {
+	bg := &stubBindingGetter{}
+	aclFn := auth.TopicAcl(bg, nil, "dual")
+
+	own := []struct {
+		topic string
+		write bool
+	}{
+		{"tio/dev1/up/x", true},
+		{"tio/dev1/down/x", false},
+		{"$iothub/things/dev1/shadows/get", true},
+		{"$iothub/user/things/dev1/x", true},
+		{"$iothub/events/things/dev1/presence", false},
+	}
+	for _, c := range own {
+		require.True(t, aclFn("cid", "dev1", c.topic, c.write), c.topic)
+	}
+	require.Equal(t, 0, bg.calls, "own-topic checks must not query bound things")
+
+	// A concrete other thing still needs the binding lookup.
+	require.False(t, aclFn("cid", "dev1", "$iothub/things/dev2/x", true))
+	require.Equal(t, 1, bg.calls)
+
+	// A wildcard target never triggers a lookup and stays denied.
+	require.False(t, aclFn("cid", "dev1", "$iothub/things/+/x", false))
+	require.Equal(t, 1, bg.calls, "wildcard target must not query bound things")
+}
+
 type stubBindingGetter struct {
 	boundIds []string
+	calls    int
 }
 
 func (s *stubBindingGetter) IsBoundGateway(_ context.Context, _, _ string) (bool, error) {
@@ -91,5 +120,6 @@ func (s *stubBindingGetter) IsBoundGateway(_ context.Context, _, _ string) (bool
 }
 
 func (s *stubBindingGetter) GetBoundThingIds(_ context.Context, _ string) ([]string, error) {
+	s.calls++
 	return s.boundIds, nil
 }

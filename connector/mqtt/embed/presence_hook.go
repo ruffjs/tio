@@ -67,6 +67,13 @@ func (h *presenceHook) OnDisconnect(cl *mqtt.Client, err error, expire bool) {
 	if existing, ok := h.b.svr.Clients.Get(cl.ID); ok && !existing.Closed() {
 		return
 	}
+	// The same thing may have several sessions with different client ids; keep
+	// the thing online until the last one closes.
+	for _, other := range h.b.svr.Clients.GetAll() {
+		if other != cl && !other.Closed() && string(other.Properties.Username) == username {
+			return
+		}
+	}
 
 	now := time.Now()
 	discReason := ""
