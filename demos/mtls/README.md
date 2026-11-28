@@ -119,15 +119,17 @@ go run main.go
 
 ### 6. 运行端到端测试
 
-保持上述 Tio 实例运行，在仓库根目录执行：
+`make test-demo-mtls` 在 `:9000` 和 `:8883` 空闲时会自动构建并在临时目录启动一个
+mTLS 配置的 Tio，跑完测试后清理；如果已有匹配的服务在跑则直接复用。只有一个端口被
+占用时会报错并提示先停掉现有服务。
 
 ```bash
 make test-demo-mtls
 ```
 
-Makefile 会先检查证书文件、`admin/public` API、以及 MQTT TLS 端口 `8883`。TLS 和客户端
-证书认证由真实 MQTT 测试验证。仅执行默认配置下的 `make run` 不满足该测试条件；启动前必须
-先将 mTLS 配置复制或合并到 `config.yaml`。
+如果希望手动控制服务，也可以先按第 4 步启动 Tio，再执行同一个命令。TLS 和客户端
+证书认证由真实 MQTT 测试验证；仅执行默认配置下的 `make run` 不满足该测试条件，
+启动前必须先将 mTLS 配置复制或合并到 `config.yaml`。
 
 ## 验证 mTLS 连接
 

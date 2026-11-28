@@ -26,8 +26,8 @@ help:
 	@echo "  make test-mtls         Run MQTT mTLS integration tests"
 	@echo "  make test-demo-light   Run the external light demo test"
 	@echo "                         Requires legacy/JSON Tio on API 9000 and MQTT 1883"
-	@echo "  make test-demo-mtls    Run the external mTLS demo test"
-	@echo "                         Requires Tio on API 9000 with MQTT TLS on 8883"
+	@echo "  make test-demo-mtls    Run the mTLS demo test"
+	@echo "                         Starts a temporary Tio on :9000/:8883 when free"
 	@echo "  make web-build         Build the web UI"
 	@echo "  make docker-build      Build the Docker image"
 
@@ -142,8 +142,8 @@ preflight-demo-mtls:
 	}
 	@echo "mTLS demo prerequisites passed; certificate authentication will be verified by the test."
 
-test-demo-mtls: preflight-demo-mtls
-	go test -tags=demo ./demos/mtls/device -count=1
+test-demo-mtls:
+	@bash scripts/test-demo-mtls.sh
 
 web-install:
 	cd web && yarn
