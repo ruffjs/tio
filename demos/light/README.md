@@ -22,12 +22,13 @@ Light Demo 启动方法
 2. 启动 demo server `go run demos/light/server/main.go`
 3. 启动 demo device `go run demos/light/device/main.go`
 
-端到端测试只需要启动 Tio，不需要另外启动 demo server 和 demo device。Tio 必须使用
-`admin/public` API 认证、监听 API 端口 `9000` 和明文 MQTT 端口 `1883`，并使用
-`legacy/JSON` 设备协议。测试不会随 `go test ./...` 自动运行；服务启动后，在仓库根目录执行：
+端到端测试只需要启动 Tio，不需要另外启动 demo server 和 demo device。`make test-demo-light`
+在 `:9000` 和 `:1883` 空闲时会自动构建并在临时目录启动一个 legacy/JSON Tio，跑完测试后
+清理；如果已有匹配的服务在跑则直接复用。只有一个端口被占用时会报错并提示先停掉现有服务。
 
 ```bash
 make test-demo-light
 ```
 
-Makefile 会先检查 API 和 MQTT 端口；条件不满足时打印启动提示并退出。
+Tio 必须使用 `admin/public` API 认证、监听 API 端口 `9000` 和明文 MQTT 端口 `1883`，
+并使用 `legacy/JSON` 设备协议。测试不会随 `go test ./...` 自动运行。

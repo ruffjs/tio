@@ -24,8 +24,8 @@ help:
 	@echo "  make test-integration  Run legacy/JSON integration tests"
 	@echo "  make test-protocols    Test all protocol/encoding combinations"
 	@echo "  make test-mtls         Run MQTT mTLS integration tests"
-	@echo "  make test-demo-light   Run the external light demo test"
-	@echo "                         Requires legacy/JSON Tio on API 9000 and MQTT 1883"
+	@echo "  make test-demo-light   Run the light demo test"
+	@echo "                         Starts a temporary Tio on :9000/:1883 when free"
 	@echo "  make test-demo-mtls    Run the mTLS demo test"
 	@echo "                         Starts a temporary Tio on :9000/:8883 when free"
 	@echo "  make web-build         Build the web UI"
@@ -116,8 +116,8 @@ preflight-demo-light:
 	}
 	@echo "Light demo prerequisites passed; Tio must be using legacy/JSON."
 
-test-demo-light: preflight-demo-light
-	go test -tags=demo ./demos/light -count=1
+test-demo-light:
+	@bash scripts/test-demo-light.sh
 
 preflight-demo-mtls:
 	@command -v curl >/dev/null || { echo "error: curl is required"; exit 1; }
