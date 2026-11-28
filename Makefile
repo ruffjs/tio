@@ -5,7 +5,7 @@ VERSION ?= dev
 GIT_COMMIT := $(shell git rev-parse --short HEAD)
 
 .PHONY: help run build test test-race fmt fix fix-diff mod-tidy mod-check vet lint check
-.PHONY: test-repeat test-integration test-integration-dual test-protocols test-mtls
+.PHONY: test-repeat test-integration test-integration-dual test-protocols test-mtls bench fuzz
 .PHONY: preflight-demo-light test-demo-light preflight-demo-mtls test-demo-mtls test-demo-simple
 .PHONY: web-install web-build web-dev docker-build
 .PHONY: nats-cluster-up nats-cluster-down
@@ -17,6 +17,8 @@ help:
 	@echo "  make test              Run normal tests"
 	@echo "  make test-race         Run normal tests with the race detector"
 	@echo "  make test-repeat       Run normal tests twice to catch shared state"
+	@echo "  make bench             Run Go benchmarks"
+	@echo "  make fuzz              Run short fuzz targets"
 	@echo "  make fix               Modernize Go source with go fix"
 	@echo "  make fix-diff          Preview Go modernization changes"
 	@echo "  make lint              Run non-mutating Go checks"
@@ -51,6 +53,17 @@ test-race:
 
 test-repeat:
 	go test -count=2 $$(go list ./... | grep -v '/demos/')
+
+bench:
+	go test -run '^$$' -bench . -benchmem $$(go list ./... | grep -v '/demos/')
+
+fuzz:
+	go test ./auth -run '^$$' -fuzz=FuzzTopicAcl -fuzztime=30s
+	go test ./pkg/codec -run '^$$' -fuzz=FuzzJSONUnmarshal -fuzztime=30s
+	go test ./pkg/codec -run '^$$' -fuzz=FuzzCBORUnmarshal -fuzztime=30s
+	go test ./pkg/protocol -run '^$$' -fuzz=FuzzParseTopic -fuzztime=30s
+	go test ./shadow -run '^$$' -fuzz=FuzzParseQuery -fuzztime=30s
+	go test ./shadow -run '^$$' -fuzz=FuzzMergePatch -fuzztime=30s
 
 fmt:
 	go fmt ./...

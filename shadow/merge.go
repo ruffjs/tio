@@ -1,7 +1,6 @@
 package shadow
 
 import (
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"reflect"
@@ -158,7 +157,6 @@ func isScalar(v any) (bool, error) {
 	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64,
 		float32, float64,
 		string, bool, nil,
-		json.Number,
 		[]any:
 		isScalar = true
 	default:
