@@ -331,91 +331,78 @@ func (s *shadowSvc) Delete(ctx context.Context, thingId string) error {
 	return err
 }
 
+const shadowUpdateAttempts = 3
+
 func (s *shadowSvc) setState(
 	ctx context.Context, thingId string,
 	sr StateReq, isDesired bool) (Shadow, MetaValue, error) {
 
-	var pre Shadow
-	var persisted *Shadow
-	var updatedMeta MetaValue
-	var changed bool
-
-	version := sr.Version
-	var readVersion int64
-	err := s.repo.ExecWithTx(func(txtRepo Repo) error {
-		var ss *Shadow
-		var err error
-		if version == 0 {
-			ss, err = txtRepo.GetForUpdate(ctx, thingId)
-		} else {
-			ss, err = txtRepo.Get(ctx, thingId)
+	var patch StateValue
+	if isDesired {
+		if sr.State.Desired == nil {
+			return Shadow{}, nil, model.ErrShadowFormat
 		}
+		patch = sr.State.Desired
+	} else {
+		if sr.State.Reported == nil {
+			return Shadow{}, nil, model.ErrShadowFormat
+		}
+		patch = sr.State.Reported
+	}
+
+	for attempt := 0; attempt < shadowUpdateAttempts; attempt++ {
+		ss, err := s.repo.Get(ctx, thingId)
 		if err != nil {
-			return err
+			return Shadow{}, nil, err
 		}
 		if ss == nil {
-			return model.ErrNotFound
+			return Shadow{}, nil, model.ErrNotFound
 		}
-		if version != 0 && ss.Version != version {
-			return errors.Wrap(model.ErrVersionConflict,
-				fmt.Sprintf("expect version %d but got %d", ss.Version, version))
+		if sr.Version != 0 && ss.Version != sr.Version {
+			return Shadow{}, nil, errors.Wrap(model.ErrVersionConflict,
+				fmt.Sprintf("expect version %d but got %d", ss.Version, sr.Version))
 		}
-		readVersion = ss.Version
-
-		pre = cloneShadow(*ss)
-
-		var patch StateValue
-		if isDesired {
-			if sr.State.Desired == nil {
-				return model.ErrShadowFormat
-			}
-			patch = sr.State.Desired
-		} else {
-			if sr.State.Reported == nil {
-				return model.ErrShadowFormat
-			}
-			patch = sr.State.Reported
-		}
+		readVersion := ss.Version
+		pre := cloneShadow(*ss)
 
 		currentState := ss.State.Desired
 		if !isDesired {
 			currentState = ss.State.Reported
 		}
+		merged, changed := MergePatch(currentState, patch)
 
-		merged, didChange := MergePatch(currentState, patch)
-		changed = didChange
-
-		if !changed {
-			persisted = ss
-			return nil
+		persisted := ss
+		var updatedMeta MetaValue
+		if changed {
+			updatedMeta = applyMergedState(ss, merged, isDesired, patch)
+			ss.Version++
+			persisted, err = s.repo.Update(ctx, thingId, readVersion, *ss)
+			if err != nil {
+				if errors.Is(err, model.ErrVersionConflict) {
+					continue
+				}
+				return Shadow{}, nil, err
+			}
 		}
 
-		updatedMeta = applyMergedState(ss, merged, isDesired, patch)
-		ss.Version++
+		// Delete after the write: a reader must not repopulate the cache with
+		// the old row between the write and this invalidation.
+		s.cache.Del(thingId)
 
-		persisted, err = txtRepo.Update(ctx, thingId, readVersion, *ss)
-		if err != nil {
-			return err
+		typ := StateTypeReported
+		if isDesired {
+			typ = StateTypeDesired
 		}
-		return nil
-	})
-	if err != nil {
-		return Shadow{}, nil, err
+		slog.Debug("Successfully set shadow", "type", typ, "thingId", thingId, "content", sr)
+
+		s.notifyDeltaState(thingId, sr.ClientToken, &pre, persisted)
+		s.notifyStateUpdate(thingId, sr.ClientToken, &pre, persisted)
+
+		return *persisted, updatedMeta, nil
 	}
-	// Delete after commit: doing it inside the transaction would expose a
-	// window where a reader can repopulate the cache with the old row.
-	s.cache.Del(thingId)
 
-	typ := StateTypeReported
-	if isDesired {
-		typ = StateTypeDesired
-	}
-	slog.Debug("Successfully set shadow", "type", typ, "thingId", thingId, "content", sr)
-
-	s.notifyDeltaState(thingId, sr.ClientToken, &pre, persisted)
-	s.notifyStateUpdate(thingId, sr.ClientToken, &pre, persisted)
-
-	return *persisted, updatedMeta, nil
+	return Shadow{}, nil, errors.Wrap(model.ErrVersionConflict,
+		fmt.Sprintf("retry %d times", shadowUpdateAttempts))
 }
 
 func cloneShadow(src Shadow) Shadow {
