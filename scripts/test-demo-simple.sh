@@ -21,8 +21,38 @@ mqtt_ready() {
 
 run_probe() {
 	cd "$ROOT"
-	TIO_THING_ID="$THING_ID" TIO_DEVICE_PASSWORD="$DEVICE_PASSWORD" \
-		go run ./demos/simple
+	TIO_THING_ID="$THING_ID" go run ./demos/simple
+}
+
+thing_status() {
+	curl --silent --output /dev/null --write-out '%{http_code}' \
+		--user admin:public "http://127.0.0.1:9000/api/v1/things/$THING_ID" 2>/dev/null || true
+}
+
+server_mode() {
+	curl --silent --user admin:public http://127.0.0.1:9000/private/api/config 2>/dev/null |
+		python3 -c 'import sys,json; print(json.load(sys.stdin).get("data",{}).get("protocol",{}).get("mode",""))' 2>/dev/null || true
+}
+
+ensure_thing() {
+	if [ "$(thing_status)" = 200 ]; then
+		# Existing device: keep TIO_DEVICE_PASSWORD when set, otherwise the
+		# probe reads the password from TIO_SQLITE / tio.sqlite.
+		return 0
+	fi
+	echo "device $THING_ID not found on the running Tio; creating it"
+	code=$(curl --silent --output /dev/null --write-out '%{http_code}' \
+		--user admin:public --header 'Content-Type: application/json' \
+		--request POST --data "{\"thingId\":\"$THING_ID\",\"password\":\"$DEVICE_PASSWORD\",\"authType\":\"password\",\"messageProtocol\":\"simple\"}" \
+		http://127.0.0.1:9000/api/v1/things 2>/dev/null || true)
+	case "$code" in
+	200 | 409)
+		export TIO_DEVICE_PASSWORD="$DEVICE_PASSWORD"
+		return 0
+		;;
+	esac
+	echo "error: failed to create probe device $THING_ID (HTTP $code)" >&2
+	return 1
 }
 
 api_ready && api_up=1 || api_up=0
@@ -30,11 +60,20 @@ mqtt_ready && mqtt_up=1 || mqtt_up=0
 
 if [ "$api_up" -eq 1 ] && [ "$mqtt_up" -eq 1 ]; then
 	echo "Using the running Tio on :9000 with MQTT on :$MQTT_PORT"
-	if [ "${TIO_DEVICE_PASSWORD:-}" = "" ] && [ "${TIO_SQLITE:-}" = "" ]; then
-		DEVICE_PASSWORD=""
+	mode=$(server_mode)
+	if [ "$mode" = "legacy" ]; then
+		echo "error: the running Tio is in legacy mode; the simple probe needs simple or dual mode." >&2
+		echo "hint: stop it to let this target start a temporary simple/JSON server." >&2
+		exit 1
 	fi
-	run_probe
-	exit $?
+	ensure_thing
+	if ! run_probe; then
+		echo "hint: the running Tio must use protocol.mode=simple (or dual with a simple thing)." >&2
+		echo "hint: for an existing device, set TIO_DEVICE_PASSWORD or TIO_SQLITE to match the server." >&2
+		echo "hint: stop it to let this target start a temporary simple/JSON server." >&2
+		exit 1
+	fi
+	exit 0
 fi
 
 if [ "$api_up" -eq 1 ] || [ "$mqtt_up" -eq 1 ]; then
@@ -119,7 +158,7 @@ created=0
 for _ in $(seq 1 10); do
 	code=$(curl --silent --output /dev/null --write-out '%{http_code}' \
 		--user admin:public --header 'Content-Type: application/json' \
-		--request POST --data "{\"thingId\":\"$THING_ID\",\"password\":\"$DEVICE_PASSWORD\",\"authType\":\"password\"}" \
+		--request POST --data "{\"thingId\":\"$THING_ID\",\"password\":\"$DEVICE_PASSWORD\",\"authType\":\"password\",\"messageProtocol\":\"simple\"}" \
 		http://127.0.0.1:9000/api/v1/things || true)
 	case "$code" in
 	200) created=1; break ;;
@@ -132,5 +171,6 @@ if [ "$created" -ne 1 ]; then
 	tail -n 40 "$TMP/tio.log" >&2 || true
 	exit 1
 fi
+export TIO_DEVICE_PASSWORD="$DEVICE_PASSWORD"
 
 run_probe
