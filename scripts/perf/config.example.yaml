@@ -1,0 +1,56 @@
+# Copy this file to a run directory next to the tio binary, for example:
+#   mkdir -p /tmp/tio-perf && cp scripts/perf/config.example.yaml /tmp/tio-perf/config.yaml
+#   cd /tmp/tio-perf && /path/to/tio
+#
+# tio reads config.yaml from the process working directory.
+
+api:
+  port: 19000
+  cors: false
+  basicAuth:
+    name: admin
+    password: public
+
+db:
+  type: mysql
+  mysql:
+    host: 127.0.0.1
+    port: 3306
+    user: tio
+    password: public
+    db: tio_perf
+    charset: utf8
+    timezone: Asia%2FShanghai
+    maxIdleConns: 16
+    maxOpenConns: 100
+    connMaxLifetime: 60
+    showSql: false
+
+connector:
+  mqttBroker:
+    tcpPort: 11883
+    wsPort: 0
+    # comqtt 2.6.7 scans every retained message on every SUBSCRIBE when a
+    # storage hook provides StoredRetainedMessages. Keep retained state in
+    # memory for single-node deployments; "none" skips the file/redis hook.
+    storage:
+      type: none
+    superUsers:
+      - name: $biz
+        password: perf-biz
+      - name: $tio
+        password: perf-tio
+
+protocol:
+  defaultEncoding: json
+  mode: dual
+
+shadow:
+  ignoreMetadataFor: []
+
+pprof:
+  port: 16060
+  enabled: true
+
+log:
+  level: info
