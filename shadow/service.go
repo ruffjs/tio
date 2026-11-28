@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"reflect"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"ruff.io/tio/connector"
@@ -114,6 +116,9 @@ type shadowSvc struct {
 	deltaSubscribers    []StateDeltaSubscribe
 	acceptedSubscribers []StateAcceptedSubscribe
 	rejectedSubscribers []StateRejectedSubscribe
+
+	presenceOnce sync.Once
+	presence     atomic.Pointer[presenceBatcher]
 }
 
 func NewSvc(r Repo, a connector.ConnectChecker, cfg Config) Service {
@@ -138,6 +143,9 @@ func NewTestSvc(r Repo, a connector.ConnectChecker, cfg Config) Service {
 }
 
 func (s *shadowSvc) Init(ctx context.Context) {
+	s.presenceOnce.Do(func() {
+		s.presence.Store(newPresenceBatcher(ctx, s.repo, s.cache, 0, 0))
+	})
 	if err := s.doFirstSyncStatus(ctx); err != nil {
 		slog.Error("sync conn status on init", "error", err)
 	}
@@ -190,6 +198,16 @@ func (s *shadowSvc) HandleLocalPresence(ctx context.Context, ci connector.Client
 	} else {
 		s.cache.Del(ci.ClientId)
 	}
+}
+
+// SubmitLocalPresence enqueues into the coalescing batch writer. Before Init
+// starts the writer it falls back to the synchronous path.
+func (s *shadowSvc) SubmitLocalPresence(ci connector.ClientInfo) {
+	if b := s.presence.Load(); b != nil {
+		b.Submit(ci)
+		return
+	}
+	s.HandleLocalPresence(context.Background(), ci)
 }
 
 func (s *shadowSvc) doFirstSyncStatus(ctx context.Context) error {

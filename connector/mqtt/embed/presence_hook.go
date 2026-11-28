@@ -42,6 +42,7 @@ func (h *presenceHook) OnSessionEstablished(cl *mqtt.Client, pk packets.Packet) 
 	if existing, ok := h.b.svr.Clients.Get(cl.ID); !ok || existing.Closed() {
 		return
 	}
+	h.b.markLive(cl.ID, username)
 
 	now := time.Now()
 	h.b.publishPresence(connector.ClientInfo{
@@ -67,12 +68,11 @@ func (h *presenceHook) OnDisconnect(cl *mqtt.Client, err error, expire bool) {
 	if existing, ok := h.b.svr.Clients.Get(cl.ID); ok && !existing.Closed() {
 		return
 	}
+	h.b.markOffline(cl.ID)
 	// The same thing may have several sessions with different client ids; keep
 	// the thing online until the last one closes.
-	for _, other := range h.b.svr.Clients.GetAll() {
-		if other != cl && !other.Closed() && string(other.Properties.Username) == username {
-			return
-		}
+	if h.b.anyLiveClient(username) {
+		return
 	}
 
 	now := time.Now()

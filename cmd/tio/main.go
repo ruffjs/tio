@@ -154,9 +154,13 @@ func main() {
 		log.Fatalf("Configure MQTT broker auth error: %v", err)
 	}
 
-	conn.OnLocalPresence(func(ci connector.ClientInfo) {
-		go shadowSvc.HandleLocalPresence(ctx, ci)
-	})
+	if ps, ok := shadowSvc.(interface{ SubmitLocalPresence(connector.ClientInfo) }); ok {
+		conn.OnLocalPresence(ps.SubmitLocalPresence)
+	} else {
+		conn.OnLocalPresence(func(ci connector.ClientInfo) {
+			go shadowSvc.HandleLocalPresence(ctx, ci)
+		})
+	}
 
 	if err := brg.Start(ctx); err != nil {
 		log.Fatalf("NATS bridge start error: %v", err)

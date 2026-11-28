@@ -44,6 +44,13 @@ type Broker struct {
 	// presence hook; Connected is always refreshed from the live client.
 	clients sync.Map
 
+	// liveByClient/liveByUser index live sessions by authenticated principal.
+	// It keeps IsConnected/ClientInfo O(1) and AllClientInfo O(n) instead of
+	// scanning every broker client per lookup.
+	liveMu       sync.Mutex
+	liveByClient map[string]string
+	liveByUser   map[string]map[string]struct{}
+
 	presenceHandlers []connector.PresenceHandler
 	presenceMu       sync.Mutex
 
@@ -281,12 +288,49 @@ func (b *Broker) IsConnected(thingId string) (bool, error) {
 // anyLiveClient reports whether any live client has thingId as its
 // authenticated principal (username).
 func (b *Broker) anyLiveClient(thingId string) bool {
-	for _, cl := range b.svr.Clients.GetAll() {
-		if string(cl.Properties.Username) == thingId && !cl.Closed() {
-			return true
-		}
+	b.liveMu.Lock()
+	defer b.liveMu.Unlock()
+	return len(b.liveByUser[thingId]) > 0
+}
+
+func (b *Broker) markLive(clientID, username string) {
+	b.liveMu.Lock()
+	defer b.liveMu.Unlock()
+	if b.liveByClient == nil {
+		b.liveByClient = make(map[string]string)
+		b.liveByUser = make(map[string]map[string]struct{})
 	}
-	return false
+	if old, ok := b.liveByClient[clientID]; ok {
+		if old == username {
+			return
+		}
+		b.removeLiveLocked(clientID, old)
+	}
+	b.liveByClient[clientID] = username
+	if b.liveByUser[username] == nil {
+		b.liveByUser[username] = make(map[string]struct{})
+	}
+	b.liveByUser[username][clientID] = struct{}{}
+}
+
+func (b *Broker) markOffline(clientID string) {
+	b.liveMu.Lock()
+	defer b.liveMu.Unlock()
+	if username, ok := b.liveByClient[clientID]; ok {
+		b.removeLiveLocked(clientID, username)
+	}
+}
+
+func (b *Broker) removeLiveLocked(clientID, username string) {
+	delete(b.liveByClient, clientID)
+	set := b.liveByUser[username]
+	if set == nil {
+		return
+	}
+	delete(set, clientID)
+	if len(set) == 0 {
+		delete(b.liveByUser, username)
+	}
 }
 
 func (b *Broker) ClientInfo(thingId string) (connector.ClientInfo, error) {
