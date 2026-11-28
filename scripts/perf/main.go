@@ -6,14 +6,14 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
+	"encoding/json/v2"
 	"flag"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -230,7 +230,7 @@ func getStats() (brokerStats, error) {
 		return brokerStats{}, err
 	}
 	defer resp.Body.Close()
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.UnmarshalRead(resp.Body, &out); err != nil {
 		return brokerStats{}, err
 	}
 	return out.Data, nil
@@ -327,7 +327,7 @@ func percentiles(ds []time.Duration) (p50, p95, p99, max time.Duration) {
 	if len(ds) == 0 {
 		return
 	}
-	sort.Slice(ds, func(i, j int) bool { return ds[i] < ds[j] })
+	slices.Sort(ds)
 	at := func(p float64) time.Duration {
 		i := int(float64(len(ds)-1) * p)
 		return ds[i]
@@ -614,7 +614,7 @@ func storm(devices []*device) {
 	} else {
 		disconnectAll(devices)
 	}
-	for i := 0; i < 60; i++ {
+	for range 60 {
 		time.Sleep(500 * time.Millisecond)
 		if s, err := getStats(); err == nil && s.ClientsConnected == 0 {
 			break

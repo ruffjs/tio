@@ -36,7 +36,7 @@ func (r *presenceRepoSpy) snapshot() [][]connector.ClientInfo {
 }
 
 func TestPresenceBatcherCoalescesLatestState(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	repo := &presenceRepoSpy{}
 	b := newPresenceBatcher(ctx, repo, newCache(), 10*time.Millisecond, 100)
 
@@ -55,7 +55,7 @@ func TestPresenceBatcherCoalescesLatestState(t *testing.T) {
 }
 
 func TestPresenceBatcherFlushesOnCancel(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	repo := &presenceRepoSpy{}
 	b := newPresenceBatcher(ctx, repo, newCache(), time.Hour, 100)
 
@@ -71,11 +71,11 @@ func TestPresenceBatcherFlushesOnCancel(t *testing.T) {
 }
 
 func TestPresenceBatcherCapsBatchSize(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	repo := &presenceRepoSpy{}
 	b := newPresenceBatcher(ctx, repo, newCache(), 5*time.Millisecond, 100)
 
-	for i := 0; i < 250; i++ {
+	for i := range 250 {
 		b.Submit(connector.ClientInfo{
 			ClientId:  fmt.Sprintf("cap-dev-%d", i),
 			Username:  fmt.Sprintf("cap-dev-%d", i),
@@ -95,7 +95,7 @@ func TestPresenceBatcherCapsBatchSize(t *testing.T) {
 }
 
 func TestPresenceBatcherRetriesFailedBatch(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	repo := &presenceRepoSpy{fail: 1}
 	b := newPresenceBatcher(ctx, repo, newCache(), 10*time.Millisecond, 100)
 

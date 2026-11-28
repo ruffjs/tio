@@ -1,7 +1,6 @@
 package shadow
 
 import (
-	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -10,8 +9,7 @@ import (
 )
 
 func BenchmarkPresenceBatcherSubmit(b *testing.B) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := b.Context()
 	repo := &presenceRepoSpy{}
 	batcher := newPresenceBatcher(ctx, repo, newCache(), time.Hour, 1_000_000)
 
@@ -22,8 +20,9 @@ func BenchmarkPresenceBatcherSubmit(b *testing.B) {
 	}
 
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	i := 0
+	for b.Loop() {
 		batcher.Submit(events[i%len(events)])
+		i++
 	}
 }

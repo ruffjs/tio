@@ -7,13 +7,12 @@ import (
 
 func BenchmarkIsConnected50k(b *testing.B) {
 	br := &Broker{liveByUser: make(map[string]map[string]struct{}, 50_000)}
-	for i := 0; i < 50_000; i++ {
+	for i := range 50_000 {
 		user := fmt.Sprintf("bench-user-%d", i)
 		br.liveByUser[user] = map[string]struct{}{"bench-client": {}}
 	}
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		br.anyLiveClient("bench-user-25000")
 	}
 }

@@ -25,7 +25,7 @@ func (r *conflictOnceRepo) Update(ctx context.Context, thingId string, version i
 }
 
 func TestSetDesiredRetriesVersionConflict(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	db := mock.NewSqliteConnTest()
 	require.NoError(t, db.AutoMigrate(&Entity{}, &ConnStatusEntity{}))
 	base := NewShadowRepo(db)

@@ -6,7 +6,7 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
+	"encoding/json/v2"
 	"flag"
 	"fmt"
 	"net/http"
@@ -169,10 +169,7 @@ func reportDevice(i int) bool {
 	if r <= 0 {
 		return false
 	}
-	step := int(1/r + 0.5)
-	if step < 1 {
-		step = 1
-	}
+	step := max(int(1/r+0.5), 1)
 	return i%step == 0
 }
 

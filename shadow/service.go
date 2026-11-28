@@ -350,7 +350,7 @@ func (s *shadowSvc) setState(
 		patch = sr.State.Reported
 	}
 
-	for attempt := 0; attempt < shadowUpdateAttempts; attempt++ {
+	for range shadowUpdateAttempts {
 		ss, err := s.repo.Get(ctx, thingId)
 		if err != nil {
 			return Shadow{}, nil, err

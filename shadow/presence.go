@@ -52,8 +52,7 @@ func newPresenceBatcher(ctx context.Context, repo Repo, cache Cache, interval ti
 		pending:   make(map[string]connector.ClientInfo),
 		wake:      make(chan struct{}, 1),
 	}
-	b.wg.Add(1)
-	go b.loop()
+	b.wg.Go(b.loop)
 	return b
 }
 
@@ -81,7 +80,6 @@ func (b *presenceBatcher) signal() {
 }
 
 func (b *presenceBatcher) loop() {
-	defer b.wg.Done()
 	t := time.NewTicker(b.interval)
 	defer t.Stop()
 	for {

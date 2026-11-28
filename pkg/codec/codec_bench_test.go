@@ -14,8 +14,7 @@ func BenchmarkJSONUnmarshalShadow(b *testing.B) {
 	}
 	data := []byte(benchmarkShadowPayload)
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		var v map[string]any
 		if err := c.Unmarshal(data, &v); err != nil {
 			b.Fatal(err)
@@ -26,8 +25,7 @@ func BenchmarkJSONUnmarshalShadow(b *testing.B) {
 func BenchmarkJSONV1UnmarshalShadow(b *testing.B) {
 	data := []byte(benchmarkShadowPayload)
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		var v map[string]any
 		if err := jsonv1.Unmarshal(data, &v); err != nil {
 			b.Fatal(err)
@@ -53,8 +51,7 @@ func BenchmarkCBORUnmarshalShadow(b *testing.B) {
 		b.Fatal(err)
 	}
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		var v map[string]any
 		if err := c.Unmarshal(data, &v); err != nil {
 			b.Fatal(err)

@@ -9,8 +9,7 @@ import (
 func BenchmarkTopicAclOwnPublish(b *testing.B) {
 	acl := TopicAcl(nil, nil, "dual")
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		acl("client", "dev-1", "$iothub/things/dev-1/shadows/name/default/update", true)
 	}
 }
@@ -21,8 +20,7 @@ func BenchmarkTopicAclCrossThing(b *testing.B) {
 	defer slog.SetDefault(old)
 	acl := TopicAcl(nil, nil, "dual")
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		acl("client", "dev-1", "$iothub/things/dev-2/shadows/name/default/update", true)
 	}
 }
