@@ -51,6 +51,12 @@ type Broker struct {
 	presenceRevision atomic.Uint64
 
 	subId atomic.Int32
+
+	subCtx    context.Context
+	subCancel context.CancelFunc
+	subMu     sync.RWMutex
+	closing   bool
+	subWG     sync.WaitGroup
 }
 
 func (b *Broker) ConfigureAuth(authzFn AuthzFn, aclFn AclFn) error {
@@ -71,6 +77,8 @@ func (b *Broker) Start(ctx context.Context) error {
 	})
 	b.svr = svr
 	b.presenceEpoch = time.Now().UnixMicro()
+	b.subCtx, b.subCancel = context.WithCancel(context.Background())
+	b.closing = false
 
 	if err := svr.AddHook(&authHook{authzFn: b.authzFn, aclFn: b.aclFn}, nil); err != nil {
 		return fmt.Errorf("add auth hook: %w", err)
@@ -239,8 +247,19 @@ func (b *Broker) Subscribe(ctx context.Context, topic string, cb func(connector.
 	}); err != nil {
 		return err
 	}
+	b.subWG.Add(1)
 	go func() {
-		<-ctx.Done()
+		defer b.subWG.Done()
+		select {
+		case <-ctx.Done():
+		case <-b.subCtx.Done():
+			return
+		}
+		b.subMu.RLock()
+		defer b.subMu.RUnlock()
+		if b.closing || b.svr == nil {
+			return
+		}
 		_ = b.svr.Unsubscribe(topic, subId)
 	}()
 	return nil
@@ -317,11 +336,26 @@ func (b *Broker) CloseAll(thingId string) error {
 
 // Shutdown closes the embedded comqtt server. It is idempotent.
 func (b *Broker) Shutdown() error {
+	b.subMu.Lock()
 	if b.svr == nil {
+		b.subMu.Unlock()
 		return nil
 	}
-	err := b.svr.Close()
+	// Wake inline-subscription cleanup goroutines and stop them from touching
+	// the storage hooks while svr.Close tears them down.
+	b.closing = true
+	if b.subCancel != nil {
+		b.subCancel()
+	}
+	svr := b.svr
+	b.subMu.Unlock()
+
+	err := svr.Close()
+
+	b.subMu.Lock()
 	b.svr = nil
+	b.subMu.Unlock()
+	b.subWG.Wait()
 	return err
 }
 

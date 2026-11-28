@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -799,4 +801,32 @@ func mustJSONCodec(t *testing.T) codec.Codec {
 		t.Fatalf("codec.New: %v", err)
 	}
 	return c
+}
+
+// TestBrokerShutdownWithInlineSubscriptions races context cancellation against
+// shutdown. Inline cleanup goroutines must not call Unsubscribe on storage
+// hooks after svr.Close has torn them down (badger panics with a nil deref).
+func TestBrokerShutdownWithInlineSubscriptions(t *testing.T) {
+	for i := 0; i < 10; i++ {
+		b := startBroker(t, config.InnerMqttStorage{
+			Type:     "file",
+			FilePath: filepath.Join(t.TempDir(), "broker.db"),
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		for j := 0; j < 16; j++ {
+			if err := b.Subscribe(ctx, fmt.Sprintf("race/%d", j), func(connector.Message) {}); err != nil {
+				t.Fatalf("Subscribe: %v", err)
+			}
+		}
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cancel()
+		}()
+		if err := b.Shutdown(); err != nil {
+			t.Fatalf("Shutdown: %v", err)
+		}
+		wg.Wait()
+	}
 }
