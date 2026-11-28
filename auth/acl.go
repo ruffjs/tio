@@ -102,7 +102,7 @@ func topicThingId(topic string) (string, bool) {
 // matches a concrete allow prefix.
 func filterAllowed(filter string, allow, deny []string) bool {
 	for _, d := range deny {
-		if filterMatches(filter, d) {
+		if filterMatches(filter, d) || filterOverlapsDeny(filter, d) {
 			return false
 		}
 	}
@@ -112,6 +112,35 @@ func filterAllowed(filter string, allow, deny []string) bool {
 		}
 	}
 	return false
+}
+
+// filterOverlapsDeny reports whether the subscription filter can match a topic
+// inside a denied subtree. A filter like tio/{id}/# or tio/{id}/+ reaches the
+// denied tio/{id}/up/# subtree even though the filter is not a subset of the
+// deny pattern, so it must be rejected too.
+func filterOverlapsDeny(filter, deny string) bool {
+	base := strings.TrimSuffix(deny, "/#")
+	fp := strings.Split(filter, "/")
+	dp := strings.Split(base, "/")
+	for i := 0; i < len(fp); i++ {
+		if fp[i] == "#" {
+			return true
+		}
+		if i >= len(dp) {
+			// The filter is deeper than the denied subtree root, so every
+			// topic it matches is inside that subtree.
+			return true
+		}
+		if fp[i] == "+" {
+			continue
+		}
+		if fp[i] != dp[i] {
+			return false
+		}
+	}
+	// The filter ends at or before the denied root: it overlaps only when it
+	// reaches the root itself.
+	return len(fp) >= len(dp)
 }
 
 // filterMatches reports whether every topic matched by filter is also matched

@@ -58,6 +58,15 @@ func TestTopicAcl(t *testing.T) {
 		{"simple denies legacy", "simple", nil, "dev1", "$iothub/things/dev1/x", false, nil, false},
 		{"simple allows simple", "simple", nil, "dev1", "tio/dev1/up/x", true, nil, true},
 
+		// wildcard subscriptions must not reach denied subtrees
+		{"simple denies thing wildcard covering up", "simple", nil, "dev1", "tio/dev1/#", false, nil, false},
+		{"simple denies single-level covering up", "simple", nil, "dev1", "tio/dev1/+", false, nil, false},
+		{"simple denies up subtree", "simple", nil, "dev1", "tio/dev1/up/#", false, nil, false},
+		{"simple allows down subtree", "simple", nil, "dev1", "tio/dev1/down/#", false, nil, true},
+		{"simple allows event", "simple", nil, "dev1", "tio/dev1/event", false, nil, true},
+		{"dual denies thing wildcard covering up", "dual", nil, "dev1", "tio/dev1/#", false, nil, false},
+		{"legacy allows things wildcard", "legacy", nil, "dev1", "$iothub/things/dev1/#", false, nil, true},
+
 		// gateway binding extends the ACL to bound things
 		{"gateway bound thing", "dual", nil, "gw", "$iothub/things/dev2/x", true, []string{"dev2"}, true},
 		{"gateway unbound thing", "dual", nil, "gw", "$iothub/things/dev3/x", true, []string{"dev2"}, false},
