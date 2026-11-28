@@ -6,6 +6,14 @@
 ./demos/simple/test-device.sh test
 ```
 
+`make test-demo-simple` 在 `:9000` 和 `:1883` 空闲时会自动构建并在临时目录启动一个
+simple/JSON Tio，创建一个测试设备后运行探针，跑完清理；已有匹配服务时直接复用。
+只有一个端口被占用时会报错。
+
+```sh
+make test-demo-simple
+```
+
 参数为 thingId，省略时使用 `test`。脚本从仓库根目录的 `tio.sqlite` 只读获取密码，自动读取服务器模式和设备编码，支持已启用、使用密码认证的 Simple JSON/CBOR 设备。Legacy 部署或 Dual 中的 Legacy 设备会在测试前退出。
 
 默认连接本机 MQTT `1883` 和 HTTP `9000`，HTTP 账号为 `admin`，后端观察账号为 `$biz`，两者默认密码均为 `public`。定制时通过环境变量设置，密码不会写入脚本或输出：

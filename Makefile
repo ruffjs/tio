@@ -6,7 +6,7 @@ GIT_COMMIT := $(shell git rev-parse --short HEAD)
 
 .PHONY: help run build test test-race fmt fix fix-diff mod-tidy mod-check vet lint check
 .PHONY: test-repeat test-integration test-integration-dual test-protocols test-mtls
-.PHONY: preflight-demo-light test-demo-light preflight-demo-mtls test-demo-mtls
+.PHONY: preflight-demo-light test-demo-light preflight-demo-mtls test-demo-mtls test-demo-simple
 .PHONY: web-install web-build web-dev docker-build
 .PHONY: nats-cluster-up nats-cluster-down
 
@@ -28,6 +28,8 @@ help:
 	@echo "                         Starts a temporary Tio on :9000/:1883 when free"
 	@echo "  make test-demo-mtls    Run the mTLS demo test"
 	@echo "                         Starts a temporary Tio on :9000/:8883 when free"
+	@echo "  make test-demo-simple  Run the simple-protocol device probe"
+	@echo "                         Starts a temporary Tio on :9000/:1883 when free"
 	@echo "  make web-build         Build the web UI"
 	@echo "  make docker-build      Build the Docker image"
 
@@ -118,6 +120,9 @@ preflight-demo-light:
 
 test-demo-light:
 	@bash scripts/test-demo-light.sh
+
+test-demo-simple:
+	@bash scripts/test-demo-simple.sh
 
 preflight-demo-mtls:
 	@command -v curl >/dev/null || { echo "error: curl is required"; exit 1; }
