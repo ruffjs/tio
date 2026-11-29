@@ -16,9 +16,11 @@
 - storage：除特别说明外均为 `connector.mqttBroker.storage.type: none`
 - 调参：`kern.ipc.somaxconn=4096`、`ulimit -n` 足够大；`portrange.first/hifirst` 按规模从 32768 扩到 16384（40k）和 4096（50k）
 
-## 1. file/redis storage 在 5k/10k 不可用
+## 1. file/redis storage 在 5k/10k 不可用（历史结果）
 
-comqtt 2.6.7 的订阅路径：
+> 以下数据来自 `startupRetainedHook` 之前的版本。当前分支启动时只读取一次 retained，之后订阅不再访问存储；这些数字不能代表当前版本，file/redis 需要重新压测。
+
+comqtt 2.6.7 的订阅路径（历史版本）：
 
 ```text
 processSubscribe
@@ -39,9 +41,7 @@ processSubscribe
 | 2,000 | 第一波就用了 71s |
 | 5,000 | 5m11s，只有 2,512/5,000 完成 6 条订阅；CPU 峰值约 620%；badger 报 `Transaction Conflict` |
 
-单节点、设备 `CleanSession=true` 的场景，建议使用 `storage.type: none`。retained presence 仍在内存里工作，重启后丢失可接受，因为设备会重连并重新发布 presence。
-
-如果以后需要跨重启 retained、持久会话或集群，需要先改 comqtt：单节点跳过 `mergeRetainedMessagesFromRedis`，或把 retained 消息缓存在内存，不能每条订阅都扫描存储。
+当时单节点、设备 `CleanSession=true` 的场景建议使用 `storage.type: none`。当前分支已通过 `startupRetainedHook` 改为启动时读取一次 retained，之后订阅使用本地 topic 索引；单节点可以重新评估 file/redis，但共享 Redis `keyPrefix` 的多进程部署仍不支持。上游通用修复见 [comqtt issue #199](https://github.com/wind-c/comqtt/issues/199)。
 
 ## 2. 10k 客户端同时断开重连的本机限制
 

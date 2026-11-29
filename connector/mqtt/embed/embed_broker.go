@@ -112,6 +112,8 @@ func (b *Broker) Start(ctx context.Context) error {
 	}
 
 	if err := svr.Serve(); err != nil {
+		_ = svr.Close() // release listeners and hooks opened before Serve failed
+		b.svr = nil
 		return fmt.Errorf("serve: %w", err)
 	}
 	return nil
@@ -121,7 +123,8 @@ func (b *Broker) addStorageHook(svr *mqtt.Server) error {
 	st := b.opt.Storage
 	switch {
 	case st.Type == "file" && st.FilePath != "":
-		if err := svr.AddHook(new(badger.Hook), &badger.Options{Path: st.FilePath}); err != nil {
+		hook := newStartupRetainedHook(new(badger.Hook))
+		if err := svr.AddHook(hook, &badger.Options{Path: st.FilePath}); err != nil {
 			return fmt.Errorf("add badger storage hook: %w", err)
 		}
 		slog.Info("add storage badger hook", "path", st.FilePath)
@@ -130,7 +133,8 @@ func (b *Broker) addStorageHook(svr *mqtt.Server) error {
 		if st.Redis.KeyPrefix != "" {
 			pre = strings.TrimSpace(st.Redis.KeyPrefix)
 		}
-		err := svr.AddHook(new(redis.Hook), &redis.Options{
+		hook := newStartupRetainedHook(new(redis.Hook))
+		err := svr.AddHook(hook, &redis.Options{
 			HPrefix: pre,
 			Options: &redisv9.Options{
 				Addr:     st.Redis.Addr,

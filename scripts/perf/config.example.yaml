@@ -30,9 +30,10 @@ connector:
   mqttBroker:
     tcpPort: 11883
     wsPort: 0
-    # comqtt 2.6.7 scans every retained message on every SUBSCRIBE when a
-    # storage hook provides StoredRetainedMessages. Keep retained state in
-    # memory for single-node deployments; "none" skips the file/redis hook.
+    # tio reads the retained store once at startup; after that subscriptions use
+    # the local topic index. file/redis are safe for single-node persistence,
+    # but do not share a Redis keyPrefix between tio processes without cluster
+    # retained support. "none" keeps retained state in memory only.
     storage:
       type: none
     superUsers:

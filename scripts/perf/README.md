@@ -89,7 +89,7 @@ curl -s -u admin:public http://127.0.0.1:19000/api/v1/mqttBroker/embed/stats
 `config.example.yaml` 的关键点：
 
 - `connector.mqttBroker.storage.type: none`
-  comqtt 2.6.7 在存在 storage hook 时，每次 SUBSCRIBE 都会通过 `StoredRetainedMessages` 全量扫描 retained 消息并 gob 解码。5k/10k 设备下这是平方级开销，file/redis storage 都不适合当前版本的大规模单节点。`none` 表示不挂 storage hook，retained 仍在 comqtt 内存 topic 树中；进程重启后丢失，但设备重连会重新发布 presence。
+  历史版本的 comqtt 在存在 storage hook 时，每次 SUBSCRIBE 都会通过 `StoredRetainedMessages` 全量扫描 retained 并解码；那次压测因此使用 `none`。当前分支的 `startupRetainedHook` 在启动时只读取一次 retained，之后订阅不再访问存储。file/redis 是否满足目标规模需要重新压测；共享 Redis `keyPrefix` 的多进程部署仍不支持。
 - `log.level: info`
   与生产一致；调试时可临时改成 `warn` 降低日志量，但会改变结果口径。
 - `pprof.enabled: true`
@@ -283,7 +283,7 @@ $iothub/things/{id}/ota/task
 
 ## 已知限制
 
-- **comqtt 2.6.7 的 file/redis storage 在 5k/10k 不可用。** 每条 SUBSCRIBE 都会全量扫描 retained 并 gob 解码，5k 时只有 2,512/5,000 完成订阅。单节点、CleanSession 设备使用 `storage.type: none`；根因见 [RESULTS.md](RESULTS.md)。main 分支的 Mochi + Redis 是另一套实现，已单独对照，10k 通过。
+- **历史限制：comqtt 2.6.7 的 file/redis storage 在 5k/10k 曾不可用。** 该结果来自 per-subscribe 全量扫描 retained 的版本；当前分支的 `startupRetainedHook` 启动时只读取一次，之后订阅不访问存储。file/redis 是否满足目标规模需要重新压测；共享 Redis `keyPrefix` 的多进程部署仍不支持。
 - **10k 客户端同时断开重连需要先调大 macOS 端口范围**，否则会 `can't assign requested address`；无 sudo 时用 `-storm-mode kick`。调参后 10k client-mode 重连 100% 成功。
 - **NATS 出口没有系统性 4 倍开销。** shadow 上报的 4s 长尾在 shadow/MySQL 路径；JetStream 新 store 的第一波上报有冷启动长尾，建议预热或限速。
 - **NATS 消费已验证。** 2,000 条 data 全部收到，presence 数量与预期一致，消费 p99 5.65–23.3ms。
@@ -296,7 +296,7 @@ $iothub/things/{id}/ota/task
 ## 排错
 
 - `not Authorized`：设备 ID/密码与 MySQL 中的 Thing 不一致，或没有先 seed。
-- `subscribe timeout`：优先检查是不是 `storage.type: file/redis`；看 tio 日志里的 badger/gob 相关 CPU。
+- `subscribe timeout`：先看启动日志是否成功加载 retained；file/redis 已改为启动读取一次。再看 badger/Redis 启动读取耗时和是否存在共享 `keyPrefix` 的多进程。
 - `can't assign requested address`：本机端口耗尽，见 [RESULTS.md](RESULTS.md) 或本文 macOS 参数。
 - 连接建立慢但 CPU 不高：检查 `kern.ipc.somaxconn`、`ulimit -n` 和 MySQL 连接池。
 - 需要定位 CPU：`curl -o cpu.pprof 'http://127.0.0.1:16060/debug/pprof/profile?seconds=5'`，再 `go tool pprof -top /tmp/tio cpu.pprof`。
