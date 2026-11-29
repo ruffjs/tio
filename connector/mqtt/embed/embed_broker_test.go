@@ -736,6 +736,9 @@ func TestBrokerPresenceLifecycle(t *testing.T) {
 		if on.PresenceEpoch == 0 || on.PresenceEpoch != off.PresenceEpoch {
 			t.Fatalf("presence epoch = connect %d / disconnect %d, want equal non-zero", on.PresenceEpoch, off.PresenceEpoch)
 		}
+		if on.PresenceEpoch <= time.Now().Add(-10*time.Minute).UnixNano() {
+			t.Fatalf("presence epoch = %d, want nanosecond scale newer than legacy rows", on.PresenceEpoch)
+		}
 		if off.PresenceRevision <= on.PresenceRevision {
 			t.Fatalf("presence revision = connect %d / disconnect %d, want increasing", on.PresenceRevision, off.PresenceRevision)
 		}

@@ -84,7 +84,9 @@ func (b *Broker) Start(ctx context.Context) error {
 		Logger:                 slog.Default(),
 	})
 	b.svr = svr
-	b.presenceEpoch = time.Now().UnixMicro()
+	// Older releases wrote nanosecond epochs. A smaller unit here would make
+	// every existing row look newer, so presence updates would never apply.
+	b.presenceEpoch = time.Now().UnixNano()
 	b.subCtx, b.subCancel = context.WithCancel(context.Background())
 	b.closing = false
 
