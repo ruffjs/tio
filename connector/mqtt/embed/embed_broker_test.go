@@ -668,7 +668,7 @@ type testBridge struct {
 	presence chan connector.PresenceEvent
 }
 
-func (tb testBridge) Forward(topic string, payload []byte) {}
+func (tb testBridge) Forward(topic string, payload []byte, qos byte) {}
 
 func (tb testBridge) ForwardPresence(evt connector.PresenceEvent, payload []byte) {
 	tb.presence <- evt

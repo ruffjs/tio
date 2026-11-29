@@ -61,7 +61,9 @@ subscribe:
 
 NATS bridge 是单向出口：`nats.enabled: true` 时只转发白名单内的设备上行（`up/` 中非控制面 type、`event`、`data`、`custom/#`）和一条 `tio.{thingId}.presence`。设备下行、控制面消息和 MQTT retained 状态都只留在 comqtt，且没有 NATS → MQTT 回灌路径。设备消息始终经内嵌 comqtt 接入。
 
-映射到 NATS subject 时，每一级不能包含 `.`、空格、空段或结尾 `/`，也不能包含 `+`/`#`/`*`/`>`。这类 MQTT topic 在 MQTT 侧正常，但 bridge 无法映射，消息会丢弃并计入 `bridge_dropped_total{bridge="nats",reason="invalid_topic"}`。payload 超过 NATS `maxPayload`（默认 1 MB）或 NATS 连接不可用时同样丢弃，计入 `reason="publish"`；该计数器是判断出口是否丢数据的地方。LWT（遗嘱消息）由 broker 代发，不经过 bridge，需要离线事件请使用 Presence。
+映射到 NATS subject 时，每一级不能包含 `.`、空格、空段或结尾 `/`，也不能包含 `+`/`#`/`*`/`>`。这类 MQTT topic 在 MQTT 侧正常，但 bridge 无法映射，消息会丢弃并计入 `bridge_dropped_total{bridge="nats",reason="invalid_topic"}`。QoS 0 直发路径下，payload 超过 NATS `maxPayload`（默认 1 MB）或 NATS 连接不可用时丢弃并计入 `reason="publish"`；QoS >= 1 在 JetStream 开启时进入队列重试，不走这条直发规则。该计数器是判断出口是否丢数据的地方。LWT（遗嘱消息）由 broker 代发，不经过 bridge，需要离线事件请使用 Presence。
+
+QoS >= 1 的设备上行在 JetStream 开启时进入有界内存队列，由 bridge 通过 JetStream ack 发送：失败重试，队列满丢最旧，允许重复（at-least-once）。`nats.bridgeQueue.maxMessages` / `maxBytes` 默认 `8192` / `16m`，可写成 `3m`、`69k`。QoS 0 的 data 和 presence 仍直接 core publish；开启 JetStream 时 `bridge_inflight` / `bridge_queued` / `bridge_sent_total` 可观察队列和发送状态。同一 QoS 内保序；跨 QoS 不保序，后发的 QoS 0 data 可能先于已入队的 QoS 1 event 到达 NATS，消费端不应依赖跨 QoS 顺序。
 
 ## Presence
 

@@ -109,32 +109,33 @@ func TestForwardable(t *testing.T) {
 type fwd struct {
 	topic   string
 	payload []byte
+	qos     byte
 }
 
 type recordingBridge struct {
 	fwd chan fwd
 }
 
-func (rb *recordingBridge) Forward(topic string, payload []byte) {
-	rb.fwd <- fwd{topic: topic, payload: payload}
+func (rb *recordingBridge) Forward(topic string, payload []byte, qos byte) {
+	rb.fwd <- fwd{topic: topic, payload: payload, qos: qos}
 }
 
 func (rb *recordingBridge) ForwardPresence(evt connector.PresenceEvent, payload []byte) {}
 
-func publishAndWait(t *testing.T, c mqtt.Client, topic, payload string) {
+func publishAndWait(t *testing.T, c mqtt.Client, topic, payload string, qos byte) {
 	t.Helper()
-	tok := c.Publish(topic, 1, false, payload)
+	tok := c.Publish(topic, qos, false, payload)
 	if !tok.WaitTimeout(5*time.Second) || tok.Error() != nil {
 		t.Fatalf("publish %q: %v", topic, tok.Error())
 	}
 }
 
-func wantForward(t *testing.T, rb *recordingBridge, topic, payload string) {
+func wantForward(t *testing.T, rb *recordingBridge, topic, payload string, qos byte) {
 	t.Helper()
 	select {
 	case f := <-rb.fwd:
-		if f.topic != topic || string(f.payload) != payload {
-			t.Fatalf("forward = %q/%q, want %q/%q", f.topic, f.payload, topic, payload)
+		if f.topic != topic || string(f.payload) != payload || f.qos != qos {
+			t.Fatalf("forward = %q/%q qos=%d, want %q/%q qos=%d", f.topic, f.payload, f.qos, topic, payload, qos)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatalf("timeout waiting for forward of %q", topic)
@@ -164,15 +165,17 @@ func TestBrokerForwardHook(t *testing.T) {
 	dev := connectPaho(t, b.opt.TcpPort, "dev-fwd")
 	waitConnected(t, b, "dev-fwd")
 
-	// device publishes whitelisted simple and legacy topics -> forwarded
-	publishAndWait(t, dev, "tio/dev-fwd/event", "up-event")
-	wantForward(t, rb, "tio/dev-fwd/event", "up-event")
-	publishAndWait(t, dev, "$iothub/user/things/dev-fwd/x", "up-legacy")
-	wantForward(t, rb, "$iothub/user/things/dev-fwd/x", "up-legacy")
+	// device publishes whitelisted simple and legacy topics -> forwarded with qos
+	publishAndWait(t, dev, "tio/dev-fwd/event", "up-event", 1)
+	wantForward(t, rb, "tio/dev-fwd/event", "up-event", 1)
+	publishAndWait(t, dev, "tio/dev-fwd/data", "qos0-data", 0)
+	wantForward(t, rb, "tio/dev-fwd/data", "qos0-data", 0)
+	publishAndWait(t, dev, "$iothub/user/things/dev-fwd/x", "up-legacy", 1)
+	wantForward(t, rb, "$iothub/user/things/dev-fwd/x", "up-legacy", 1)
 
 	// device publishes control-plane topics -> not forwarded
-	publishAndWait(t, dev, "tio/dev-fwd/up/shadow_get", "{}")
-	publishAndWait(t, dev, "$iothub/things/dev-fwd/shadows/name/default/update", "{}")
+	publishAndWait(t, dev, "tio/dev-fwd/up/shadow_get", "{}", 1)
+	publishAndWait(t, dev, "$iothub/things/dev-fwd/shadows/name/default/update", "{}", 1)
 	assertNoForward(t, rb)
 
 	// inline (server) publish -> not forwarded even for a whitelisted topic

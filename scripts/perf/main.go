@@ -53,6 +53,7 @@ var (
 	natsPass  = flag.String("nats-pass", "perf-biz", "NATS consumer password")
 	dataN     = flag.Int("data-sample", 0, "devices publishing forwardable data")
 	dataMode  = flag.String("data-mode", "simple", "data topic mode: simple or legacy")
+	dataQos   = flag.Int("data-qos", 1, "QoS for -data-sample publishes (0, 1, or 2)")
 )
 
 type device struct {
@@ -533,7 +534,7 @@ func publishData(devices []*device) int {
 			}
 			payload := fmt.Sprintf(`{"i":%d,"t":%d}`, idx, time.Now().UnixNano())
 			t0 := time.Now()
-			tok := d.client.Publish(topic, 1, false, []byte(payload))
+			tok := d.client.Publish(topic, byte(*dataQos), false, []byte(payload))
 			if !tok.WaitTimeout(15*time.Second) || tok.Error() != nil {
 				mu.Lock()
 				fail++
@@ -704,6 +705,10 @@ func startSampler(stop <-chan struct{}) {
 
 func main() {
 	flag.Parse()
+	if *dataQos < 0 || *dataQos > 2 {
+		fmt.Fprintf(os.Stderr, "-data-qos must be 0, 1, or 2\n")
+		os.Exit(2)
+	}
 	if *scenario == "seed" {
 		seed()
 		return

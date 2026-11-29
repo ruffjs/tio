@@ -175,6 +175,38 @@ var (
 		[]string{"bridge", "reason"},
 	)
 
+	BridgeSent = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "bridge_sent_total",
+			Help: "Total messages accepted by an outbound bridge",
+		},
+		[]string{"bridge"},
+	)
+
+	BridgeRetried = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "bridge_retried_total",
+			Help: "Total outbound bridge publish retries",
+		},
+		[]string{"bridge"},
+	)
+
+	BridgeInflight = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "bridge_inflight",
+			Help: "Messages currently waiting for an outbound bridge ack",
+		},
+		[]string{"bridge"},
+	)
+
+	BridgeQueued = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "bridge_queued",
+			Help: "Messages currently queued for an outbound bridge",
+		},
+		[]string{"bridge"},
+	)
+
 	MQTTBrokerPacketsSent = prometheus.NewCounter(
 		prometheus.CounterOpts{
 			Name: "mqtt_broker_packets_sent_total",
@@ -214,6 +246,10 @@ func init() {
 
 		// Outbound bridge metrics
 		BridgeDropped,
+		BridgeSent,
+		BridgeRetried,
+		BridgeInflight,
+		BridgeQueued,
 	)
 }
 

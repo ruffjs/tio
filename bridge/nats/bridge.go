@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync/atomic"
 	"time"
 
 	"ruff.io/tio/config"
+	"ruff.io/tio/metrics"
 
 	"github.com/nats-io/nats.go"
 )
@@ -24,6 +26,12 @@ type JetStreamOptions struct {
 	MaxAgeSeconds int64
 }
 
+// QueueOptions bounds the in-memory reliable-egress queue.
+type QueueOptions struct {
+	MaxMessages int
+	MaxBytes    int64
+}
+
 // Config configures the optional NATS bridge.
 type Config struct {
 	Enabled      bool
@@ -33,9 +41,15 @@ type Config struct {
 	AppClient    config.NatsClientConfig
 	SystemClient config.NatsClientConfig
 	JetStream    JetStreamOptions
+	Queue        QueueOptions
 }
 
-const streamName = "TIO_MQTT"
+const (
+	streamName              = "TIO_MQTT"
+	defaultQueueMaxMessages = 8192
+	defaultQueueMaxBytes    = 16 << 20
+	shutdownDrainTimeout    = 3 * time.Second
+)
 
 // Bridge is the optional outbound NATS bridge. It implements the
 // connector/mqtt/embed.Bridge interface (Forward/ForwardPresence).
@@ -47,11 +61,29 @@ type Bridge struct {
 	srv     *NatsServer
 	js      nats.JetStreamContext
 
+	core     publisher
+	reliable publisher
+	queue    *memQueue
+	worker   *queueWorker
+
+	workerCancel context.CancelFunc
+	workerDone   chan struct{}
+	stopping     atomic.Bool
 	lastDropWarn atomic.Int64
 }
 
 func New(cfg Config, superUsers []config.UserPassword) (*Bridge, error) {
-	return &Bridge{cfg: cfg, superUsers: superUsers}, nil
+	if cfg.Queue.MaxMessages == 0 {
+		cfg.Queue.MaxMessages = defaultQueueMaxMessages
+	}
+	if cfg.Queue.MaxBytes == 0 {
+		cfg.Queue.MaxBytes = defaultQueueMaxBytes
+	}
+	b := &Bridge{cfg: cfg, superUsers: superUsers}
+	b.queue = newMemQueue(cfg.Queue.MaxMessages, cfg.Queue.MaxBytes,
+		func(reason, topic string) { b.drop(reason, topic, nil) },
+		func(depth int) { metrics.BridgeQueued.WithLabelValues(bridgeName).Set(float64(depth)) })
+	return b, nil
 }
 
 func (b *Bridge) Enabled() bool { return b.cfg.Enabled }
@@ -82,7 +114,8 @@ func (b *Bridge) Start(ctx context.Context) error {
 
 		nc, err := nats.Connect(srv.ClientURL(),
 			nats.UserInfo(b.cfg.AppClient.User, b.cfg.AppClient.Password),
-			nats.Name("tio-nats-bridge"))
+			nats.Name("tio-nats-bridge"),
+			nats.FlusherTimeout(5*time.Second))
 		if err != nil {
 			srv.Shutdown()
 			return fmt.Errorf("connect embedded nats: %w", err)
@@ -93,13 +126,20 @@ func (b *Bridge) Start(ctx context.Context) error {
 	case "external":
 		nc, err := nats.Connect(b.cfg.URL,
 			nats.UserInfo(b.cfg.AppClient.User, b.cfg.AppClient.Password),
-			nats.Name("tio-nats-bridge"))
+			nats.Name("tio-nats-bridge"),
+			nats.FlusherTimeout(5*time.Second))
 		if err != nil {
 			return fmt.Errorf("connect external nats: %w", err)
 		}
 		b.appConn = nc
 	default:
 		return fmt.Errorf("unknown nats mode %q", b.cfg.Mode)
+	}
+
+	b.core = corePublisher{conn: b.appConn}
+	if int64(b.cfg.Queue.MaxBytes) < b.appConn.MaxPayload() {
+		slog.Warn("nats bridge queue maxBytes is smaller than one max NATS message",
+			"maxBytes", b.cfg.Queue.MaxBytes, "maxPayload", b.appConn.MaxPayload())
 	}
 
 	if b.cfg.JetStream.Enabled {
@@ -113,9 +153,24 @@ func (b *Bridge) Start(ctx context.Context) error {
 			b.cleanup()
 			return err
 		}
+		b.reliable = jetStreamPublisher{js: js}
+		b.startWorker(b.reliable)
+	} else {
+		slog.Warn("nats bridge JetStream disabled: QoS >= 1 uplinks use core publish (at-most-once); set nats.jetStream.enabled for reliable delivery")
 	}
 
 	return nil
+}
+
+func (b *Bridge) startWorker(p publisher) {
+	b.workerDone = make(chan struct{})
+	wctx, cancel := context.WithCancel(context.Background())
+	b.workerCancel = cancel
+	b.worker = newQueueWorker(b.queue, p, b.drop)
+	go func() {
+		defer close(b.workerDone)
+		b.worker.run(wctx)
+	}()
 }
 
 func (b *Bridge) cleanup() {
@@ -154,10 +209,27 @@ func (b *Bridge) ensureStream() error {
 	return nil
 }
 
-// Shutdown closes the bridge connections but keeps the fields non-nil:
-// Forward may still run concurrently and nats.Conn is safe to use after Close
-// (it returns ErrConnectionClosed), whereas nil-ing it would create a race.
+// Shutdown drains the worker for up to 3s, then closes the connections. The
+// fields stay non-nil so a concurrent Forward still sees a closed conn.
 func (b *Bridge) Shutdown() error {
+	b.stopping.Store(true)
+
+	if b.worker != nil {
+		b.queue.close()
+		select {
+		case <-b.workerDone:
+		case <-time.After(shutdownDrainTimeout):
+			if b.workerCancel != nil {
+				b.workerCancel()
+			}
+			select {
+			case <-b.workerDone:
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+		b.queue.discard("stopped")
+	}
+
 	if b.appConn != nil {
 		b.appConn.Close()
 	}

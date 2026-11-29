@@ -2,7 +2,9 @@ package nats
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
@@ -47,13 +49,102 @@ func TestForwardCountsDrops(t *testing.T) {
 	require.NoError(t, b.Start(context.Background()))
 
 	before := bridgeDropped(t, "invalid_topic")
-	b.Forward("tio/dev1/#", []byte("x"))
+	b.Forward("tio/dev1/#", []byte("x"), 1)
 	require.Equal(t, before+1, bridgeDropped(t, "invalid_topic"))
 
 	require.NoError(t, b.Shutdown())
-	before = bridgeDropped(t, "publish")
-	b.Forward("tio/dev1/data", []byte("x"))
+	before = bridgeDropped(t, "stopped")
+	b.Forward("tio/dev1/data", []byte("x"), 1)
+	require.Equal(t, before+1, bridgeDropped(t, "stopped"))
+}
+
+func TestForwardCountsPublishFailure(t *testing.T) {
+	core := &fakePublisher{fn: func(context.Context, int, string, []byte) error {
+		return errors.New("boom")
+	}}
+	q, _ := newTestQueue(8, 1<<20)
+	b := &Bridge{core: core, queue: q}
+
+	before := bridgeDropped(t, "publish")
+	b.Forward("tio/dev1/data", []byte("x"), 0)
 	require.Equal(t, before+1, bridgeDropped(t, "publish"))
+}
+
+func TestForwardQoS0BypassesQueue(t *testing.T) {
+	core := &fakePublisher{}
+	q, _ := newTestQueue(8, 1<<20)
+	b := &Bridge{core: core, reliable: &fakePublisher{}, queue: q}
+
+	b.Forward("tio/dev1/data", []byte("x"), 0)
+	require.Equal(t, 1, core.callCount())
+	require.Zero(t, q.len())
+}
+
+func TestForwardQoS1WithoutJetStreamUsesCore(t *testing.T) {
+	core := &fakePublisher{}
+	q, _ := newTestQueue(8, 1<<20)
+	b := &Bridge{core: core, queue: q}
+
+	b.Forward("tio/dev1/up/ota_status", []byte("x"), 1)
+	require.Equal(t, 1, core.callCount())
+	require.Zero(t, q.len())
+}
+
+func TestForwardQoS1Queues(t *testing.T) {
+	core := &fakePublisher{}
+	reliable := &fakePublisher{}
+	q, _ := newTestQueue(8, 1<<20)
+	b := &Bridge{core: core, reliable: reliable, queue: q}
+	b.startWorker(reliable)
+	defer b.Shutdown()
+
+	sentBefore := bridgeMetricValue(t, "bridge_sent_total", bridgeName)
+	b.Forward("tio/dev1/up/ota_status", []byte("x"), 1)
+	require.Eventually(t, func() bool { return reliable.callCount() == 1 },
+		time.Second, 5*time.Millisecond)
+	require.Zero(t, q.len())
+	require.Equal(t, sentBefore+1, bridgeMetricValue(t, "bridge_sent_total", bridgeName))
+}
+
+func TestForwardAfterShutdownCountsStopped(t *testing.T) {
+	core := &fakePublisher{}
+	q, _ := newTestQueue(8, 1<<20)
+	b := &Bridge{core: core, queue: q}
+	b.stopping.Store(true)
+
+	before := bridgeDropped(t, "stopped")
+	b.Forward("tio/dev1/data", []byte("x"), 0)
+	require.Zero(t, core.callCount())
+	require.Equal(t, before+1, bridgeDropped(t, "stopped"))
+}
+
+func TestBridgeFlusherTimeout(t *testing.T) {
+	cfg := testBridgeConfig(t)
+	b, err := New(cfg, nil)
+	require.NoError(t, err)
+	require.NoError(t, b.Start(context.Background()))
+	defer b.Shutdown()
+	require.Equal(t, 5*time.Second, b.AppConn().Opts.FlusherTimeout)
+}
+
+func TestBridgeShutdownStopsWorker(t *testing.T) {
+	q, _ := newTestQueue(8, 1<<20)
+	reliable := &fakePublisher{fn: func(ctx context.Context, attempt int, subject string, payload []byte) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}}
+	b := &Bridge{core: &fakePublisher{}, reliable: reliable, queue: q}
+	b.startWorker(reliable)
+	require.True(t, q.push(qmsg("slow", "x")))
+
+	start := time.Now()
+	require.NoError(t, b.Shutdown())
+	require.Less(t, time.Since(start), 4*time.Second)
+	select {
+	case <-b.workerDone:
+	default:
+		t.Fatal("worker still running after Shutdown")
+	}
 }
 
 func bridgeDropped(t *testing.T, reason string) float64 {

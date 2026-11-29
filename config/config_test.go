@@ -244,6 +244,7 @@ func validSingleNatsConfig() NatsConfig {
 		AppClient:    NatsClientConfig{User: "$tio-app", Password: "public"},
 		SystemClient: NatsClientConfig{User: "$tio-sys", Password: "public"},
 		JetStream:    NatsJetStreamConfig{Enabled: true, StoreDir: "./data/nats"},
+		BridgeQueue:  NatsBridgeQueueConfig{MaxMessages: 8192, MaxBytes: 16 << 20},
 	}
 }
 

@@ -161,7 +161,7 @@ PID=$(cat /tmp/tio-perf/tio.pid)
 /tmp/perf -scenario all -n 10000 -prefix lamp \
   -wave 2000 -concurrency 512 \
   -downlink-sample 256 -uplink-sample 2000 -uplink-concurrency 128 \
-  -data-sample 2000 \
+  -data-sample 2000 -data-qos 1 \
   -nats-url nats://127.0.0.1:14222 \
   -nats-user '$biz' -nats-pass perf-biz \
   -storm-mode client -pid "$PID"
@@ -241,6 +241,7 @@ wait
 | `-storm-wait` | 断开后等待多久再重连，默认 0 |
 | `-nats-url` / `-nats-user` / `-nats-pass` | NATS 消费者地址和凭据；不填则不启动消费者 |
 | `-data-sample` | 抽多少台发布可被 NATS 转发的设备数据 |
+| `-data-qos` | `-data-sample` 的发布 QoS，默认 1；`0` 测协议路径，`1` 测可靠队列 |
 | `-data-mode` | 数据 topic：`simple`（`tio/{id}/data`）或 `legacy`（`$iothub/user/things/{id}/property`） |
 | `-profile` | `basic` 或 `lamp`；`lamp` 执行路灯常规交互 |
 | `-get-timeout` | lamp get/update 等待 accepted 的超时，默认 5s |

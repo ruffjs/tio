@@ -12,6 +12,10 @@ func FromConfig(cfg config.NatsConfig) Config {
 		Server:       cfg.Server,
 		AppClient:    cfg.AppClient,
 		SystemClient: cfg.SystemClient,
+		Queue: QueueOptions{
+			MaxMessages: cfg.BridgeQueue.MaxMessages,
+			MaxBytes:    int64(cfg.BridgeQueue.MaxBytes),
+		},
 		JetStream: JetStreamOptions{
 			Enabled:       cfg.JetStream.Enabled,
 			StoreDir:      cfg.JetStream.StoreDir,

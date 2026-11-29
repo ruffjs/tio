@@ -1,6 +1,8 @@
 package nats
 
 import (
+	"bytes"
+	"context"
 	"log/slog"
 	"time"
 
@@ -13,12 +15,17 @@ const (
 	dropWarnInterval = 10 * time.Second
 )
 
-// Forward publishes a device uplink to NATS. It is egress-only and never
-// blocks on a NATS ack: conversion or publish failures are counted and dropped.
-// shortcut: a stalled NATS socket can still block this call and the MQTT read
-// loop; queue the forward if that latency is unacceptable.
-func (b *Bridge) Forward(topic string, payload []byte) {
-	if b.appConn == nil {
+// Forward publishes a device uplink to NATS. QoS 0 goes straight to core NATS;
+// QoS >= 1 is queued for JetStream when enabled. Conversion or publish failures
+// are counted and dropped.
+// shortcut: a stalled NATS socket can still block the QoS 0/core path and the
+// MQTT read loop for up to FlusherTimeout (5s); queue that path if unacceptable.
+func (b *Bridge) Forward(topic string, payload []byte, qos byte) {
+	if b.core == nil {
+		return
+	}
+	if b.stopping.Load() {
+		b.drop("stopped", topic, nil)
 		return
 	}
 	subject, err := subjectOf(topic)
@@ -26,18 +33,24 @@ func (b *Bridge) Forward(topic string, payload []byte) {
 		b.drop("invalid_topic", topic, err)
 		return
 	}
-	if err := b.appConn.Publish(subject, payload); err != nil {
-		b.drop("publish", topic, err)
+	if qos == 0 || b.reliable == nil {
+		if err := b.core.Publish(context.Background(), subject, payload); err != nil {
+			b.drop("publish", topic, err)
+			return
+		}
+		metrics.BridgeSent.WithLabelValues(bridgeName).Inc()
+		return
 	}
+	b.queue.push(queuedMsg{subject: subject, topic: topic, payload: bytes.Clone(payload)})
 }
 
 // ForwardPresence publishes a single presence message for a thing.
 func (b *Bridge) ForwardPresence(evt connector.PresenceEvent, payload []byte) {
-	if b.appConn == nil {
+	if b.core == nil {
 		return
 	}
 	subject := presenceSubject(evt.ThingId)
-	if err := b.appConn.Publish(subject, payload); err != nil {
+	if err := b.core.Publish(context.Background(), subject, payload); err != nil {
 		b.drop("publish", connector.TopicPresenceEvent(evt.ThingId), err)
 	}
 }

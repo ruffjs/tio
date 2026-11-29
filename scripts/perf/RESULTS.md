@@ -353,3 +353,30 @@ NATS 开启后的 10k：
 - 2 vCPU Linux 对照
 - file storage 在调参后的复测（算法问题，预计仍失败）
 - 多轮取中位数；当前 connect/storm 时间波动较大，建议后续每组跑 3 轮
+
+## 8. NATS bridge 内存队列回归（2026-11-29）
+
+分支 `feat_comqtt_nats`，内存队列实现（QoS>=1 入队，JetStream ack）。本机 8 核 macOS + MySQL 8.0.23（库 `tio_perf_queue`），10k 设备，embedded NATS + JetStream 开启，`storage.type: none`，队列默认 8192 条 / 16 MiB。为隔离 data 路径，使用 `-skip-downlink -skip-uplink -skip-storm`，只跑连接 + 2,000 条 data。
+
+| 路径 | data 发送 | NATS 收到 | PUBACK p99 | 消费 p99 |
+|---|---:|---:|---:|---:|
+| QoS 0（core，`-data-qos 0`） | 2,000 | 2,000 | 4.05ms | 49.4ms |
+| QoS 1（内存队列 + JetStream，`-data-qos 1`） | 2,000 | 2,000 | 12.65ms | 106.1ms |
+| 2026-11-28 基线（QoS1 core，无队列，commit `0ac612b`） | 2,000 | 2,000 | 3.98ms | 5.65ms |
+
+加大到 10,000 条 data（`-data-sample 10000`，仍隔离 data 路径）：
+
+| 路径 | data 发送 | NATS 收到 | queue_full | PUBACK p99 | 消费 p99 |
+|---|---:|---:|---:|---:|---:|
+| QoS 0 core | 10,000 | 10,000 | 0 | 3.92ms | 111.4ms |
+| QoS 1，队列 8192/16m（默认） | 10,000 | 8,372 | 1,628 | 9.78ms | 412.2ms |
+| QoS 1，队列 20,000/64m | 10,000 | 10,000 | 0 | 19.02ms | 570.5ms |
+
+- 默认队列在 ~52k msg/s 的 10k 集中突发下丢最旧 1,628 条，`queue_full` 计数与缺口一致；没有其他丢弃。
+- 把队列放大到 20k 后不再丢，但消费 p99 从 412ms 升到 570ms，PUBACK p99 从 9.78ms 升到 19ms：吞吐瓶颈仍是单 worker 的同步 JetStream ack，队列只决定“丢还是等”。
+- QoS 0 core 路径 10k 全部到达，PUBACK p99 与 2k 时一致（约 4ms）。
+
+- QoS 0 与基线基本一致，说明 core 路径没有退化。
+- QoS 1 全部 2,000 条到达，`bridge_queued=0`、`bridge_inflight=0`、无丢弃；队列能吸收突发并排空。
+- 单 worker、单 inflight 的同步 JetStream ack 在 2,000 条集中突发（data 阶段 64ms，约 31k msg/s）下产生长尾：PUBACK p99 12.65ms、消费 p99 106ms。实际 QoS 1 event/OTA 上报速率远低于这个突发；如果这个长尾不可接受，需要引入有界 async inflight 窗口或批量发送（另行设计）。
+- 本次没有重跑完整 downlink/uplink/storm 组合；上面的 2026-11-28 基线来自完整跑。

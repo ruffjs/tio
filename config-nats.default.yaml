@@ -33,6 +33,11 @@ nats:
     # Default consumer limit per JetStream stream. 0 uses the NATS default,
     # -1 disables the default limit.
     defaultMaxConsumers: 80000
+  # In-memory egress queue for QoS >= 1 device uplinks. Oldest messages are
+  # dropped when either limit is reached. Enable JetStream for reliable acks.
+  bridgeQueue:
+    maxMessages: 8192
+    maxBytes: 16m
   # Embedded NATS server settings (embedded mode).
   server:
     # Unique name for this NATS server node.

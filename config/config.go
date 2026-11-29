@@ -14,10 +14,17 @@ import (
 
 	_ "embed"
 
+	"github.com/go-viper/mapstructure/v2"
 	"github.com/spf13/viper"
 	"ruff.io/tio/db/mysql"
 	"ruff.io/tio/db/sqlite"
 )
+
+var natsDecodeHook = viper.DecodeHook(mapstructure.ComposeDecodeHookFunc(
+	mapstructure.StringToTimeDurationHookFunc(),
+	mapstructure.StringToSliceHookFunc(","),
+	mapstructure.TextUnmarshallerHookFunc(),
+))
 
 var (
 	Version   = ""
@@ -230,7 +237,7 @@ func loadNats(main *viper.Viper, cfg *Config) error {
 		}
 	}
 
-	if err := nats.UnmarshalExact(&cfg.Nats); err != nil {
+	if err := nats.UnmarshalExact(&cfg.Nats, natsDecodeHook); err != nil {
 		return fmt.Errorf("decode NATS config: %w", err)
 	}
 
@@ -255,7 +262,7 @@ func loadNats(main *viper.Viper, cfg *Config) error {
 		} else {
 			return fmt.Errorf("read NATS config %q: missing top-level nats key", filename)
 		}
-		if err := nats.UnmarshalExact(&cfg.Nats); err != nil {
+		if err := nats.UnmarshalExact(&cfg.Nats, natsDecodeHook); err != nil {
 			return fmt.Errorf("decode NATS config: %w", err)
 		}
 		cfg.Nats.ConfigFile = filename
@@ -274,14 +281,20 @@ type Connector struct {
 }
 
 type NatsConfig struct {
-	Enabled      bool                `json:"enabled" mapstructure:"enabled"`
-	Mode         string              `json:"mode" mapstructure:"mode"`
-	URL          string              `json:"url" mapstructure:"url"`
-	ConfigFile   string              `json:"configFile" mapstructure:"configFile"`
-	Server       NatsServerConfig    `json:"server" mapstructure:"server"`
-	AppClient    NatsClientConfig    `json:"appClient" mapstructure:"appClient"`
-	SystemClient NatsClientConfig    `json:"systemClient" mapstructure:"systemClient"`
-	JetStream    NatsJetStreamConfig `json:"jetStream" mapstructure:"jetStream"`
+	Enabled      bool                  `json:"enabled" mapstructure:"enabled"`
+	Mode         string                `json:"mode" mapstructure:"mode"`
+	URL          string                `json:"url" mapstructure:"url"`
+	ConfigFile   string                `json:"configFile" mapstructure:"configFile"`
+	Server       NatsServerConfig      `json:"server" mapstructure:"server"`
+	AppClient    NatsClientConfig      `json:"appClient" mapstructure:"appClient"`
+	SystemClient NatsClientConfig      `json:"systemClient" mapstructure:"systemClient"`
+	JetStream    NatsJetStreamConfig   `json:"jetStream" mapstructure:"jetStream"`
+	BridgeQueue  NatsBridgeQueueConfig `json:"bridgeQueue" mapstructure:"bridgeQueue"`
+}
+
+type NatsBridgeQueueConfig struct {
+	MaxMessages int      `json:"maxMessages" mapstructure:"maxMessages"`
+	MaxBytes    ByteSize `json:"maxBytes" mapstructure:"maxBytes"`
 }
 
 type NatsJetStreamConfig struct {
@@ -346,6 +359,13 @@ func ValidateNatsConfig(cfg NatsConfig, dbType string) error {
 
 	s := cfg.Server
 	isMultiNode := len(s.Routes) > 0
+
+	if cfg.BridgeQueue.MaxMessages < 1 {
+		return fmt.Errorf("nats bridgeQueue.maxMessages must be >= 1")
+	}
+	if cfg.BridgeQueue.MaxBytes <= 0 {
+		return fmt.Errorf("nats bridgeQueue.maxBytes must be > 0")
+	}
 
 	if s.ServerName == "" {
 		return fmt.Errorf("nats server.serverName must not be empty")

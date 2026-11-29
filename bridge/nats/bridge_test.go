@@ -1,7 +1,9 @@
 package nats
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"sync"
 	"testing"
 	"time"
@@ -33,7 +35,7 @@ func TestBridgeEmbeddedForward(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, nc.Flush())
 
-	b.Forward("tio/dev1/data", []byte("up-data"))
+	b.Forward("tio/dev1/data", []byte("up-data"), 1)
 	b.ForwardPresence(connector.PresenceEvent{ThingId: "dev1", EventType: connector.EventConnected}, []byte("presence-payload"))
 
 	got := make(map[string][]byte, 2)
@@ -72,7 +74,7 @@ func TestBridgeShutdownConcurrentForward(t *testing.T) {
 				case <-stop:
 					return
 				default:
-					b.Forward("tio/dev1/data", []byte("x"))
+					b.Forward("tio/dev1/data", []byte("x"), 1)
 				}
 			}
 		}()
@@ -106,10 +108,50 @@ func TestBridgeDisabled(t *testing.T) {
 	require.Nil(t, b.JetStream())
 
 	// Forward/ForwardPresence must be no-ops, not panics.
-	b.Forward("tio/dev1/data", []byte("x"))
+	b.Forward("tio/dev1/data", []byte("x"), 1)
 	b.ForwardPresence(connector.PresenceEvent{ThingId: "dev1"}, []byte("y"))
 
 	require.NoError(t, b.Shutdown())
+}
+
+func TestBridgeWarnsWhenJetStreamDisabled(t *testing.T) {
+	cfg := testBridgeConfig(t)
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+
+	b, err := New(cfg, nil)
+	require.NoError(t, err)
+	require.NoError(t, b.Start(context.Background()))
+	defer b.Shutdown()
+
+	require.Contains(t, buf.String(), "JetStream disabled")
+}
+
+func TestBridgeEmbeddedJetStreamForwardsQoS1(t *testing.T) {
+	cfg := testBridgeConfig(t)
+	cfg.JetStream = JetStreamOptions{Enabled: true, StoreDir: t.TempDir()}
+	b, err := New(cfg, nil)
+	require.NoError(t, err)
+	require.NoError(t, b.Start(context.Background()))
+	defer b.Shutdown()
+
+	nc, err := nats.Connect(b.ClientURL(),
+		nats.UserInfo(cfg.AppClient.User, cfg.AppClient.Password),
+		nats.Timeout(2*time.Second))
+	require.NoError(t, err)
+	defer nc.Close()
+
+	sub, err := nc.SubscribeSync("tio.>")
+	require.NoError(t, err)
+	require.NoError(t, nc.Flush())
+
+	b.Forward("tio/dev1/up/ota_status", []byte("reliable"), 1)
+	msg, err := sub.NextMsg(3 * time.Second)
+	require.NoError(t, err)
+	require.Equal(t, "tio.dev1.up.ota_status", msg.Subject)
+	require.Equal(t, []byte("reliable"), msg.Data)
 }
 
 func TestBridgeEmbeddedJetStream(t *testing.T) {

@@ -21,7 +21,7 @@ type AclFn = auth.AclFn
 // Bridge is the optional outbound bridge (NATS). Inline publishes (server
 // downlink, presence) are forwarded by the publish hook in a later task.
 type Bridge interface {
-	Forward(topic string, payload []byte)
+	Forward(topic string, payload []byte, qos byte)
 	ForwardPresence(evt connector.PresenceEvent, payload []byte)
 }
 

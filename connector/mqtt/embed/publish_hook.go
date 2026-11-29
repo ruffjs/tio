@@ -24,7 +24,7 @@ func (h *publishHook) Provides(b byte) bool {
 
 func (h *publishHook) OnPublish(cl *mqtt.Client, pk packets.Packet) (packets.Packet, error) {
 	if h.b.bridge != nil && !cl.Net.Inline && forwardable(h.b.opt.ProtocolMode, pk.TopicName) {
-		h.b.bridge.Forward(pk.TopicName, pk.Payload)
+		h.b.bridge.Forward(pk.TopicName, pk.Payload, pk.FixedHeader.Qos)
 	}
 	return pk, nil
 }
