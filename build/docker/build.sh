@@ -25,6 +25,7 @@ function build_docker() {
   docker build --build-arg version=${version} --build-arg gitCommit=${gitCommit} \
     --platform $PLATFORM \
     -t $repo:$version \
+    -t $repo:latest \
     -f build/docker/Dockerfile .
 }
 

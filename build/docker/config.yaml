@@ -1,0 +1,9 @@
+# Container overrides for docker-compose. Everything else comes from the
+# embedded config.default.yaml.
+# Keeping state under /app/data lets the tio-data volume persist both the
+# SQLite database and the comqtt file storage.
+db:
+  sqlite:
+    filePath: ./data/tio.sqlite
+protocol:
+  mode: dual

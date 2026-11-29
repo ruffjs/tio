@@ -1,28 +1,16 @@
-version: "3"
-
 services:
   tio:
+    image: tio:latest
     container_name: tio
     restart: always
-    image: tio:${TIO_VERSION}
     volumes:
-      - ../config.yaml:/user/app/tio/config.yaml
+      # Container-only config; the repo root config.yaml is for local runs.
+      - ./config.yaml:/app/config.yaml:ro
+      - tio-data:/app/data # persists SQLite and comqtt/NATS state
     ports:
-      - 9090:9090
-  emqx:
-    container_name: emqx2
-    image: emqx/emqx:${EMQX_VERSION}
-    restart: always
-    ports:
-      - 1883:1883
-      - 8083:8083
-      - 8084:8084
-      - 8883:8883
-      - 18083:18083
-    #    volumes:
-    #      - ./vol-emqx-data:/opt/emqx/data
-    healthcheck:
-      test: [ "CMD", "/opt/emqx/bin/emqx_ctl", "status" ]
-      interval: 5s
-      timeout: 25s
-      retries: 5
+      - 9000:9000 # REST API + web UI
+      - 1883:1883 # MQTT
+      - 8083:8083 # MQTT over WebSocket
+
+volumes:
+  tio-data:

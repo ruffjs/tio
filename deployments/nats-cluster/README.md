@@ -35,7 +35,7 @@ Each `configs/node-N.yaml` references `configs/nats-node-N.yaml`; Compose mounts
 ## Prerequisites
 
 - Docker and Docker Compose v2
-- tio Docker image built: `docker build -t tio:latest -f build/docker/Dockerfile .`
+- tio Docker image built: run `bash build/docker/build.sh` from the repo root (it builds the web UI and tags `tio:latest`)
 
 ## Start / Stop
 
