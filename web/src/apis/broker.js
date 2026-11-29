@@ -1,7 +1,7 @@
 import client from "./client";
 
-export const getBrokerOverview = () =>
-  client.http.get(`api/v1/mqttBroker/monitor/overview`);
+export const getNATSOverview = (range) =>
+  client.http.get(`api/v1/nats/overview`, { params: { range } });
 
 export const getBrokerConnections = (params) =>
   client.http.get(`api/v1/mqttBroker/monitor/connections`, { params });

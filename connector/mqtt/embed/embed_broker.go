@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -483,38 +484,6 @@ func (b *Broker) publishPresence(ci connector.ClientInfo) {
 	}
 }
 
-func (b *Broker) AllClients() []Client {
-	if b.svr == nil {
-		return nil
-	}
-	l := b.svr.Clients.GetAll()
-	rl := make([]Client, 0, len(l))
-	for _, c := range l {
-		sbs := make([]packets.Subscription, 0)
-		for _, s := range c.State.Subscriptions.GetAll() {
-			sbs = append(sbs, s)
-		}
-		rl = append(rl, Client{
-			Properties: ClientProperties{
-				Will:            c.Properties.Will,
-				Username:        c.Properties.Username,
-				ProtocolVersion: c.Properties.ProtocolVersion,
-				Clean:           c.Properties.Clean,
-			},
-			State: ClientState{
-				StopCause:       c.StopCause(),
-				InflightSize:    c.State.Inflight.Len(),
-				Subscriptions:   sbs,
-				Keepalive:       c.State.Keepalive,
-				ServerKeepalive: c.State.ServerKeepalive,
-			},
-			Net: c.Net,
-			ID:  c.ID,
-		})
-	}
-	return rl
-}
-
 func (b *Broker) StatsInfo() *system.Info {
 	if b.svr == nil {
 		return nil
@@ -522,24 +491,130 @@ func (b *Broker) StatsInfo() *system.Info {
 	return b.svr.Info
 }
 
-type Client struct {
-	Properties ClientProperties
-	State      ClientState
-	Net        mqtt.ClientConnection
-	ID         string
+// ClientSummary is the per-client view used by the monitoring page. It avoids
+// copying the client's subscription set for list queries.
+type ClientSummary struct {
+	ClientID        string    `json:"clientId"`
+	ThingID         string    `json:"thingId"`
+	Remote          string    `json:"remote"`
+	Listener        string    `json:"listener"`
+	ProtocolVersion byte      `json:"protocolVersion"`
+	Clean           bool      `json:"clean"`
+	Connected       bool      `json:"connected"`
+	Keepalive       uint16    `json:"keepalive"`
+	ConnectedAt     time.Time `json:"connectedAt"`
+	Subscriptions   int       `json:"subscriptions"`
+	Inflight        int       `json:"inflight"`
+	BytesIn         int64     `json:"bytesIn"`
+	BytesOut        int64     `json:"bytesOut"`
 }
 
-type ClientState struct {
-	StopCause       error
-	InflightSize    int
-	Subscriptions   []packets.Subscription
-	Keepalive       uint16
-	ServerKeepalive bool
+type ClientPage struct {
+	Page     int             `json:"page"`
+	PageSize int             `json:"pageSize"`
+	Total    int             `json:"total"`
+	Items    []ClientSummary `json:"items"`
 }
 
-type ClientProperties struct {
-	Will            mqtt.Will
-	Username        []byte
-	ProtocolVersion byte
-	Clean           bool
+type ClientSubscription struct {
+	Filter            string   `json:"filter"`
+	QoS               byte     `json:"qos"`
+	ShareName         []string `json:"shareName,omitempty"`
+	NoLocal           bool     `json:"noLocal"`
+	RetainAsPublished bool     `json:"retainAsPublished"`
+}
+
+type ClientDetail struct {
+	ClientSummary
+	SubscriptionList []ClientSubscription `json:"subscriptionList"`
+}
+
+// ClientsPage filters, sorts and pages clients in memory, including offline
+// persistent sessions. The list marks each row with Connected.
+func (b *Broker) ClientsPage(page, pageSize int, query string) ClientPage {
+	if page < 1 {
+		page = 1
+	}
+	if pageSize < 1 {
+		pageSize = 20
+	}
+	if pageSize > 200 {
+		pageSize = 200
+	}
+	if b.svr == nil {
+		return ClientPage{Page: page, PageSize: pageSize}
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	items := make([]ClientSummary, 0)
+	for _, c := range b.svr.Clients.GetAll() {
+		if c.Net.Inline {
+			continue // broker-internal client, not a device
+		}
+		s := b.clientSummary(c)
+		if q != "" &&
+			!strings.Contains(strings.ToLower(s.ClientID), q) &&
+			!strings.Contains(strings.ToLower(s.ThingID), q) {
+			continue
+		}
+		items = append(items, s)
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].ClientID < items[j].ClientID })
+	total := len(items)
+	start := (page - 1) * pageSize
+	if start > total {
+		start = total
+	}
+	end := min(start+pageSize, total)
+	return ClientPage{Page: page, PageSize: pageSize, Total: total, Items: items[start:end]}
+}
+
+func (b *Broker) ClientDetail(id string) (ClientDetail, bool) {
+	if b.svr == nil {
+		return ClientDetail{}, false
+	}
+	c, ok := b.svr.Clients.Get(id)
+	if !ok || c.Net.Inline {
+		return ClientDetail{}, false
+	}
+	d := ClientDetail{ClientSummary: b.clientSummary(c)}
+	if c.State.Subscriptions != nil {
+		for _, sub := range c.State.Subscriptions.GetAll() {
+			d.SubscriptionList = append(d.SubscriptionList, ClientSubscription{
+				Filter:            sub.Filter,
+				QoS:               sub.Qos,
+				ShareName:         sub.ShareName,
+				NoLocal:           sub.NoLocal,
+				RetainAsPublished: sub.RetainAsPublished,
+			})
+		}
+	}
+	sort.Slice(d.SubscriptionList, func(i, j int) bool {
+		return d.SubscriptionList[i].Filter < d.SubscriptionList[j].Filter
+	})
+	return d, true
+}
+
+func (b *Broker) clientSummary(c *mqtt.Client) ClientSummary {
+	c.RLock()
+	defer c.RUnlock()
+	s := ClientSummary{
+		ClientID:        c.ID,
+		ThingID:         string(c.Properties.Username),
+		Remote:          c.Net.Remote,
+		Listener:        c.Net.Listener,
+		ProtocolVersion: c.Properties.ProtocolVersion,
+		Clean:           c.Properties.Clean,
+		Connected:       !c.Closed(),
+		Keepalive:       c.State.Keepalive,
+		ConnectedAt:     c.ConnectedAt,
+		BytesIn:         c.BytesRecv(),
+		BytesOut:        c.BytesSent(),
+	}
+	if c.State.Subscriptions != nil {
+		s.Subscriptions = c.State.Subscriptions.Len()
+	}
+	if c.State.Inflight != nil {
+		s.Inflight = c.State.Inflight.Len()
+	}
+	return s
 }

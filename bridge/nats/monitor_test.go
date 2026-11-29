@@ -1,4 +1,4 @@
-package broker
+package nats
 
 import (
 	"testing"
@@ -74,7 +74,7 @@ func TestSampleAndOverview(t *testing.T) {
 	srv := &fakeServer{
 		varz: &server.Varz{Name: "node-1", Version: "2.15.3", Connections: 2},
 	}
-	m := New(srv, nil, Options{Interval: 15 * time.Second, History: time.Hour})
+	m := NewMonitor(srv, nil, Options{Interval: 15 * time.Second, History: time.Hour})
 	m.sample()
 	require.Len(t, m.samples, 1)
 
@@ -122,7 +122,7 @@ func TestConnectionsUsesNATSPagination(t *testing.T) {
 		conns[i] = mqttConn(uint64(i+1), "dev", 0)
 	}
 	srv := &fakeServer{conns: conns}
-	m := New(srv, nil, Options{})
+	m := NewMonitor(srv, nil, Options{})
 
 	page, err := m.Connections(ConnQuery{Page: 3, PageSize: 10})
 	require.NoError(t, err)
@@ -143,7 +143,7 @@ func TestConnectionsSortPassthrough(t *testing.T) {
 	for _, field := range []string{"cid", "start", "subs", "pending", "msgs_to", "msgs_from", "bytes_to", "bytes_from", "last", "idle", "uptime", "rtt"} {
 		t.Run(field, func(t *testing.T) {
 			srv := &fakeServer{}
-			m := New(srv, nil, Options{})
+			m := NewMonitor(srv, nil, Options{})
 			_, err := m.Connections(ConnQuery{Sort: field})
 			require.NoError(t, err)
 			require.NotNil(t, srv.lastOpts)
@@ -154,7 +154,7 @@ func TestConnectionsSortPassthrough(t *testing.T) {
 	for _, field := range []string{"", "bogus", "stop", "reason"} {
 		t.Run("fallback_"+field, func(t *testing.T) {
 			srv := &fakeServer{}
-			m := New(srv, nil, Options{})
+			m := NewMonitor(srv, nil, Options{})
 			_, err := m.Connections(ConnQuery{Sort: field})
 			require.NoError(t, err)
 			assert.Equal(t, server.BySubs, srv.lastOpts.Sort)
@@ -167,7 +167,7 @@ func TestConnectionsIncludesAllConnectionTypes(t *testing.T) {
 		mqttConn(1, "dev-1", 0),
 		{Cid: 2, Type: "nats", Name: "tio-app-internal", NumSubs: 3, IP: "10.0.0.5", Port: 5000, InBytes: 100, OutBytes: 200},
 	}}
-	m := New(srv, nil, Options{})
+	m := NewMonitor(srv, nil, Options{})
 
 	page, err := m.Connections(ConnQuery{PageSize: 10})
 	require.NoError(t, err)
@@ -188,7 +188,7 @@ func TestConnectionsExactClientID(t *testing.T) {
 		mqttConn(1, "alpha", 0),
 		mqttConn(2, "bravo", 5),
 	}}
-	m := New(srv, nil, Options{})
+	m := NewMonitor(srv, nil, Options{})
 
 	page, err := m.Connections(ConnQuery{ClientID: "bravo"})
 	require.NoError(t, err)
@@ -218,7 +218,7 @@ func TestConnectionDetail(t *testing.T) {
 		Uptime:   "2s",
 		RTT:      "3ms",
 	}}}
-	m := New(srv, nil, Options{})
+	m := NewMonitor(srv, nil, Options{})
 
 	detail, err := m.Connection(9)
 	require.NoError(t, err)
@@ -241,26 +241,26 @@ func TestConnectionDetail(t *testing.T) {
 }
 
 func TestConsumerUsage(t *testing.T) {
-	ok := New(&fakeServer{}, &fakeStreams{info: &nats.StreamInfo{
+	ok := NewMonitor(&fakeServer{}, &fakeStreams{info: &nats.StreamInfo{
 		Config: nats.StreamConfig{MaxConsumers: 100},
 		State:  nats.StreamState{Consumers: 7},
 	}}, Options{}).consumerUsage()
 	assert.Equal(t, ConsumerUsage{Stream: StreamName, State: "ok", Usage: 7, Limit: 100, LimitState: "limited"}, ok)
 
-	inherited := New(&fakeServer{}, &fakeStreams{info: &nats.StreamInfo{
+	inherited := NewMonitor(&fakeServer{}, &fakeStreams{info: &nats.StreamInfo{
 		Config: nats.StreamConfig{MaxConsumers: -1},
 	}}, Options{ServerDefaultMaxConsumers: 80000}).consumerUsage()
 	assert.Equal(t, 80000, inherited.Limit)
 	assert.Equal(t, "limited", inherited.LimitState)
 
-	unlimited := New(&fakeServer{}, &fakeStreams{info: &nats.StreamInfo{}}, Options{}).consumerUsage()
+	unlimited := NewMonitor(&fakeServer{}, &fakeStreams{info: &nats.StreamInfo{}}, Options{}).consumerUsage()
 	assert.Equal(t, -1, unlimited.Limit)
 	assert.Equal(t, "unlimited", unlimited.LimitState)
 
-	missing := New(&fakeServer{}, &fakeStreams{err: nats.ErrStreamNotFound}, Options{}).consumerUsage()
+	missing := NewMonitor(&fakeServer{}, &fakeStreams{err: nats.ErrStreamNotFound}, Options{}).consumerUsage()
 	assert.Equal(t, "not_created", missing.State)
 
-	unknown := New(&fakeServer{}, &fakeStreams{err: assert.AnError}, Options{}).consumerUsage()
+	unknown := NewMonitor(&fakeServer{}, &fakeStreams{err: assert.AnError}, Options{}).consumerUsage()
 	assert.Equal(t, "unknown", unknown.State)
 	assert.Equal(t, "unknown", unknown.LimitState)
 }

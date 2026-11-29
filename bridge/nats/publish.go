@@ -39,6 +39,7 @@ func (b *Bridge) Forward(topic string, payload []byte, qos byte) {
 			return
 		}
 		metrics.BridgeSent.WithLabelValues(bridgeName).Inc()
+		b.sent.Add(1)
 		return
 	}
 	b.queue.push(queuedMsg{subject: subject, topic: topic, payload: bytes.Clone(payload)})
@@ -57,6 +58,12 @@ func (b *Bridge) ForwardPresence(evt connector.PresenceEvent, payload []byte) {
 
 func (b *Bridge) drop(reason, topic string, err error) {
 	metrics.BridgeDropped.WithLabelValues(bridgeName, reason).Inc()
+	b.dropMu.Lock()
+	if b.dropped == nil {
+		b.dropped = map[string]uint64{}
+	}
+	b.dropped[reason]++
+	b.dropMu.Unlock()
 
 	now := time.Now().UnixNano()
 	last := b.lastDropWarn.Load()

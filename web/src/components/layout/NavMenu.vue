@@ -28,20 +28,31 @@
         </el-icon>
         <span>{{ $t('rules.navTitle') }}</span>
       </el-menu-item>
-      <el-menu-item index="/broker" route="/broker">
+      <el-menu-item index="/mqtt-broker" route="/mqtt-broker">
         <el-icon>
           <Connection />
         </el-icon>
-        <span>{{ $t('broker.navTitle') }}</span>
+        <span>{{ $t('mqttBroker.navTitle') }}</span>
+      </el-menu-item>
+      <el-menu-item v-if="showNats" index="/nats" route="/nats">
+        <el-icon>
+          <NatsIcon />
+        </el-icon>
+        <span>{{ $t('nats.navTitle') }}</span>
       </el-menu-item>
     </el-menu>
   </div>
 </template>
 
 <script setup>
+import { computed } from "vue";
 import { useRoute } from "vue-router";
+import { useStore } from "vuex";
+import NatsIcon from "@/components/icons/NatsIcon.vue";
 
 const emit = defineEmits(["navigate"]);
+const store = useStore();
+const showNats = computed(() => store.state.app.tioConfig?.nats?.enabled === true);
 defineProps({
   flat: Boolean,
 });

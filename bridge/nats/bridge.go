@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -70,6 +71,12 @@ type Bridge struct {
 	workerDone   chan struct{}
 	stopping     atomic.Bool
 	lastDropWarn atomic.Int64
+
+	sent     atomic.Uint64
+	retried  atomic.Uint64
+	inflight atomic.Int64
+	dropMu   sync.Mutex
+	dropped  map[string]uint64
 }
 
 func New(cfg Config, superUsers []config.UserPassword) (*Bridge, error) {
@@ -79,7 +86,7 @@ func New(cfg Config, superUsers []config.UserPassword) (*Bridge, error) {
 	if cfg.Queue.MaxBytes == 0 {
 		cfg.Queue.MaxBytes = defaultQueueMaxBytes
 	}
-	b := &Bridge{cfg: cfg, superUsers: superUsers}
+	b := &Bridge{cfg: cfg, superUsers: superUsers, dropped: map[string]uint64{}}
 	b.queue = newMemQueue(cfg.Queue.MaxMessages, cfg.Queue.MaxBytes,
 		func(reason, topic string) { b.drop(reason, topic, nil) },
 		func(depth int) { metrics.BridgeQueued.WithLabelValues(bridgeName).Set(float64(depth)) })
@@ -167,6 +174,9 @@ func (b *Bridge) startWorker(p publisher) {
 	wctx, cancel := context.WithCancel(context.Background())
 	b.workerCancel = cancel
 	b.worker = newQueueWorker(b.queue, p, b.drop)
+	b.worker.onSent = func() { b.sent.Add(1) }
+	b.worker.onRetry = func() { b.retried.Add(1) }
+	b.worker.onInflight = func(v int64) { b.inflight.Store(v) }
 	go func() {
 		defer close(b.workerDone)
 		b.worker.run(wctx)

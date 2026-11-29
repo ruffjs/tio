@@ -61,7 +61,7 @@ import { useStore } from "vuex";
 import { useI18n } from "vue-i18n";
 import useThingsAndShadows from "@/reactives/useThingsAndShadows";
 import { ElNotification } from "element-plus";
-import { getUri, recreateClient } from "@/apis";
+import { getConfig, getUri, recreateClient } from "@/apis";
 import useTheme from "@/reactives/useTheme";
 
 const { t } = useI18n();
@@ -118,6 +118,12 @@ const submitForm = async () => {
       localStorage.setItem("$tiopg/user/auth", auth);
       store.commit("user/setState", { auth });
       if (await updateThings()) {
+        try {
+          const c = await getConfig();
+          store.dispatch("app/tioConfig", c.data);
+        } catch (error) {
+          // The config is only used for menu visibility; login still succeeds.
+        }
         router.push("/");
       } else {
         ElNotification({

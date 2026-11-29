@@ -197,7 +197,7 @@ func TestMain(m *testing.M) {
 	httpCon.Add(thingWs)
 	httpCon.Add(api.MQTTBrokerService(mqttBroker.CloseAll, thingSvc, nil).
 		Filter(api.BasicAuthMiddleware(cfg.API.BasicAuth.Name, cfg.API.BasicAuth.Password)))
-	httpCon.Add(mqtthttp.Service(testCtx, mqttBroker))
+	httpCon.Add(mqtthttp.Service(testCtx, mqttBroker, nil))
 
 	httpSvr = httptest.NewServer(httpCon)
 

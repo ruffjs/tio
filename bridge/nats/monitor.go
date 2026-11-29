@@ -1,4 +1,4 @@
-package broker
+package nats
 
 import (
 	"context"
@@ -9,14 +9,12 @@ import (
 
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+	hist "ruff.io/tio/pkg/monitor"
 )
 
 const (
 	// StreamName is the JetStream stream the NATS bridge uses.
 	StreamName = "TIO_MQTT"
-
-	DefaultInterval = 15 * time.Second
-	DefaultHistory  = time.Hour
 
 	DefaultPageSize = 20
 	MaxPageSize     = 200
@@ -66,8 +64,9 @@ type StreamInfoer interface {
 }
 
 type Options struct {
-	Interval time.Duration
-	History  time.Duration
+	Interval    time.Duration
+	History     time.Duration
+	HistoryFile string
 	// ServerDefaultMaxConsumers is the effective server-level consumer limit (<=0 means unlimited).
 	ServerDefaultMaxConsumers int
 }
@@ -86,24 +85,36 @@ type Monitor struct {
 	streams StreamInfoer
 	opt     Options
 
-	mu      sync.RWMutex
-	samples []sample
-	node    string
-	version string
+	mu          sync.RWMutex
+	samples     []sample
+	node        string
+	version     string
+	store       *hist.Store[sample]
+	lastRewrite time.Time
 }
 
-func New(srv Server, streams StreamInfoer, opt Options) *Monitor {
+func NewMonitor(srv Server, streams StreamInfoer, opt Options) *Monitor {
 	if opt.Interval <= 0 {
-		opt.Interval = DefaultInterval
+		opt.Interval = hist.DefaultInterval
 	}
 	if opt.History <= 0 {
-		opt.History = DefaultHistory
+		opt.History = hist.DefaultHistory
 	}
-	return &Monitor{srv: srv, streams: streams, opt: opt}
+	return &Monitor{
+		srv:     srv,
+		streams: streams,
+		opt:     opt,
+		store:   hist.NewStore(opt.HistoryFile, func(s sample) time.Time { return s.Time }, opt.History, int(time.Minute/opt.Interval)),
+	}
 }
 
-// Start samples immediately and then on every interval until ctx is done.
+// Start loads persisted samples, samples immediately, and then samples on
+// every interval until ctx is done.
 func (m *Monitor) Start(ctx context.Context) {
+	m.mu.Lock()
+	m.samples = trimSamples(m.store.Load(), m.maxSamples())
+	m.lastRewrite = time.Now()
+	m.mu.Unlock()
 	m.sample()
 	go func() {
 		ticker := time.NewTicker(m.opt.Interval)
@@ -138,13 +149,36 @@ func (m *Monitor) sample() {
 	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.node = v.Name
 	m.version = v.Version
 	m.samples = append(m.samples, s)
 	if over := len(m.samples) - m.maxSamples(); over > 0 {
 		m.samples = m.samples[over:]
 	}
+	var rewrite []sample
+	if time.Since(m.lastRewrite) >= time.Hour {
+		m.lastRewrite = time.Now()
+		rewrite = append([]sample(nil), m.samples...)
+	}
+	m.mu.Unlock()
+
+	m.store.Append(s)
+	if rewrite != nil {
+		m.store.Rewrite(rewrite)
+	}
+}
+
+// Close flushes buffered samples and closes the history file. Call it before
+// the NATS server shuts down.
+func (m *Monitor) Close() {
+	m.store.Close()
+}
+
+func trimSamples(s []sample, max int) []sample {
+	if len(s) > max {
+		return s[len(s)-max:]
+	}
+	return s
 }
 
 type SeriesPoint struct {
@@ -173,17 +207,37 @@ type Overview struct {
 	Series      []SeriesPoint `json:"series"`
 }
 
+// Overview keeps the legacy 1h window used by the old monitoring endpoint.
 func (m *Monitor) Overview() Overview {
+	return m.OverviewRange(time.Hour)
+}
+
+// OverviewRange returns the series for d. 12h and 24h are thinned to 30s and
+// 60s points; the rate gap grows with the display step.
+func (m *Monitor) OverviewRange(d time.Duration) Overview {
+	if d <= 0 {
+		d = 6 * time.Hour
+	}
 	m.mu.RLock()
-	samples := append([]sample(nil), m.samples...)
+	cutoff := time.Now().Add(-d)
+	start := len(m.samples)
+	for i := len(m.samples) - 1; i >= 0; i-- {
+		if m.samples[i].Time.Before(cutoff) {
+			break
+		}
+		start = i
+	}
+	samples := append([]sample(nil), m.samples[start:]...)
 	node, version := m.node, m.version
 	m.mu.RUnlock()
 
+	step := hist.Step(d)
+	samples = hist.Thin(samples, step)
 	ov := Overview{
 		Node:     node,
 		Version:  version,
 		Consumer: m.consumerUsage(),
-		Series:   buildSeries(samples, m.opt.Interval),
+		Series:   buildSeries(samples, m.opt.Interval*time.Duration(step)),
 	}
 	if n := len(samples); n > 0 {
 		ov.SampledAt = samples[n-1].Time

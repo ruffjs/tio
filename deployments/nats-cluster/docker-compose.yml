@@ -8,6 +8,7 @@ services:
       - ./configs/node-1.yaml:/app/config.yaml:ro
       - ./configs/nats-node-1.yaml:/app/nats-node-1.yaml:ro
       - node1-data:/app/data/nats
+      - node1-monitor:/app/data/monitor
     ports:
       - "4222:4222"
       - "6222:6222"
@@ -26,6 +27,7 @@ services:
       - ./configs/node-2.yaml:/app/config.yaml:ro
       - ./configs/nats-node-2.yaml:/app/nats-node-2.yaml:ro
       - node2-data:/app/data/nats
+      - node2-monitor:/app/data/monitor
     ports:
       - "4223:4222"
       - "6223:6222"
@@ -44,6 +46,7 @@ services:
       - ./configs/node-3.yaml:/app/config.yaml:ro
       - ./configs/nats-node-3.yaml:/app/nats-node-3.yaml:ro
       - node3-data:/app/data/nats
+      - node3-monitor:/app/data/monitor
     ports:
       - "4224:4222"
       - "6224:6222"
@@ -78,4 +81,7 @@ volumes:
   node1-data:
   node2-data:
   node3-data:
+  node1-monitor:
+  node2-monitor:
+  node3-monitor:
   mysql-data:

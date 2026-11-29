@@ -74,7 +74,7 @@ type InnerMqttBroker struct {
 	KeyFile           string           `json:"-" mapstructure:"keyFile"`
 	ClientCAFile      string           `json:"-" mapstructure:"clientCaFile"`
 	RequireClientCert bool             `json:"requireClientCert" mapstructure:"requireClientCert"`
-	Storage           InnerMqttStorage `json:"storage"`
+	Storage           InnerMqttStorage `json:"-" mapstructure:"storage"`
 	SuperUsers        []UserPassword   `json:"superUsers"`
 	MaximumInflight   uint16           `json:"maximumInflight"`
 }
@@ -111,7 +111,7 @@ type Config struct {
 		Typ    string        `json:"type" mapstructure:"type"`
 		Mysql  mysql.Config  `json:"mysql"`
 		Sqlite sqlite.Config `json:"sqlite"`
-	} `json:"db"`
+	} `json:"-" mapstructure:"db"`
 	Auth struct {
 		// AllowPasswordBootstrap lets a thing with an empty AuthValue store the
 		// first password it presents. Off by default.
@@ -283,7 +283,7 @@ type Connector struct {
 type NatsConfig struct {
 	Enabled      bool                  `json:"enabled" mapstructure:"enabled"`
 	Mode         string                `json:"mode" mapstructure:"mode"`
-	URL          string                `json:"url" mapstructure:"url"`
+	URL          string                `json:"-" mapstructure:"url"`
 	ConfigFile   string                `json:"configFile" mapstructure:"configFile"`
 	Server       NatsServerConfig      `json:"server" mapstructure:"server"`
 	AppClient    NatsClientConfig      `json:"appClient" mapstructure:"appClient"`

@@ -2,11 +2,16 @@
   <div class="broker-view">
     <header class="workspace-toolbar">
       <div class="toolbar-copy">
-        <h1>{{ $t('broker.title') }}</h1>
-        <p>{{ $t('broker.subtitle') }}</p>
+        <h1>{{ $t('nats.title') }}</h1>
+        <p>{{ $t('nats.subtitle') }}</p>
       </div>
       <div class="toolbar-actions">
-        <span class="refresh-label">{{ $t('broker.autoRefresh') }}</span>
+        <el-select v-model="range" size="small" class="range-select">
+          <el-option value="3h" :label="$t('nats.range3h')" />
+          <el-option value="6h" :label="$t('nats.range6h')" />
+          <el-option value="12h" :label="$t('nats.range12h')" />
+          <el-option value="24h" :label="$t('nats.range24h')" />
+        </el-select>
         <el-select v-model="refreshSeconds" size="small" class="refresh-select">
           <el-option :value="0" :label="$t('broker.refreshOff')" />
           <el-option
@@ -16,177 +21,124 @@
             :label="$t('broker.seconds', { n })"
           />
         </el-select>
-        <el-button :loading="loadingOverview" icon="Refresh" @click="refreshAll()">
-          {{ $t('common.refresh') }}
-        </el-button>
+        <span class="sampled-at">{{ sampledAtText }}</span>
+        <el-tooltip :content="$t('common.refresh')" placement="top">
+          <el-button
+            link
+            size="small"
+            :aria-label="$t('common.refresh')"
+            :loading="loadingOverview"
+            icon="Refresh"
+            @click="refreshAll()"
+          />
+        </el-tooltip>
       </div>
     </header>
 
+    <section class="section-card">
+      <header class="section-head">
+        <h2>{{ $t('nats.forward') }}</h2>
+        <p class="section-note">{{ $t('nats.forwardNote') }}</p>
+      </header>
     <section class="overview-grid">
       <div class="overview-card">
-        <div class="card-label">{{ $t('broker.node') }}</div>
-        <div class="card-value">{{ overview?.node || '-' }}</div>
-        <div class="card-note">NATS {{ overview?.version || '-' }}</div>
+        <div class="card-label">{{ $t('nats.reliable') }}</div>
+        <div class="card-value">
+          <el-tag size="small" :type="jetStream ? 'success' : 'info'">
+            {{ jetStream ? $t('nats.on') : $t('nats.off') }}
+          </el-tag>
+        </div>
+        <div class="card-note">{{ jetStream ? $t('nats.reliableHintOn') : $t('nats.reliableHintOff') }}</div>
       </div>
       <div class="overview-card">
-        <div class="card-label">{{ $t('broker.sampledAt') }}</div>
-        <div class="card-value">{{ fmt(overview?.sampledAt) }}</div>
-        <div class="card-note">{{ $t('broker.lastHour') }}</div>
+        <div class="card-label">{{ $t('nats.queue') }}</div>
+        <div class="card-value">{{ num(bridge?.queueMessages) }} <small>/ {{ num(bridge?.queueMaxMessages) }}</small></div>
+        <div class="card-note">{{ $t('nats.inflight') }} {{ num(bridge?.inflight) }} · {{ fmtBytes(bridge?.queueBytes) }} / {{ fmtBytes(bridge?.queueMaxBytes) }}</div>
       </div>
       <div class="overview-card">
-        <div class="card-label">{{ $t('broker.onlineConnections') }}</div>
-        <div class="card-value">{{ num(overview?.connections) }}</div>
-        <div class="card-note">{{ $t('broker.onlineConnectionsNote') }}</div>
+        <div class="card-label">{{ $t('nats.sent') }}</div>
+        <div class="card-value">{{ num(bridge?.sent) }}</div>
+        <div class="card-note">{{ $t('nats.retried') }} {{ num(bridge?.retried) }}</div>
       </div>
       <div class="overview-card">
-        <div class="card-label">{{ $t('broker.consumer') }}</div>
-        <div class="card-value">{{ consumerText }}</div>
-        <div class="card-note">{{ overview?.consumer?.stream || '$MQTT_msgs' }}</div>
+        <div class="card-label">{{ $t('nats.dropped') }}</div>
+        <div class="card-value">{{ num(bridge?.dropped) }}</div>
+        <div class="card-note">{{ dropReasonText }}</div>
       </div>
     </section>
 
     <section class="charts">
-      <div class="chart-card">
-        <div class="chart-head">
-          <span>{{ $t('broker.msgRate') }}</span>
-          <span class="chart-unit">msg/s</span>
-        </div>
-        <div class="chart-body">
-          <div class="axis-y">
-            <span>{{ msgAxis.max }}</span>
-            <span>{{ msgAxis.mid }}</span>
-            <span>0</span>
-          </div>
-          <div
-            class="chart-wrap"
-            @pointerdown="onChartMove($event, 'msgRate')"
-            @pointermove="onChartMove($event, 'msgRate')"
-            @pointerleave="hoverState.msgRate = null"
-          >
-            <svg class="chart" viewBox="0 0 600 100" preserveAspectRatio="none" role="img">
-              <line v-for="y in chartGrid" :key="y" x1="0" :y1="y" x2="600" :y2="y" class="grid-line" />
-              <polyline
-                v-for="(seg, i) in msgChart.segments"
-                :key="i"
-                :points="seg"
-                class="chart-line"
-              />
-              <circle
-                v-for="(pt, i) in msgChart.singlePoints"
-                :key="'p' + i"
-                :cx="pt[0]"
-                :cy="pt[1]"
-                r="1.6"
-                class="chart-dot"
-              />
-              <line
-                v-if="hoverState.msgRate"
-                :x1="hoverState.msgRate.x"
-                y1="4"
-                :x2="hoverState.msgRate.x"
-                y2="96"
-                class="crosshair"
-              />
-              <circle
-                v-if="hoverState.msgRate && hoverState.msgRate.y !== null"
-                :cx="hoverState.msgRate.x"
-                :cy="hoverState.msgRate.y"
-                r="2.5"
-                class="chart-dot"
-              />
-            </svg>
-            <div class="axis-x"><span>{{ rangeStart }}</span><span>{{ rangeEnd }}</span></div>
-            <div
-              v-if="hoverState.msgRate"
-              class="chart-tip"
-              :style="tipStyle(hoverState.msgRate.xPct)"
-            >
-              <div class="tip-time">{{ hoverState.msgRate.time }}</div>
-              <div>{{ hoverState.msgRate.value ?? '—' }}</div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div class="chart-card">
-        <div class="chart-head">
-          <span>{{ $t('broker.byteRate') }}</span>
-          <span class="chart-unit">{{ byteUnit.label }}</span>
-        </div>
-        <div class="chart-body">
-          <div class="axis-y">
-            <span>{{ byteAxis.max }}</span>
-            <span>{{ byteAxis.mid }}</span>
-            <span>0</span>
-          </div>
-          <div
-            class="chart-wrap"
-            @pointerdown="onChartMove($event, 'byteRate')"
-            @pointermove="onChartMove($event, 'byteRate')"
-            @pointerleave="hoverState.byteRate = null"
-          >
-            <svg class="chart" viewBox="0 0 600 100" preserveAspectRatio="none" role="img">
-              <line v-for="y in chartGrid" :key="y" x1="0" :y1="y" x2="600" :y2="y" class="grid-line" />
-              <polyline
-                v-for="(seg, i) in byteChart.segments"
-                :key="i"
-                :points="seg"
-                class="chart-line byte-line"
-              />
-              <circle
-                v-for="(pt, i) in byteChart.singlePoints"
-                :key="'b' + i"
-                :cx="pt[0]"
-                :cy="pt[1]"
-                r="1.6"
-                class="chart-dot byte-dot"
-              />
-              <line
-                v-if="hoverState.byteRate"
-                :x1="hoverState.byteRate.x"
-                y1="4"
-                :x2="hoverState.byteRate.x"
-                y2="96"
-                class="crosshair"
-              />
-              <circle
-                v-if="hoverState.byteRate && hoverState.byteRate.y !== null"
-                :cx="hoverState.byteRate.x"
-                :cy="hoverState.byteRate.y"
-                r="2.5"
-                class="chart-dot byte-dot"
-              />
-            </svg>
-            <div class="axis-x"><span>{{ rangeStart }}</span><span>{{ rangeEnd }}</span></div>
-            <div
-              v-if="hoverState.byteRate"
-              class="chart-tip"
-              :style="tipStyle(hoverState.byteRate.xPct)"
-            >
-              <div class="tip-time">{{ hoverState.byteRate.time }}</div>
-              <div>{{ hoverState.byteRate.value ?? '—' }}</div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <p class="chart-note">
-        {{ $t('broker.chartScope') }} · {{ $t('broker.gapNote') }}
-      </p>
+      <LineChart
+        :title="$t('nats.forwardRate')"
+        unit="msg"
+        :series="[
+          { key: 'sentRate', label: $t('nats.sent'), color: '#409eff' },
+          { key: 'droppedRate', label: $t('nats.dropped'), color: '#f56c6c' },
+        ]"
+        :points="bridgeSeries"
+      />
+      <LineChart
+        :title="$t('nats.queueDepth')"
+        unit="count"
+        :series="[{ key: 'queueMessages', label: $t('nats.queue'), color: '#e6a23c' }]"
+        :points="bridgeSeries"
+      />
+    </section>
     </section>
 
-    <section class="table-shell">
+    <section class="section-card">
+      <header class="section-head">
+        <h2>{{ $t('nats.server') }}</h2>
+        <p class="section-note">{{ $t('nats.serverNote') }}</p>
+      </header>
+    <el-alert
+      v-if="nats && !serverAvailable"
+      type="info"
+      :closable="false"
+      :title="$t('nats.serverUnavailable')"
+      class="server-alert"
+    />
+    <template v-else-if="nats">
+      <section class="overview-grid server-grid">
+        <div class="overview-card">
+          <div class="card-label">{{ $t('nats.mode') }}</div>
+          <div class="card-value">{{ modeLabel }}</div>
+          <div class="card-note">NATS</div>
+        </div>
+        <div class="overview-card">
+          <div class="card-label">{{ $t('broker.node') }}</div>
+          <div class="card-value">{{ server?.node || '-' }}</div>
+          <div class="card-note">NATS {{ server?.version || '-' }}</div>
+        </div>
+        <div class="overview-card">
+          <div class="card-label">{{ $t('broker.onlineConnections') }}</div>
+          <div class="card-value">{{ num(server?.connections) }}</div>
+          <div class="card-note">{{ $t('nats.internalConnections') }}</div>
+        </div>
+      </section>
+      <section class="charts">
+        <LineChart
+          :title="$t('broker.msgRate')"
+          unit="msg"
+          :series="[{ key: 'msgRate', label: $t('broker.msgRate'), color: '#409eff' }]"
+          :points="serverSeries"
+        />
+        <LineChart
+          :title="$t('broker.byteRate')"
+          unit="byte"
+          :series="[{ key: 'byteRate', label: $t('broker.byteRate'), color: '#67c23a' }]"
+          :points="serverSeries"
+        />
+      </section>
+    </template>
+
+    <section v-if="serverAvailable" class="table-shell">
       <div class="table-toolbar">
-        <h2>{{ $t('broker.connections') }}</h2>
+        <div class="toolbar-copy">
+          <h2>{{ $t('nats.connectionsTitle') }}</h2>
+          <p class="section-note">{{ $t('nats.connectionsNote') }}</p>
+        </div>
         <div class="filters">
-          <el-input
-            v-model="filters.clientId"
-            :placeholder="$t('broker.searchClientId')"
-            clearable
-            class="filter-client"
-            @keyup.enter="search"
-            @clear="search"
-          />
           <el-select v-model="filters.sort" class="filter-sort" @change="search">
             <el-option
               v-for="opt in sortOptions"
@@ -195,9 +147,6 @@
               :value="opt.value"
             />
           </el-select>
-          <el-button type="primary" icon="Search" @click="search">
-            {{ $t('common.search') }}
-          </el-button>
         </div>
       </div>
 
@@ -211,9 +160,7 @@
       >
         <el-table-column :label="$t('broker.type')" width="80">
           <template #default="{ row }">
-            <el-tag size="small" effect="plain" :type="row.type === 'mqtt' ? 'success' : 'info'">
-              {{ row.type || '-' }}
-            </el-tag>
+            <el-tag size="small" effect="plain" type="info">{{ typeLabel(row.type) }}</el-tag>
           </template>
         </el-table-column>
         <el-table-column :label="$t('broker.clientId')" min-width="180">
@@ -293,9 +240,7 @@
         >
           <div class="conn-card-head">
             <span class="conn-card-id">{{ row.clientId || row.name || '-' }}</span>
-            <el-tag size="small" effect="plain" :type="row.type === 'mqtt' ? 'success' : 'info'">
-              {{ row.type || '-' }}
-            </el-tag>
+            <el-tag size="small" effect="plain" type="info">{{ typeLabel(row.type) }}</el-tag>
           </div>
           <div class="conn-card-addr">{{ fmtAddr(row.ip, row.port) }}</div>
           <div class="conn-card-meta">
@@ -319,13 +264,14 @@
           v-model:current-page="filters.page"
           v-model:page-size="filters.pageSize"
           :total="connections.total"
-          :page-sizes="[20, 50, 100, 200]"
+          :page-sizes="[10, 20, 50, 100, 200]"
           layout="total, sizes, prev, pager, next"
           background
           @current-change="onPageChange"
           @size-change="search"
         />
       </div>
+    </section>
     </section>
 
     <el-drawer v-model="drawer.open" :size="isPhone ? '100%' : '540px'" :title="$t('broker.detail')">
@@ -419,27 +365,24 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue"
 import dayjs from "dayjs";
 import { useI18n } from "vue-i18n";
 import useMediaQuery from "@/reactives/useMediaQuery";
+import LineChart from "@/components/monitor/LineChart.vue";
 import {
   getBrokerConnection,
   getBrokerConnections,
-  getBrokerOverview,
+  getNATSOverview,
 } from "@/apis";
 
 const { t } = useI18n();
 const isPhone = useMediaQuery("(max-width: 640px)");
 
-const overview = ref(null);
+const nats = ref(null);
 const loadingOverview = ref(false);
+const range = ref("6h");
+const refreshSeconds = ref(30);
 const connections = reactive({ items: [], total: 0 });
 const nowTick = ref(Date.now());
 const loadingConns = ref(false);
-const refreshSeconds = ref(30);
-const filters = reactive({
-  clientId: "",
-  sort: "uptime",
-  page: 1,
-  pageSize: 20,
-});
+const filters = reactive({ sort: "uptime", page: 1, pageSize: 10 });
 const sortOptions = [
   { value: "start", label: "broker.sortStart" },
   { value: "subs", label: "broker.sortSubs" },
@@ -465,12 +408,42 @@ let detailReqId = 0;
 let refreshTimer = null;
 let tickTimer = null;
 
-const PLOT_TOP = 4;
-const PLOT_BOTTOM = 96;
-const chartGrid = [PLOT_TOP, (PLOT_TOP + PLOT_BOTTOM) / 2, PLOT_BOTTOM];
-const hoverState = reactive({ msgRate: null, byteRate: null });
+const server = computed(() => nats.value?.server || null);
+const serverAvailable = computed(() => nats.value?.serverAvailable === true);
+const serverSeries = computed(() => server.value?.series || []);
+const sampledAtText = computed(() => {
+  const at = server.value?.sampledAt || bridge.value?.time;
+  return t("common.sampledAt", { time: at ? dayjs(at).format("HH:mm:ss") : "-" });
+});
+const bridge = computed(() => nats.value?.bridge?.current || null);
+const bridgeSeries = computed(() => nats.value?.bridge?.series || []);
+const jetStream = computed(() => nats.value?.jetStream === true);
+const modeLabel = computed(() =>
+  nats.value?.mode === "external" ? t("nats.external") : t("nats.embedded")
+);
+const dropReasonText = computed(() => {
+  const reasons = bridge.value?.droppedByReason || {};
+  const parts = Object.entries(reasons)
+    .filter(([, v]) => v > 0)
+    .map(([k, v]) => `${t(`nats.reason_${k}`)} ${num(v)}`);
+  return parts.join(" · ") || "-";
+});
 
-const fmt = (v) => (v ? dayjs(v).format("MM-DD HH:mm:ss") : "-");
+const typeLabel = (type) => {
+  switch (type) {
+    case "Client":
+      return t("nats.typeClient");
+    case "Router":
+      return t("nats.typeRouter");
+    case "Leaf":
+      return t("nats.typeLeaf");
+    case "Gateway":
+      return t("nats.typeGateway");
+    default:
+      return type || "-";
+  }
+};
+
 const fmtFull = (v) => (v ? dayjs(v).format("YYYY-MM-DD HH:mm:ss") : "-");
 const relativeTime = (v) => {
   if (!v) return "-";
@@ -481,13 +454,6 @@ const relativeTime = (v) => {
   return t("broker.daysAgo", { n: Math.floor(seconds / 86400) });
 };
 const num = (v) => Number(v ?? 0).toLocaleString();
-const unitOf = (max, base, step) => {
-  if (max >= step * step) return { div: step * step, label: `M${base}` };
-  if (max >= step) return { div: step, label: `k${base}` };
-  return { div: 1, label: base };
-};
-const scaled = (v, div) => (v / div).toFixed(v / div >= 100 ? 0 : 1);
-const axisNum = (v) => (v >= 10 ? Math.round(v).toLocaleString() : v.toFixed(1));
 const fmtBytes = (v) => {
   const n = Number(v ?? 0);
   if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
@@ -499,96 +465,10 @@ const fmtAddr = (ip, port) => {
   return `${ip.includes(":") ? `[${ip}]` : ip}${port ? `:${port}` : ""}`;
 };
 
-const consumerText = computed(() => {
-  const c = overview.value?.consumer;
-  if (!c) return "-";
-  if (c.state === "not_created") return t("broker.notCreated");
-  if (c.state === "unknown") return t("broker.unknown");
-  const limit = c.limitState === "unlimited" ? t("broker.unlimited") : num(c.limit);
-  return `${num(c.usage)} / ${limit}`;
-});
-
-const makeChart = (key) => {
-  const series = overview.value?.series || [];
-  const values = series.map((p) => p[key]).filter((v) => v != null);
-  const max = Math.max(1, ...values);
-  const step = series.length > 1 ? 600 / (series.length - 1) : 600;
-  const segments = [];
-  const singlePoints = [];
-  let current = [];
-  const flush = () => {
-    if (current.length === 1) singlePoints.push(current[0]);
-    else if (current.length > 1) segments.push(current.map((p) => p.join(",")).join(" "));
-    current = [];
-  };
-  const y = (v) => PLOT_BOTTOM - (v / max) * (PLOT_BOTTOM - PLOT_TOP);
-  series.forEach((p, i) => {
-    const v = p[key];
-    if (v == null) {
-      flush();
-      return;
-    }
-    current.push([Number((i * step).toFixed(2)), Number(y(v).toFixed(2))]);
-  });
-  flush();
-  return { segments, singlePoints, max };
-};
-
-const msgChart = computed(() => makeChart("msgRate"));
-const byteChart = computed(() => makeChart("byteRate"));
-const byteUnit = computed(() => unitOf(byteChart.value.max, "B/s", 1024));
-
-const msgAxis = computed(() => ({
-  max: axisNum(msgChart.value.max),
-  mid: axisNum(msgChart.value.max / 2),
-}));
-const byteAxis = computed(() => ({
-  max: scaled(byteChart.value.max, byteUnit.value.div),
-  mid: scaled(byteChart.value.max / 2, byteUnit.value.div),
-}));
-
-const seriesStart = computed(() => overview.value?.series?.[0]?.time);
-const seriesEnd = computed(() => {
-  const series = overview.value?.series || [];
-  return series[series.length - 1]?.time;
-});
-const rangeStart = computed(() => (seriesStart.value ? dayjs(seriesStart.value).format("HH:mm:ss") : "-"));
-const rangeEnd = computed(() => (seriesEnd.value ? dayjs(seriesEnd.value).format("HH:mm:ss") : "-"));
-
-const onChartMove = (event, key) => {
-  const series = overview.value?.series || [];
-  if (series.length === 0) return;
-  const rect = event.currentTarget.getBoundingClientRect();
-  const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
-  const index = Math.round(ratio * (series.length - 1));
-  const point = series[index];
-  const max = key === "msgRate" ? msgChart.value.max : byteChart.value.max;
-  const raw = point[key];
-  const x = series.length > 1 ? (index * 600) / (series.length - 1) : 0;
-  hoverState[key] = {
-    x,
-    xPct: (x / 600) * 100,
-    time: dayjs(point.time).format("HH:mm:ss"),
-    y: raw == null ? null : PLOT_BOTTOM - (raw / max) * (PLOT_BOTTOM - PLOT_TOP),
-    value:
-      raw == null
-        ? null
-        : key === "byteRate"
-          ? `${scaled(raw, byteUnit.value.div)} ${byteUnit.value.label}`
-          : `${Number(raw).toLocaleString(undefined, { maximumFractionDigits: 1 })} msg/s`,
-  };
-};
-
-const tipStyle = (xPct) => ({
-  left: `${xPct}%`,
-  transform:
-    xPct > 82 ? "translateX(-100%)" : xPct < 18 ? "translateX(0)" : "translateX(-50%)",
-});
-
 const loadOverview = async (silent = false) => {
   if (!silent) loadingOverview.value = true;
   try {
-    overview.value = (await getBrokerOverview()).data;
+    nats.value = (await getNATSOverview(range.value)).data;
   } catch (error) {
     // The request interceptor already reports the failure; keep the previous data.
   } finally {
@@ -601,7 +481,6 @@ const loadConnections = async (silent = false) => {
   if (!silent) loadingConns.value = true;
   try {
     const res = await getBrokerConnections({
-      clientId: filters.clientId || undefined,
       sort: filters.sort,
       page: filters.page,
       pageSize: filters.pageSize,
@@ -620,7 +499,6 @@ const search = () => {
   filters.page = 1;
   loadConnections();
 };
-
 const onPageChange = () => loadConnections();
 
 const openDetail = async (row) => {
@@ -647,12 +525,10 @@ const refreshAll = (silent = false) => {
   loadOverview(silent);
   loadConnections(silent);
 };
-
 const stopAutoRefresh = () => {
   if (refreshTimer) clearInterval(refreshTimer);
   refreshTimer = null;
 };
-
 const startAutoRefresh = () => {
   stopAutoRefresh();
   if (!refreshSeconds.value) return;
@@ -663,6 +539,7 @@ const startAutoRefresh = () => {
 };
 
 watch(refreshSeconds, startAutoRefresh);
+watch(range, () => loadOverview());
 onMounted(() => {
   refreshAll();
   startAutoRefresh();
@@ -1146,4 +1023,100 @@ onBeforeUnmount(() => {
   padding-top: 4px;
   padding-bottom: 4px;
 }
+.range-select {
+  width: 128px;
+}
+
+.sampled-at {
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.server-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+@media (max-width: 1100px) {
+  .server-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.section-card {
+  margin-bottom: 26px;
+}
+
+.section-head {
+  padding-bottom: 10px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+}
+
+.section-head h2 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.section-head h2::before {
+  content: "";
+  display: inline-block;
+  width: 3px;
+  height: 14px;
+  margin-right: 8px;
+  border-radius: 2px;
+  background: var(--el-color-primary);
+  vertical-align: -2px;
+}
+
+.section-head .section-note {
+  margin: 2px 0 0;
+}
+
+.section-card .overview-grid {
+  margin-bottom: 0;
+}
+
+.section-card .charts {
+  margin-top: 12px;
+  margin-bottom: 0;
+}
+
+.section-card .table-shell {
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 8px;
+  background: var(--el-bg-color);
+  padding: 16px;
+  margin-top: 18px;
+}
+
+.server-alert {
+  margin: 16px 0;
+}
+
+.section-note {
+  margin: -4px 0 10px;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+}
+
+.table-toolbar .toolbar-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.table-toolbar .toolbar-copy h2 {
+  margin: 0;
+}
+
+.table-toolbar .toolbar-copy .section-note {
+  margin: 0;
+}
+
+.card-value small {
+  color: var(--el-text-color-secondary);
+  font-weight: 400;
+}
+
 </style>

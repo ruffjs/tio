@@ -144,3 +144,9 @@ func (q *memQueue) len() int {
 	defer q.mu.Unlock()
 	return len(q.items)
 }
+
+func (q *memQueue) stats() (int, int64) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.items), q.byteCount
+}

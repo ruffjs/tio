@@ -7,7 +7,8 @@ const Login = () => import("@/components/views/Login.vue");
 const NotFound = () => import("@/components/views/NotFound.vue");
 const Thing = () => import("@/components/views/Thing.vue");
 const Rule = () => import("@/components/views/Rule.vue");
-const Broker = () => import("@/components/views/Broker.vue");
+const Nats = () => import("@/components/views/Nats.vue");
+const MqttBroker = () => import("@/components/views/MqttBroker.vue");
 
 const routes = [
   {
@@ -22,11 +23,18 @@ const routes = [
     component: Rule,
   },
   {
-    path: "/broker",
-    name: "Broker",
-    meta: { title: "Broker Overview", zIndex: 0, actived: true },
-    component: Broker,
+    path: "/mqtt-broker",
+    name: "MqttBroker",
+    meta: { title: "MQTT Broker", zIndex: 0, actived: true },
+    component: MqttBroker,
   },
+  {
+    path: "/nats",
+    name: "Nats",
+    meta: { title: "NATS", zIndex: 0, actived: true },
+    component: Nats,
+  },
+  { path: "/broker", redirect: "/nats" },
   {
     path: "/things/:thingId",
     name: "Thing",

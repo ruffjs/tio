@@ -7,15 +7,15 @@ import (
 
 	restfulspec "github.com/emicklei/go-restful-openapi/v2"
 	"github.com/emicklei/go-restful/v3"
-	"ruff.io/tio/broker"
+	nats "ruff.io/tio/bridge/nats"
 	rest "ruff.io/tio/pkg/restapi"
 )
 
-// BrokerMonitor is the read-only view of the embedded NATS broker.
+// BrokerMonitor is the read-only view of the embedded NATS nats.
 type BrokerMonitor interface {
-	Overview() broker.Overview
-	Connections(broker.ConnQuery) (broker.ConnPage, error)
-	Connection(cid uint64) (broker.ConnDetail, error)
+	Overview() nats.Overview
+	Connections(nats.ConnQuery) (nats.ConnPage, error)
+	Connection(cid uint64) (nats.ConnDetail, error)
 }
 
 func addMonitorRoutes(ws *restful.WebService, monitor BrokerMonitor) {
@@ -30,7 +30,7 @@ func addMonitorRoutes(ws *restful.WebService, monitor BrokerMonitor) {
 		Operation("broker-overview").
 		Doc("Embedded NATS node overview and the last hour of message/byte rates").
 		Metadata(restfulspec.KeyOpenAPITags, []string{"mqttBroker"}).
-		Returns(http.StatusOK, "OK", rest.RespOK(broker.Overview{})))
+		Returns(http.StatusOK, "OK", rest.RespOK(nats.Overview{})))
 
 	ws.Route(ws.GET("/monitor/connections").
 		To(func(req *restful.Request, resp *restful.Response) {
@@ -57,7 +57,7 @@ func addMonitorRoutes(ws *restful.WebService, monitor BrokerMonitor) {
 		Param(ws.QueryParameter("sort", "NATS connection sort: cid, start, subs, pending, msgs_to, msgs_from, bytes_to, bytes_from, last, idle, uptime or rtt").DataType("string")).
 		Param(ws.QueryParameter("page", "Page number, starting at 1").DataType("integer")).
 		Param(ws.QueryParameter("pageSize", "Page size, at most 200").DataType("integer")).
-		Returns(http.StatusOK, "OK", rest.RespOK(broker.ConnPage{})))
+		Returns(http.StatusOK, "OK", rest.RespOK(nats.ConnPage{})))
 
 	ws.Route(ws.GET("/monitor/connections/{cid}").
 		To(func(req *restful.Request, resp *restful.Response) {
@@ -71,7 +71,7 @@ func addMonitorRoutes(ws *restful.WebService, monitor BrokerMonitor) {
 				return
 			}
 			detail, err := monitor.Connection(cid)
-			if errors.Is(err, broker.ErrConnectionNotFound) {
+			if errors.Is(err, nats.ErrConnectionNotFound) {
 				sendBrokerErr(resp, http.StatusNotFound, "connection closed")
 				return
 			}
@@ -85,19 +85,19 @@ func addMonitorRoutes(ws *restful.WebService, monitor BrokerMonitor) {
 		Doc("Subscriptions of one online connection").
 		Metadata(restfulspec.KeyOpenAPITags, []string{"mqttBroker"}).
 		Param(ws.PathParameter("cid", "NATS connection ID").DataType("integer")).
-		Returns(http.StatusOK, "OK", rest.RespOK(broker.ConnDetail{})))
+		Returns(http.StatusOK, "OK", rest.RespOK(nats.ConnDetail{})))
 
 }
 
-func parseConnQuery(req *restful.Request) (broker.ConnQuery, error) {
-	q := broker.ConnQuery{
+func parseConnQuery(req *restful.Request) (nats.ConnQuery, error) {
+	q := nats.ConnQuery{
 		ClientID: req.QueryParameter("clientId"),
 		Sort:     req.QueryParameter("sort"),
 	}
 	if q.Sort == "" {
 		q.Sort = "subs"
 	}
-	if !broker.ValidSort(q.Sort) {
+	if !nats.ValidSort(q.Sort) {
 		return q, errors.New("invalid sort field")
 	}
 	var err error
@@ -107,7 +107,7 @@ func parseConnQuery(req *restful.Request) (broker.ConnQuery, error) {
 		}
 	}
 	if v := req.QueryParameter("pageSize"); v != "" {
-		if q.PageSize, err = strconv.Atoi(v); err != nil || q.PageSize < 1 || q.PageSize > broker.MaxPageSize {
+		if q.PageSize, err = strconv.Atoi(v); err != nil || q.PageSize < 1 || q.PageSize > nats.MaxPageSize {
 			return q, errors.New("invalid page size")
 		}
 	}

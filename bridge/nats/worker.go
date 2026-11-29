@@ -44,6 +44,10 @@ type queueWorker struct {
 	pub        publisher
 	drop       func(reason, topic string, err error)
 	retryDelay time.Duration
+
+	onSent     func()
+	onRetry    func()
+	onInflight func(int64)
 }
 
 func newQueueWorker(q *memQueue, p publisher, drop func(reason, topic string, err error)) *queueWorker {
@@ -79,12 +83,21 @@ func (w *queueWorker) publish(ctx context.Context, msg queuedMsg) {
 
 		attemptCtx, cancel := context.WithTimeout(ctx, workerPublishTimeout)
 		metrics.BridgeInflight.WithLabelValues(bridgeName).Set(1)
+		if w.onInflight != nil {
+			w.onInflight(1)
+		}
 		err := w.pub.Publish(attemptCtx, msg.subject, msg.payload)
 		metrics.BridgeInflight.WithLabelValues(bridgeName).Set(0)
+		if w.onInflight != nil {
+			w.onInflight(0)
+		}
 		cancel()
 
 		if err == nil {
 			metrics.BridgeSent.WithLabelValues(bridgeName).Inc()
+			if w.onSent != nil {
+				w.onSent()
+			}
 			return
 		}
 		if ctx.Err() != nil {
@@ -104,6 +117,9 @@ func (w *queueWorker) publish(ctx context.Context, msg queuedMsg) {
 		}
 
 		metrics.BridgeRetried.WithLabelValues(bridgeName).Inc()
+		if w.onRetry != nil {
+			w.onRetry()
+		}
 		select {
 		case <-time.After(w.retryDelay):
 		case <-ctx.Done():

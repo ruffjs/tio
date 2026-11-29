@@ -16,16 +16,17 @@ import (
 	"ruff.io/tio/api"
 	"ruff.io/tio/auth"
 	natsbridge "ruff.io/tio/bridge/nats"
-	"ruff.io/tio/broker"
 	"ruff.io/tio/config"
 	"ruff.io/tio/connector"
 	mqtthttp "ruff.io/tio/connector/mqtt"
 	"ruff.io/tio/connector/mqtt/embed"
+	mqttmon "ruff.io/tio/connector/mqtt/monitor"
 	"ruff.io/tio/db/mysql"
 	"ruff.io/tio/db/sqlite"
 	"ruff.io/tio/metrics"
 	"ruff.io/tio/ntp"
 	"ruff.io/tio/pkg/codec"
+	hist "ruff.io/tio/pkg/monitor"
 	"ruff.io/tio/pkg/protocol"
 	"ruff.io/tio/rule"
 	ruleApi "ruff.io/tio/rule/api"
@@ -179,18 +180,38 @@ func main() {
 		}
 	}()
 
+	var natsMon *natsbridge.Monitor
+	var bridgeMon *natsbridge.BridgeMonitor
 	var brokerMonitor api.BrokerMonitor
 	natsMode := cfg.Nats.Mode
 	if natsMode == "" {
 		natsMode = "embedded" // same default as bridge.Start
 	}
 	if cfg.Nats.Enabled && natsMode == "embedded" && brg.Server() != nil {
-		m := broker.New(brg.Server().Server(), brg.JetStream(), broker.Options{
+		natsMon = natsbridge.NewMonitor(brg.Server().Server(), brg.JetStream(), natsbridge.Options{
+			History:                   24 * time.Hour,
+			HistoryFile:               "data/monitor/nats.jsonl",
 			ServerDefaultMaxConsumers: cfg.Nats.JetStream.DefaultMaxConsumers,
 		})
-		m.Start(ctx)
-		brokerMonitor = m
+		natsMon.Start(ctx)
+		defer natsMon.Close()
+		brokerMonitor = natsMon
 	}
+	if cfg.Nats.Enabled {
+		bridgeMon = natsbridge.NewBridgeMonitor(brg, hist.Options{
+			History:     24 * time.Hour,
+			HistoryFile: "data/monitor/bridge.jsonl",
+		})
+		bridgeMon.Start(ctx)
+		defer bridgeMon.Close()
+	}
+
+	mqttMon := mqttmon.New(conn.StatsInfo, hist.Options{
+		History:     24 * time.Hour,
+		HistoryFile: "data/monitor/mqtt.jsonl",
+	})
+	mqttMon.Start(ctx)
+	defer mqttMon.Close() // flush before conn.Shutdown (defer LIFO)
 
 	shadowSvc.Init(ctx)
 
@@ -253,7 +274,8 @@ func main() {
 
 	httpCon.Add(thingWs)
 	httpCon.Add(api.MQTTBrokerService(conn.CloseAll, thingSvc, brokerMonitor).Filter(api.LoggingMiddleware).Filter(azf))
-	httpCon.Add(mqtthttp.Service(ctx, conn).Filter(api.LoggingMiddleware).Filter(azf))
+	httpCon.Add(mqtthttp.Service(ctx, conn, mqttMon).Filter(api.LoggingMiddleware).Filter(azf))
+	httpCon.Add(api.NATSService(natsMon, bridgeMon).Filter(api.LoggingMiddleware).Filter(azf))
 	httpCon.Add(cfgWs)
 	httpCon.Add(ruleWs)
 	httpCon.Add(metricsWs)
