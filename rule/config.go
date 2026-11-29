@@ -59,7 +59,11 @@ func ReadConfig() (Config, error) {
 }
 
 func SetConfig(cfg Config) error {
-	slog.Info("Rule config set", "content", cfg)
+	slog.Info("Rule config set",
+		"connectors", len(cfg.Connectors),
+		"sources", len(cfg.Sources),
+		"sinks", len(cfg.Sinks),
+		"rules", len(cfg.Rules))
 
 	v := viper.New()
 	v.SetConfigName("config-rule")

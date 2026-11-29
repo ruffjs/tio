@@ -41,6 +41,10 @@ func TestTopicAcl(t *testing.T) {
 		{"dual subscribe shadow", "dual", nil, "dev1", "$iothub/things/dev1/shadows/get", false, nil, true},
 		{"dual publish user thing", "dual", nil, "dev1", "$iothub/user/things/dev1/x", true, nil, true},
 		{"dual subscribe user thing", "dual", nil, "dev1", "$iothub/user/things/dev1/x", false, nil, true},
+		{"dual publish own gateway", "dual", nil, "dev1", "$iothub/user/gateways/dev1/pub", true, nil, true},
+		{"legacy publish own gateway", "legacy", nil, "dev1", "$iothub/user/gateways/dev1/pub", true, nil, true},
+		{"legacy publish other gateway denied", "legacy", nil, "dev1", "$iothub/user/gateways/dev2/pub", true, nil, false},
+		{"simple denies gateway topic", "simple", nil, "dev1", "$iothub/user/gateways/dev1/pub", true, nil, false},
 		{"dual subscribe presence event", "dual", nil, "dev1", "$iothub/events/things/dev1/presence", false, nil, true},
 		{"dual publish presence event denied", "dual", nil, "dev1", "$iothub/events/things/dev1/presence", true, nil, false},
 

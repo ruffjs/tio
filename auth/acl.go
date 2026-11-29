@@ -72,7 +72,9 @@ func thingTopicPermissions(mode, thingId string) (pubAllow, pubDeny, subAllow, s
 	if mode == "legacy" || mode == "dual" {
 		thingPrefix := shadow.TopicThingsPrefix + thingId
 		userPrefix := shadow.TopicUserThingsPrefix + thingId
-		pubAllow = append(pubAllow, thingPrefix+"/#", userPrefix+"/#")
+		// Gateways publish their own vendor topic namespace.
+		gatewayPrefix := "$iothub/user/gateways/" + thingId
+		pubAllow = append(pubAllow, thingPrefix+"/#", userPrefix+"/#", gatewayPrefix+"/#")
 		subAllow = append(subAllow, thingPrefix+"/#", userPrefix+"/#",
 			connector.TopicPresenceEvent(thingId))
 	}
