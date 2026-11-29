@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"strings"
 
-	"ruff.io/tio/auth"
 	"ruff.io/tio/pkg/model"
 	rest "ruff.io/tio/pkg/restapi"
 	"ruff.io/tio/thing"
@@ -182,42 +181,6 @@ func Service(ctx context.Context, svc thing.Service) *restful.WebService {
 		Param(ws.PathParameter("id", "gateway thingId")).
 		Reads(thing.ThingBindReq{}).
 		Returns(200, "OK", rest.RespOK("")))
-
-	return ws
-}
-
-func ServiceForEmqxIntegration(aclFn auth.AclFn) *restful.WebService {
-	ws := new(restful.WebService)
-	ws.
-		Path("/private/api/things").
-		Consumes(restful.MIME_JSON).
-		Produces(restful.MIME_JSON)
-
-	tags := []string{"private"}
-
-	ws.Route(ws.GET("/{id}/topicAcl").
-		Metadata(restfulspec.KeyOpenAPITags, tags).
-		Notes("for emqx integration topic acl").
-		Param(ws.PathParameter("id", "thing id")).
-		Param(ws.QueryParameter("topic", "").DataType("string").Required(true)).
-		Param(ws.QueryParameter("action", "").DataType("string").
-			PossibleValues([]string{"publish", "subscribe"}).Required(true)).
-		Operation("topic-acl").
-		To(func(r *restful.Request, w *restful.Response) {
-			thingId := r.PathParameter("id")
-			topic := r.QueryParameter("topic")
-			action := r.QueryParameter("action")
-			if thingId == "" || topic == "" || action == "" {
-				_ = w.WriteHeaderAndJson(400, "", "'")
-				return
-			}
-			res := aclFn("", thingId, topic, action == "subscribe")
-			resTxt := "deny"
-			if res {
-				resTxt = "allow"
-			}
-			_ = w.WriteAsJson(map[string]string{"result": resTxt})
-		}))
 
 	return ws
 }
