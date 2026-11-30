@@ -62,6 +62,7 @@ connector:
     clientCaFile: ""
     requireClientCert: false
     # Message persistence: "file" (badger), "redis", or empty for none.
+    # Give each embedded broker its own Redis database or keyPrefix.
     storage:
       type: file
       filePath: ./data/mqtt/comqtt.db

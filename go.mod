@@ -111,6 +111,5 @@ require (
 	gorm.io/driver/sqlserver v1.6.4 // indirect
 )
 
-// Temporary patch for comqtt #197 (recursive RLock in Clients.GetByListener).
-// Remove once upstream ships the fix; see PATCHES.md.
-replace github.com/wind-c/comqtt/v2 => github.com/ogofly/comqtt/v2 v2.6.7-tio.1
+// Temporary comqtt patches for #197 and retained /# matching. See PATCHES.md.
+replace github.com/wind-c/comqtt/v2 => github.com/ogofly/comqtt/v2 v2.6.7-tio.2

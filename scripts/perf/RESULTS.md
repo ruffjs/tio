@@ -18,7 +18,7 @@
 
 ## 1. file/redis storage 在 5k/10k 不可用（历史结果）
 
-> 以下数据来自 `startupRetainedHook` 之前的版本。当前分支启动时只读取一次 retained，之后订阅不再访问存储；这些数字不能代表当前版本，file/redis 需要重新压测。
+> 以下数据来自 `startupRetainedHook` 之前的版本。当前分支在启动时恢复 retained，订阅从本地 topic 索引回放。file/redis 需要重新压测。
 
 comqtt 2.6.7 的订阅路径（历史版本）：
 

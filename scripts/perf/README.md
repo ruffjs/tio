@@ -89,7 +89,7 @@ curl -s -u admin:public http://127.0.0.1:19000/api/v1/mqttBroker/embed/stats
 `config.example.yaml` 的关键点：
 
 - `connector.mqttBroker.storage.type: none`
-  历史版本的 comqtt 在存在 storage hook 时，每次 SUBSCRIBE 都会通过 `StoredRetainedMessages` 全量扫描 retained 并解码；那次压测因此使用 `none`。当前分支的 `startupRetainedHook` 在启动时只读取一次 retained，之后订阅不再访问存储。file/redis 是否满足目标规模需要重新压测；共享 Redis `keyPrefix` 的多进程部署仍不支持。
+  历史版本的 comqtt 在存在 storage hook 时，每次 SUBSCRIBE 都会通过 `StoredRetainedMessages` 全量扫描 retained 并解码；那次压测因此使用 `none`。当前分支的 `startupRetainedHook` 在启动时只全量读取一次 retained，之后订阅从本地 topic 索引回放。file/redis 是否满足目标规模需要重新压测；每个 broker 应使用独立的 Redis DB 或 `keyPrefix`。
 - `log.level: info`
   与生产一致；调试时可临时改成 `warn` 降低日志量，但会改变结果口径。
 - `pprof.enabled: true`
@@ -283,7 +283,7 @@ $iothub/things/{id}/ota/task
 
 ## 已知限制
 
-- **历史限制：comqtt 2.6.7 的 file/redis storage 在 5k/10k 曾不可用。** 该结果来自 per-subscribe 全量扫描 retained 的版本；当前分支的 `startupRetainedHook` 启动时只读取一次，之后订阅不访问存储。file/redis 是否满足目标规模需要重新压测；共享 Redis `keyPrefix` 的多进程部署仍不支持。
+- **历史限制：comqtt 2.6.7 的 file/redis storage 在 5k/10k 曾不可用。** 该结果来自 per-subscribe 全量扫描 retained 的版本；当前分支在启动时恢复 retained，订阅从本地 topic 索引回放。file/redis 是否满足目标规模需要重新压测。
 - **10k 客户端同时断开重连需要先调大 macOS 端口范围**，否则会 `can't assign requested address`；无 sudo 时用 `-storm-mode kick`。调参后 10k client-mode 重连 100% 成功。
 - **NATS 出口没有系统性 4 倍开销。** shadow 上报的 4s 长尾在 shadow/MySQL 路径；JetStream 新 store 的第一波上报有冷启动长尾，建议预热或限速。
 - **NATS 消费已验证。** 2,000 条 data 全部收到，presence 数量与预期一致，消费 p99 5.65–23.3ms。

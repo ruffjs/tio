@@ -92,7 +92,12 @@ func TestRetainedStoreCalledPerSubscription(t *testing.T) {
 }
 
 func TestRetainedStoreReadOnlyAtStartup(t *testing.T) {
-	base := new(retainedCountingHook)
+	base := &retainedCountingHook{
+		retained: []storage.Message{
+			{TopicName: "plant", Payload: []byte("parent"), Created: time.Now().Unix(), FixedHeader: packets.FixedHeader{Type: packets.Publish, Retain: true}},
+			{TopicName: "plant/device", Payload: []byte("child"), Created: time.Now().Unix(), FixedHeader: packets.FixedHeader{Type: packets.Publish, Retain: true}},
+		},
+	}
 	hook := newStartupRetainedHook(base)
 	port := startCountingServer(t, hook)
 	startCalls := base.calls.Load()
@@ -108,11 +113,23 @@ func TestRetainedStoreReadOnlyAtStartup(t *testing.T) {
 	for i := 0; i < clients; i++ {
 		c := connectPaho(t, port, fmt.Sprintf("cached-%d", i))
 		for j := 0; j < subsPerClient; j++ {
-			subscribePaho(t, c, fmt.Sprintf("cached/%d/%d", i, j))
+			ch := subscribePaho(t, c, "plant/#")
+			want := map[string]bool{"parent": true, "child": true}
+			timeout := time.After(5 * time.Second)
+			for range 2 {
+				select {
+				case payload := <-ch:
+					if !want[payload] {
+						t.Fatalf("unexpected retained payload %q", payload)
+					}
+					delete(want, payload)
+				case <-timeout:
+					t.Fatalf("missing retained payloads: %v", want)
+				}
+			}
 		}
 	}
 
-	time.Sleep(50 * time.Millisecond)
 	if got := base.calls.Load(); got != startCalls {
 		t.Fatalf("store calls = %d, want %d (store is read only at startup)", got, startCalls)
 	}
@@ -170,7 +187,8 @@ func TestStartupRetainedMessageAndLocalUpdates(t *testing.T) {
 	}
 	sub2 := connectPaho(t, port, "runtime-retained-sub-2")
 	ch2 := subscribePaho(t, sub2, "test/runtime")
-	tok = pub.Publish("test/runtime", 1, true, "v2")
+	// The server finishes processing SUBSCRIBE before reading this publish.
+	tok = sub2.Publish("test/runtime", 1, true, "v2")
 	if !tok.WaitTimeout(5*time.Second) || tok.Error() != nil {
 		t.Fatalf("publish after delete: %v", tok.Error())
 	}
