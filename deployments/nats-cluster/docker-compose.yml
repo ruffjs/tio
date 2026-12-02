@@ -18,6 +18,11 @@ services:
     depends_on:
       mysql:
         condition: service_healthy
+    stop_grace_period: 30s
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     restart: unless-stopped
 
   tio-node-2:
@@ -37,6 +42,11 @@ services:
     depends_on:
       mysql:
         condition: service_healthy
+    stop_grace_period: 30s
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     restart: unless-stopped
 
   tio-node-3:
@@ -56,11 +66,17 @@ services:
     depends_on:
       mysql:
         condition: service_healthy
+    stop_grace_period: 30s
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     restart: unless-stopped
 
   mysql:
     image: mysql:8
     container_name: tio-mysql
+    command: ["--max_connections=1000", "--back_log=1000"]
     environment:
       MYSQL_DATABASE: tio
       MYSQL_USER: tio

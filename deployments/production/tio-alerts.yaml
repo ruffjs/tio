@@ -1,0 +1,56 @@
+groups:
+  - name: tio-production-alerts
+    rules:
+      - alert: TioBridgeMessagesDropped
+        expr: increase(bridge_dropped_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "tio NATS bridge dropped messages ({{ $labels.reason }})"
+          description: "bridge_dropped_total increased by {{ $value }} in the last 5m for reason={{ $labels.reason }}."
+
+      - alert: TioBridgeQueueBacklogGrowing
+        expr: bridge_queued > 5000 and deriv(bridge_queued[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "tio NATS bridge queue growing ({{ $value }} queued)"
+          description: "bridge_queued has remained above 5000 and trending upward for 5m."
+
+      - alert: TioClientsConnectedDrop
+        expr: mqtt_broker_clients_connected > 0 and (mqtt_broker_clients_connected offset 5m - mqtt_broker_clients_connected) / clamp_min(mqtt_broker_clients_connected offset 5m, 1) > 0.2
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "tio connected MQTT clients dropped sharply"
+          description: "mqtt_broker_clients_connected dropped by more than 20% over the last 5m."
+
+      - alert: TioInflightBacklog
+        expr: mqtt_broker_inflight_messages > 2000 or bridge_inflight > 200
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "tio MQTT or bridge inflight backlog sustained"
+          description: "Inflight messages remained elevated (mqtt={{ $value }}) for 5m."
+
+      - alert: TioHighGoroutinesOrMemory
+        expr: go_goroutines > 120000 or process_resident_memory_bytes > 6 * 1024 * 1024 * 1024
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "tio high goroutines or RSS memory usage"
+          description: "Check goroutine count / RSS memory on {{ $labels.instance }}."
+
+      - alert: TioDatabaseErrors
+        expr: increase(tio_db_errors_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "tio database errors detected ({{ $labels.component }}.{{ $labels.op }})"
+          description: "tio_db_errors_total increased by {{ $value }} in 5m."

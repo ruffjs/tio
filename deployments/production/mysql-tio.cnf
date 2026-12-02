@@ -1,0 +1,8 @@
+# Production MySQL 8 baseline for tio (/etc/mysql/conf.d/mysql-tio.cnf)
+# Rule: tio db.mysql.maxOpenConns must stay strictly below MySQL back_log.
+# - If MySQL keeps default back_log=151, cap app maxOpenConns <= 120.
+# - To raise app maxOpenConns up to 300 (across 1-3 nodes), set back_log=1000 and restart MySQL first.
+
+[mysqld]
+back_log = 1000
+max_connections = 1000

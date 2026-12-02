@@ -21,3 +21,6 @@ nats:
     storeDir: ./data/nats/tio-node-3
     maxMemory: 268435456
     maxStore: 1073741824
+    maxBytes: 536870912
+    maxAgeSeconds: 86400
+    replicas: 3

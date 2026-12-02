@@ -1,0 +1,17 @@
+[Unit]
+Description=Tio IoT Hub
+After=network-online.target mysql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/tio
+ExecStart=/opt/tio/tio
+LimitNOFILE=65536
+KillSignal=SIGTERM
+TimeoutStopSec=30s
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
