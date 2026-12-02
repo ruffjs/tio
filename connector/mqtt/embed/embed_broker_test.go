@@ -833,3 +833,128 @@ func TestBrokerShutdownWithInlineSubscriptions(t *testing.T) {
 		wg.Wait()
 	}
 }
+
+func TestBrokerPrepareSubscribesBeforeListen(t *testing.T) {
+	port := freePort(t)
+	b := InitBroker(Options{TcpPort: port})
+	if err := b.ConfigureAuth(allowAllAuthzFn, allowAllAclFn); err != nil {
+		t.Fatalf("ConfigureAuth: %v", err)
+	}
+	if err := b.Prepare(context.Background()); err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	t.Cleanup(func() { _ = b.Shutdown() })
+
+	if c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 100*time.Millisecond); err == nil {
+		_ = c.Close()
+		t.Fatal("broker accepted TCP connection before Start")
+	}
+
+	got := make(chan string, 1)
+	if err := b.Subscribe(context.Background(), "pre/+/ping", func(m connector.Message) {
+		got <- string(m.Payload())
+	}); err != nil {
+		t.Fatalf("Subscribe after Prepare: %v", err)
+	}
+
+	if err := b.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	dev := connectPaho(t, port, "pre-dev")
+	tok := dev.Publish("pre/pre-dev/ping", 1, false, "hello")
+	if !tok.WaitTimeout(5*time.Second) || tok.Error() != nil {
+		t.Fatalf("Publish: %v", tok.Error())
+	}
+	select {
+	case msg := <-got:
+		if msg != "hello" {
+			t.Fatalf("got %q, want hello", msg)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for pre-registered inline subscription message")
+	}
+}
+
+func TestBrokerCloseAndCloseAll(t *testing.T) {
+	b := newTestBroker(t)
+
+	if err := b.Close("absent"); !errors.Is(err, connector.ErrConnectionNotFound) {
+		t.Fatalf("Close(absent) = %v, want ErrConnectionNotFound", err)
+	}
+
+	c1 := connectPahoAs(t, b.opt.TcpPort, "cid-a1", "thing-a")
+	c2 := connectPahoAs(t, b.opt.TcpPort, "cid-a2", "thing-a")
+	cb := connectPahoAs(t, b.opt.TcpPort, "cid-b", "thing-b")
+	waitConnected(t, b, "thing-b")
+	deadline := time.Now().Add(5 * time.Second)
+	for len(b.liveClientIDs("thing-a")) < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := len(b.liveClientIDs("thing-a")); got != 2 {
+		t.Fatalf("thing-a live sessions = %d, want 2", got)
+	}
+
+	if err := b.Close("thing-a"); err != nil {
+		t.Fatalf("Close(thing-a): %v", err)
+	}
+	waitDisconnected(t, c1)
+	waitDisconnected(t, c2)
+	waitBrokerDisconnected(t, b, "thing-a")
+
+	if ok, err := b.IsConnected("thing-b"); err != nil || !ok {
+		t.Fatalf("thing-b IsConnected = %v, %v; want true", ok, err)
+	}
+	if err := b.CloseAll("thing-a"); err != nil {
+		t.Fatalf("CloseAll(thing-a) repeat = %v, want nil", err)
+	}
+	if err := b.CloseAll("thing-b"); err != nil {
+		t.Fatalf("CloseAll(thing-b): %v", err)
+	}
+	waitDisconnected(t, cb)
+	waitBrokerDisconnected(t, b, "thing-b")
+}
+
+func TestBrokerClientsPageFiltersAndCaches(t *testing.T) {
+	b := newTestBroker(t)
+	b.clientsSnapMu.Lock()
+	b.clientsSnapTTL = 10 * time.Second
+	b.clientsSnapMu.Unlock()
+
+	connectPahoAs(t, b.opt.TcpPort, "dev-c", "thing-c")
+	connectPahoAs(t, b.opt.TcpPort, "dev-a", "thing-a")
+	connectPahoAs(t, b.opt.TcpPort, "dev-b", "thing-b")
+	waitConnected(t, b, "thing-c")
+	waitConnected(t, b, "thing-a")
+	waitConnected(t, b, "thing-b")
+
+	page1 := b.ClientsPage(1, 2, "")
+	if page1.Total != 3 || len(page1.Items) != 2 {
+		t.Fatalf("page1 = %+v, want Total=3 len=2", page1)
+	}
+	if page1.Items[0].ClientID != "dev-a" || page1.Items[1].ClientID != "dev-b" {
+		t.Fatalf("page1 order = [%s, %s], want [dev-a, dev-b]", page1.Items[0].ClientID, page1.Items[1].ClientID)
+	}
+
+	filtered := b.ClientsPage(1, 10, "THING-B")
+	if filtered.Total != 1 || len(filtered.Items) != 1 || filtered.Items[0].ClientID != "dev-b" {
+		t.Fatalf("filtered = %+v, want single dev-b", filtered)
+	}
+
+	// Within the 1s snapshot TTL, a newly connected client reuses the cached snapshot.
+	connectPahoAs(t, b.opt.TcpPort, "dev-d", "thing-d")
+	waitConnected(t, b, "thing-d")
+	cached := b.ClientsPage(1, 10, "")
+	if cached.Total != 3 {
+		t.Fatalf("cached Total = %d, want 3 within snapshot TTL", cached.Total)
+	}
+
+	b.clientsSnapMu.Lock()
+	b.clientsSnapAt = time.Now().Add(-20 * time.Second)
+	b.clientsSnapMu.Unlock()
+
+	refreshed := b.ClientsPage(1, 10, "")
+	if refreshed.Total != 4 {
+		t.Fatalf("refreshed Total = %d, want 4 after snapshot TTL expiry", refreshed.Total)
+	}
+}

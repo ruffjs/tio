@@ -24,6 +24,7 @@ func TestLoadConfigDefaults(t *testing.T) {
 	require.Equal(t, 8083, cfg.Connector.MqttBroker.WsPort)
 	require.Equal(t, []UserPassword{{Name: "$biz", Password: "public"}, {Name: "$tio", Password: "public"}}, cfg.Connector.MqttBroker.SuperUsers)
 	require.Equal(t, "./data/nats", cfg.Nats.JetStream.StoreDir)
+	require.Equal(t, 1, cfg.Nats.JetStream.Replicas)
 	require.Equal(t, 80000, cfg.Nats.JetStream.DefaultMaxConsumers)
 }
 
@@ -32,14 +33,16 @@ func TestLoadConfigFile(t *testing.T) {
 	main := filepath.Join(dir, "config.yaml")
 	nats := filepath.Join(dir, "nats.yaml")
 	require.NoError(t, os.WriteFile(main, []byte("api:\n  port: 9100\nnats:\n  enabled: true\n  configFile: ./nats.yaml\n"), 0600))
-	require.NoError(t, os.WriteFile(nats, []byte("nats:\n  server:\n    port: 14222\n  jetStream:\n    enabled: true\n    defaultMaxConsumers: 25000\n"), 0600))
+	require.NoError(t, os.WriteFile(nats, []byte("nats:\n  mode: external\n  url: nats://127.0.0.1:4222\n  server:\n    port: 14222\n  jetStream:\n    enabled: true\n    replicas: 3\n    defaultMaxConsumers: 25000\n"), 0600))
 	cfg, err := LoadConfigFile(main)
 	require.NoError(t, err)
 	require.Equal(t, 9100, cfg.API.Port)
 	require.True(t, cfg.Nats.Enabled)
+	require.Equal(t, "external", cfg.Nats.Mode)
 	require.Equal(t, nats, cfg.Nats.ConfigFile)
 	require.Equal(t, 14222, cfg.Nats.Server.Port)
 	require.True(t, cfg.Nats.JetStream.Enabled)
+	require.Equal(t, 3, cfg.Nats.JetStream.Replicas)
 	require.Equal(t, 25000, cfg.Nats.JetStream.DefaultMaxConsumers)
 	require.Equal(t, "$tio-app", cfg.Nats.AppClient.User)
 
@@ -74,6 +77,8 @@ func TestLoadConfigErrors(t *testing.T) {
 		{"invalid NATS YAML", "nats:\n  configFile: nats.yaml\n", "nats: [\n", "read NATS config"},
 		{"unknown NATS option", "nats:\n  configFile: nats.yaml\n", "nats:\n  server:\n    unknownOpt: 1\n", "decode NATS config"},
 		{"invalid consumer limit", "nats:\n  enabled: true\n  configFile: nats.yaml\n", "nats:\n  jetStream:\n    defaultMaxConsumers: -2\n", "defaultMaxConsumers"},
+		{"negative replicas", "nats:\n  enabled: true\n  configFile: nats.yaml\n", "nats:\n  jetStream:\n    replicas: -1\n", "jetStream.replicas"},
+		{"single-node embedded replicas > 1", "nats:\n  enabled: true\n  configFile: nats.yaml\n", "nats:\n  jetStream:\n    replicas: 3\n", "jetStream.replicas"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

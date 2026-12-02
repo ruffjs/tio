@@ -167,8 +167,10 @@ func main() {
 		log.Fatalf("NATS bridge start error: %v", err)
 	}
 
-	if err := conn.Start(ctx); err != nil {
-		log.Fatalf("MQTT broker start error: %v", err)
+	// Prepare the embedded broker without opening MQTT ports yet so inline
+	// subscriptions and the presence batcher are ready before devices connect.
+	if err := conn.Prepare(ctx); err != nil {
+		log.Fatalf("MQTT broker prepare error: %v", err)
 	}
 	defer func() {
 		// Ingress first: stop device publishes before the egress bridge closes.
@@ -253,6 +255,10 @@ func main() {
 		methodHandler = legacyMethodHandler
 	case "simple", "dual":
 		methodHandler = &protocol.MethodRouter{Profiles: profiles, Legacy: legacyMethodHandler, Simple: simpleHandler}
+	}
+
+	if err := conn.Start(ctx); err != nil {
+		log.Fatalf("MQTT broker start error: %v", err)
 	}
 
 	httpCon := restful.NewContainer()

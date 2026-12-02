@@ -11,11 +11,13 @@ type queuedMsg struct {
 	payload []byte
 }
 
-// memQueue is a bounded FIFO. Push never blocks: when a limit is reached the
-// oldest message is dropped. Callbacks run without the lock held.
+// memQueue is a bounded ring-buffer FIFO. Push never blocks: when a limit is
+// reached the oldest message is dropped. Callbacks run without the lock held.
 type memQueue struct {
 	mu          sync.Mutex
-	items       []queuedMsg
+	buf         []queuedMsg
+	head        int
+	count       int
 	byteCount   int64
 	maxMessages int
 	maxBytes    int64
@@ -48,6 +50,34 @@ func (q *memQueue) msgSize(msg queuedMsg) int64 {
 	return int64(len(msg.payload) + len(msg.subject))
 }
 
+func (q *memQueue) growLocked() {
+	newCap := len(q.buf) * 2
+	if newCap == 0 {
+		newCap = min(q.maxMessages, 64)
+	}
+	if newCap > q.maxMessages {
+		newCap = q.maxMessages
+	}
+	next := make([]queuedMsg, newCap)
+	if q.count > 0 {
+		n := copy(next, q.buf[q.head:])
+		if n < q.count {
+			copy(next[n:], q.buf[:q.count-n])
+		}
+	}
+	q.buf = next
+	q.head = 0
+}
+
+func (q *memQueue) popOldestLocked() queuedMsg {
+	msg := q.buf[q.head]
+	q.buf[q.head] = queuedMsg{} // zero slot so payload bytes can be collected immediately
+	q.head = (q.head + 1) % len(q.buf)
+	q.count--
+	q.byteCount -= q.msgSize(msg)
+	return msg
+}
+
 func (q *memQueue) push(msg queuedMsg) bool {
 	size := q.msgSize(msg)
 
@@ -64,15 +94,17 @@ func (q *memQueue) push(msg queuedMsg) bool {
 	}
 
 	var dropped []queuedMsg
-	for len(q.items) >= q.maxMessages || q.byteCount+size > q.maxBytes {
-		old := q.items[0]
-		dropped = append(dropped, old)
-		q.byteCount -= q.msgSize(old)
-		q.items = q.items[1:]
+	for q.count > 0 && (q.count >= q.maxMessages || q.byteCount+size > q.maxBytes) {
+		dropped = append(dropped, q.popOldestLocked())
 	}
-	q.items = append(q.items, msg)
+	if q.count == len(q.buf) {
+		q.growLocked()
+	}
+	tail := (q.head + q.count) % len(q.buf)
+	q.buf[tail] = msg
+	q.count++
 	q.byteCount += size
-	depth := len(q.items)
+	depth := q.count
 	q.mu.Unlock()
 
 	for _, old := range dropped {
@@ -93,11 +125,9 @@ func (q *memQueue) pop(ctx context.Context) (queuedMsg, bool) {
 		}
 
 		q.mu.Lock()
-		if len(q.items) > 0 {
-			msg := q.items[0]
-			q.items = q.items[1:]
-			q.byteCount -= q.msgSize(msg)
-			depth := len(q.items)
+		if q.count > 0 {
+			msg := q.popOldestLocked()
+			depth := q.count
 			q.mu.Unlock()
 			q.onDepth(depth)
 			return msg, true
@@ -128,9 +158,11 @@ func (q *memQueue) close() {
 
 func (q *memQueue) discard(reason string) {
 	q.mu.Lock()
-	remaining := q.items
-	q.items = nil
-	q.byteCount = 0
+	remaining := make([]queuedMsg, 0, q.count)
+	for q.count > 0 {
+		remaining = append(remaining, q.popOldestLocked())
+	}
+	q.head = 0
 	q.mu.Unlock()
 
 	for _, msg := range remaining {
@@ -142,11 +174,11 @@ func (q *memQueue) discard(reason string) {
 func (q *memQueue) len() int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return len(q.items)
+	return q.count
 }
 
 func (q *memQueue) stats() (int, int64) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return len(q.items), q.byteCount
+	return q.count, q.byteCount
 }

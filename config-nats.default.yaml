@@ -30,6 +30,8 @@ nats:
     maxMsgs: 0
     # Maximum bytes per stream; 0 means unlimited.
     maxBytes: 0
+    # Number of replicas for the TIO_MQTT JetStream stream (0 uses server default).
+    replicas: 1
     # Default consumer limit per JetStream stream. 0 uses the NATS default,
     # -1 disables the default limit.
     defaultMaxConsumers: 80000

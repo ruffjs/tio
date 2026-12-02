@@ -171,3 +171,54 @@ func TestQueueConcurrentPushPop(t *testing.T) {
 	<-popDone
 	q.discard("stopped")
 }
+
+func TestQueueRingWrapAroundAndZeroesSlots(t *testing.T) {
+	q, rec := newTestQueue(4, 1<<20)
+	ctx := t.Context()
+
+	require.True(t, q.push(qmsg("1", "a")))
+	require.True(t, q.push(qmsg("2", "b")))
+	require.True(t, q.push(qmsg("3", "c")))
+
+	m, ok := q.pop(ctx)
+	require.True(t, ok)
+	require.Equal(t, "1", m.topic)
+	m, ok = q.pop(ctx)
+	require.True(t, ok)
+	require.Equal(t, "2", m.topic)
+
+	// Wrap tail past end of backing slice without growing beyond capacity 4.
+	require.True(t, q.push(qmsg("4", "d")))
+	require.True(t, q.push(qmsg("5", "e")))
+	require.True(t, q.push(qmsg("6", "f")))
+	// Adding a 5th live element drops oldest ("3").
+	require.True(t, q.push(qmsg("7", "g")))
+	require.Len(t, rec.all(), 1)
+	require.Equal(t, "3", rec.all()[0].topic)
+
+	// Pop two items, then verify freed slots were zeroed and remaining order holds.
+	m, ok = q.pop(ctx)
+	require.True(t, ok)
+	require.Equal(t, "4", m.topic)
+	m, ok = q.pop(ctx)
+	require.True(t, ok)
+	require.Equal(t, "5", m.topic)
+
+	q.mu.Lock()
+	var liveSlots, zeroSlots int
+	for _, slot := range q.buf {
+		if slot.topic == "" && slot.subject == "" && slot.payload == nil {
+			zeroSlots++
+		} else {
+			liveSlots++
+		}
+	}
+	q.mu.Unlock()
+	require.Equal(t, 2, liveSlots)
+	require.Equal(t, 2, zeroSlots)
+
+	q.close()
+	rest := popAll(t, q)
+	require.Len(t, rest, 2)
+	require.Equal(t, []string{"6", "7"}, []string{rest[0].topic, rest[1].topic})
+}

@@ -23,6 +23,7 @@ func FromConfig(cfg config.NatsConfig) Config {
 			MaxStore:      cfg.JetStream.MaxStore,
 			MaxMsgs:       cfg.JetStream.MaxMsgs,
 			MaxBytes:      cfg.JetStream.MaxBytes,
+			Replicas:      cfg.JetStream.Replicas,
 			MaxAgeSeconds: cfg.JetStream.MaxAgeSeconds,
 		},
 	}

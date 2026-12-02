@@ -52,6 +52,11 @@ type Broker struct {
 	liveByClient map[string]string
 	liveByUser   map[string]map[string]struct{}
 
+	clientsSnapMu  sync.Mutex
+	clientsSnapAt  time.Time
+	clientsSnap    []ClientSummary
+	clientsSnapTTL time.Duration
+
 	presenceHandlers []connector.PresenceHandler
 	presenceMu       sync.Mutex
 
@@ -73,9 +78,17 @@ func (b *Broker) ConfigureAuth(authzFn AuthzFn, aclFn AclFn) error {
 	return nil
 }
 
-func (b *Broker) Start(ctx context.Context) error {
+// Prepare initializes the embedded comqtt server and registers internal hooks
+// without binding or serving network listeners yet, allowing callers to register
+// inline subscriptions before accepting MQTT client connections in Start.
+func (b *Broker) Prepare(_ context.Context) error {
 	if b.authzFn == nil || b.aclFn == nil {
 		return errors.New("connector not configured: call ConfigureAuth first")
+	}
+	b.subMu.Lock()
+	if b.svr != nil {
+		b.subMu.Unlock()
+		return nil
 	}
 
 	svr := mqtt.New(&mqtt.Options{
@@ -89,31 +102,46 @@ func (b *Broker) Start(ctx context.Context) error {
 	b.presenceEpoch = time.Now().UnixNano()
 	b.subCtx, b.subCancel = context.WithCancel(context.Background())
 	b.closing = false
+	b.subMu.Unlock()
 
 	if err := svr.AddHook(&authHook{authzFn: b.authzFn, aclFn: b.aclFn}, nil); err != nil {
+		_ = b.Shutdown()
 		return fmt.Errorf("add auth hook: %w", err)
 	}
 	if err := svr.AddHook(&presenceHook{b: b}, nil); err != nil {
+		_ = b.Shutdown()
 		return fmt.Errorf("add presence hook: %w", err)
 	}
 	if err := svr.AddHook(&publishHook{b: b}, nil); err != nil {
+		_ = b.Shutdown()
 		return fmt.Errorf("add publish hook: %w", err)
+	}
+	return nil
+}
+
+func (b *Broker) Start(ctx context.Context) error {
+	svr := b.server()
+	if svr == nil {
+		if err := b.Prepare(ctx); err != nil {
+			return err
+		}
+		svr = b.server()
 	}
 
 	// Listeners before storage: a bad cert fails here and leaves nothing open,
 	// whereas a badger/redis store opened first would leak on that error.
 	if err := b.addListeners(svr); err != nil {
+		_ = b.Shutdown()
 		return err
 	}
 
 	if err := b.addStorageHook(svr); err != nil {
-		_ = svr.Close() // release listeners bound before the store failed
+		_ = b.Shutdown() // release listeners bound before the store failed
 		return err
 	}
 
 	if err := svr.Serve(); err != nil {
-		_ = svr.Close() // release listeners and hooks opened before Serve failed
-		b.svr = nil
+		_ = b.Shutdown() // release listeners and hooks opened before Serve failed
 		return fmt.Errorf("serve: %w", err)
 	}
 	return nil
@@ -123,8 +151,7 @@ func (b *Broker) addStorageHook(svr *mqtt.Server) error {
 	st := b.opt.Storage
 	switch {
 	case st.Type == "file" && st.FilePath != "":
-		hook := newStartupRetainedHook(new(badger.Hook))
-		if err := svr.AddHook(hook, &badger.Options{Path: st.FilePath}); err != nil {
+		if err := svr.AddHook(new(badger.Hook), &badger.Options{Path: st.FilePath}); err != nil {
 			return fmt.Errorf("add badger storage hook: %w", err)
 		}
 		slog.Info("add storage badger hook", "path", st.FilePath)
@@ -133,8 +160,7 @@ func (b *Broker) addStorageHook(svr *mqtt.Server) error {
 		if st.Redis.KeyPrefix != "" {
 			pre = strings.TrimSpace(st.Redis.KeyPrefix)
 		}
-		hook := newStartupRetainedHook(new(redis.Hook))
-		err := svr.AddHook(hook, &redis.Options{
+		err := svr.AddHook(new(redis.Hook), &redis.Options{
 			HPrefix: pre,
 			Options: &redisv9.Options{
 				Addr:     st.Redis.Addr,
@@ -234,16 +260,34 @@ func readCACertPool(caFile string) (*x509.CertPool, error) {
 	return pool, nil
 }
 
+func (b *Broker) server() *mqtt.Server {
+	b.subMu.RLock()
+	defer b.subMu.RUnlock()
+	return b.svr
+}
+
 func (b *Broker) Publish(topic string, payload []byte) error {
-	return b.svr.Publish(topic, payload, false, 0)
+	svr := b.server()
+	if svr == nil {
+		return errors.New("broker not started")
+	}
+	return svr.Publish(topic, payload, false, 0)
 }
 
 func (b *Broker) PublishReliable(topic string, payload []byte) error {
-	return b.svr.Publish(topic, payload, false, 1)
+	svr := b.server()
+	if svr == nil {
+		return errors.New("broker not started")
+	}
+	return svr.Publish(topic, payload, false, 1)
 }
 
 func (b *Broker) PublishRetained(topic string, payload []byte) error {
-	return b.svr.Publish(topic, payload, true, 1)
+	svr := b.server()
+	if svr == nil {
+		return errors.New("broker not started")
+	}
+	return svr.Publish(topic, payload, true, 1)
 }
 
 type msg struct {
@@ -255,8 +299,16 @@ func (m *msg) Topic() string   { return m.topic }
 func (m *msg) Payload() []byte { return m.payload }
 
 func (b *Broker) Subscribe(ctx context.Context, topic string, cb func(connector.Message)) error {
+	b.subMu.RLock()
+	svr := b.svr
+	subCtx := b.subCtx
+	closing := b.closing
+	b.subMu.RUnlock()
+	if svr == nil || closing {
+		return errors.New("broker not started")
+	}
 	subId := int(b.subId.Add(1))
-	if err := b.svr.Subscribe(topic, subId, func(cl *mqtt.Client, sub packets.Subscription, pk packets.Packet) {
+	if err := svr.Subscribe(topic, subId, func(cl *mqtt.Client, sub packets.Subscription, pk packets.Packet) {
 		cb(&msg{topic: pk.TopicName, payload: pk.Payload})
 	}); err != nil {
 		return err
@@ -266,7 +318,7 @@ func (b *Broker) Subscribe(ctx context.Context, topic string, cb func(connector.
 		defer b.subWG.Done()
 		select {
 		case <-ctx.Done():
-		case <-b.subCtx.Done():
+		case <-subCtx.Done():
 			return
 		}
 		b.subMu.RLock()
@@ -292,9 +344,29 @@ func (b *Broker) IsConnected(thingId string) (bool, error) {
 	return b.anyLiveClient(thingId), nil
 }
 
-// anyLiveClient reports whether any live client has thingId as its
+// anyLiveClient reports whether any non-closed live client has thingId as its
 // authenticated principal (username).
 func (b *Broker) anyLiveClient(thingId string) bool {
+	ids := b.liveClientIDs(thingId)
+	if len(ids) == 0 {
+		return false
+	}
+	svr := b.server()
+	if svr == nil {
+		return false
+	}
+	for _, cid := range ids {
+		if cl, ok := svr.Clients.Get(cid); ok && !cl.Closed() {
+			return true
+		}
+	}
+	return false
+}
+
+// anyTrackedClient reports whether any session for thingId is still registered
+// in liveByUser (used by presenceHook.OnDisconnect to emit a single offline
+// event only when the last session finishes disconnecting).
+func (b *Broker) anyTrackedClient(thingId string) bool {
 	b.liveMu.Lock()
 	defer b.liveMu.Unlock()
 	return len(b.liveByUser[thingId]) > 0
@@ -340,6 +412,20 @@ func (b *Broker) removeLiveLocked(clientID, username string) {
 	}
 }
 
+func (b *Broker) liveClientIDs(thingId string) []string {
+	b.liveMu.Lock()
+	defer b.liveMu.Unlock()
+	set := b.liveByUser[thingId]
+	if len(set) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(set))
+	for cid := range set {
+		ids = append(ids, cid)
+	}
+	return ids
+}
+
 func (b *Broker) ClientInfo(thingId string) (connector.ClientInfo, error) {
 	if c, ok := b.clients.Load(thingId); ok {
 		ci := c.(connector.ClientInfo)
@@ -361,9 +447,13 @@ func (b *Broker) AllClientInfo() ([]connector.ClientInfo, error) {
 }
 
 func (b *Broker) Close(thingId string) error {
+	svr := b.server()
+	if svr == nil {
+		return fmt.Errorf("%w for %q", connector.ErrConnectionNotFound, thingId)
+	}
 	var closed bool
-	for _, cl := range b.svr.Clients.GetAll() {
-		if string(cl.Properties.Username) == thingId && !cl.Closed() {
+	for _, cid := range b.liveClientIDs(thingId) {
+		if cl, ok := svr.Clients.Get(cid); ok && !cl.Closed() {
 			cl.Stop(errors.New("manual close"))
 			closed = true
 		}
@@ -377,8 +467,12 @@ func (b *Broker) Close(thingId string) error {
 // CloseAll closes the thing's connections but never errors when none match:
 // REST kick allows repeated calls.
 func (b *Broker) CloseAll(thingId string) error {
-	for _, cl := range b.svr.Clients.GetAll() {
-		if string(cl.Properties.Username) == thingId {
+	svr := b.server()
+	if svr == nil {
+		return nil
+	}
+	for _, cid := range b.liveClientIDs(thingId) {
+		if cl, ok := svr.Clients.Get(cid); ok {
 			cl.Stop(errors.New("manual close"))
 		}
 	}
@@ -406,6 +500,10 @@ func (b *Broker) Shutdown() error {
 	b.subMu.Lock()
 	b.svr = nil
 	b.subMu.Unlock()
+	b.clientsSnapMu.Lock()
+	b.clientsSnap = nil
+	b.clientsSnapAt = time.Time{}
+	b.clientsSnapMu.Unlock()
 	b.subWG.Wait()
 	return err
 }
@@ -467,11 +565,17 @@ func (b *Broker) publishPresence(ci connector.ClientInfo) {
 		}
 	}
 
-	if err := b.svr.Publish(connector.TopicPresence(ci.Username), payload, true, 1); err != nil {
-		slog.Error("publish retained presence", "thingId", ci.Username, "error", err)
-	}
-	if err := b.svr.Publish(connector.TopicPresenceEvent(ci.Username), payload, false, 1); err != nil {
-		slog.Error("publish presence event", "thingId", ci.Username, "error", err)
+	b.subMu.RLock()
+	svr := b.svr
+	closing := b.closing
+	b.subMu.RUnlock()
+	if svr != nil && !closing {
+		if err := svr.Publish(connector.TopicPresence(ci.Username), payload, true, 1); err != nil {
+			slog.Error("publish retained presence", "thingId", ci.Username, "error", err)
+		}
+		if err := svr.Publish(connector.TopicPresenceEvent(ci.Username), payload, false, 1); err != nil {
+			slog.Error("publish presence event", "thingId", ci.Username, "error", err)
+		}
 	}
 
 	b.presenceMu.Lock()
@@ -491,10 +595,11 @@ func (b *Broker) publishPresence(ci connector.ClientInfo) {
 }
 
 func (b *Broker) StatsInfo() *system.Info {
-	if b.svr == nil {
+	svr := b.server()
+	if svr == nil {
 		return nil
 	}
-	return b.svr.Info
+	return svr.Info
 }
 
 // ClientSummary is the per-client view used by the monitoring page. It avoids
@@ -535,6 +640,30 @@ type ClientDetail struct {
 	SubscriptionList []ClientSubscription `json:"subscriptionList"`
 }
 
+func (b *Broker) clientsSnapshot() []ClientSummary {
+	svr := b.server()
+	if svr == nil {
+		return nil
+	}
+	b.clientsSnapMu.Lock()
+	defer b.clientsSnapMu.Unlock()
+	if b.clientsSnapTTL > 0 && b.clientsSnap != nil && time.Since(b.clientsSnapAt) < b.clientsSnapTTL {
+		return b.clientsSnap
+	}
+	all := svr.Clients.GetAll()
+	snap := make([]ClientSummary, 0, len(all))
+	for _, c := range all {
+		if c.Net.Inline {
+			continue // broker-internal client, not a device
+		}
+		snap = append(snap, b.clientSummary(c))
+	}
+	sort.Slice(snap, func(i, j int) bool { return snap[i].ClientID < snap[j].ClientID })
+	b.clientsSnap = snap
+	b.clientsSnapAt = time.Now()
+	return snap
+}
+
 // ClientsPage filters, sorts and pages clients in memory, including offline
 // persistent sessions. The list marks each row with Connected.
 func (b *Broker) ClientsPage(page, pageSize int, query string) ClientPage {
@@ -547,38 +676,40 @@ func (b *Broker) ClientsPage(page, pageSize int, query string) ClientPage {
 	if pageSize > 200 {
 		pageSize = 200
 	}
-	if b.svr == nil {
-		return ClientPage{Page: page, PageSize: pageSize}
+	snap := b.clientsSnapshot()
+	if len(snap) == 0 {
+		return ClientPage{Page: page, PageSize: pageSize, Items: []ClientSummary{}}
 	}
 	q := strings.ToLower(strings.TrimSpace(query))
-	items := make([]ClientSummary, 0)
-	for _, c := range b.svr.Clients.GetAll() {
-		if c.Net.Inline {
-			continue // broker-internal client, not a device
+	var items []ClientSummary
+	if q == "" {
+		items = snap
+	} else {
+		items = make([]ClientSummary, 0)
+		for _, s := range snap {
+			if strings.Contains(strings.ToLower(s.ClientID), q) ||
+				strings.Contains(strings.ToLower(s.ThingID), q) {
+				items = append(items, s)
+			}
 		}
-		s := b.clientSummary(c)
-		if q != "" &&
-			!strings.Contains(strings.ToLower(s.ClientID), q) &&
-			!strings.Contains(strings.ToLower(s.ThingID), q) {
-			continue
-		}
-		items = append(items, s)
 	}
-	sort.Slice(items, func(i, j int) bool { return items[i].ClientID < items[j].ClientID })
 	total := len(items)
 	start := (page - 1) * pageSize
 	if start > total {
 		start = total
 	}
 	end := min(start+pageSize, total)
-	return ClientPage{Page: page, PageSize: pageSize, Total: total, Items: items[start:end]}
+	paged := make([]ClientSummary, end-start)
+	copy(paged, items[start:end])
+	return ClientPage{Page: page, PageSize: pageSize, Total: total, Items: paged}
 }
 
 func (b *Broker) ClientDetail(id string) (ClientDetail, bool) {
-	if b.svr == nil {
+	svr := b.server()
+	if svr == nil {
 		return ClientDetail{}, false
 	}
-	c, ok := b.svr.Clients.Get(id)
+	c, ok := svr.Clients.Get(id)
 	if !ok || c.Net.Inline {
 		return ClientDetail{}, false
 	}

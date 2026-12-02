@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"ruff.io/tio/connector"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
@@ -116,6 +118,54 @@ func TestForwardAfterShutdownCountsStopped(t *testing.T) {
 	b.Forward("tio/dev1/data", []byte("x"), 0)
 	require.Zero(t, core.callCount())
 	require.Equal(t, before+1, bridgeDropped(t, "stopped"))
+}
+
+func TestForwardPresenceAfterShutdownCountsStopped(t *testing.T) {
+	core := &fakePublisher{}
+	q, _ := newTestQueue(8, 1<<20)
+	b := &Bridge{core: core, queue: q}
+	b.stopping.Store(true)
+
+	before := bridgeDropped(t, "stopped")
+	b.ForwardPresence(connector.PresenceEvent{ThingId: "dev1"}, []byte("p"))
+	require.Zero(t, core.callCount())
+	require.Equal(t, before+1, bridgeDropped(t, "stopped"))
+}
+
+func TestForwardQoS0AndPresenceNonBlockingWhenCoreStalls(t *testing.T) {
+	started := make(chan struct{}, 2)
+	stalled := &fakePublisher{fn: func(ctx context.Context, attempt int, subject string, payload []byte) error {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}}
+	cq := newMemQueue(8, 1<<20, func(string, string) {}, func(int) {})
+	q, _ := newTestQueue(8, 1<<20)
+	b := &Bridge{core: stalled, coreQueue: cq, queue: q}
+	b.startCoreWorker(stalled)
+
+	start := time.Now()
+	b.Forward("tio/dev1/data", []byte("x"), 0)
+	b.ForwardPresence(connector.PresenceEvent{ThingId: "dev1", EventType: connector.EventConnected}, []byte("p"))
+	require.Less(t, time.Since(start), 50*time.Millisecond)
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("core worker did not pick up queued message")
+	}
+
+	shutStart := time.Now()
+	require.NoError(t, b.Shutdown())
+	require.Less(t, time.Since(shutStart), 4*time.Second)
+	select {
+	case <-b.coreWorkerDone:
+	default:
+		t.Fatal("core worker still running after Shutdown")
+	}
 }
 
 func TestBridgeFlusherTimeout(t *testing.T) {

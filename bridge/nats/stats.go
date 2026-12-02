@@ -5,7 +5,14 @@ package nats
 func (b *Bridge) BridgeStats() BridgeStats {
 	msgs, bytes := 0, int64(0)
 	if b.queue != nil {
-		msgs, bytes = b.queue.stats()
+		m, by := b.queue.stats()
+		msgs += m
+		bytes += by
+	}
+	if b.coreQueue != nil {
+		m, by := b.coreQueue.stats()
+		msgs += m
+		bytes += by
 	}
 	mode := b.cfg.Mode
 	if mode == "" {

@@ -39,7 +39,11 @@ func (h *presenceHook) OnSessionEstablished(cl *mqtt.Client, pk packets.Packet) 
 	username := string(cl.Properties.Username)
 	// A concurrent connect+disconnect of the same id can leave the session map
 	// holding an already-closed client; skip the stale established event.
-	if existing, ok := h.b.svr.Clients.Get(cl.ID); !ok || existing.Closed() {
+	svr := h.b.server()
+	if svr == nil {
+		return
+	}
+	if existing, ok := svr.Clients.Get(cl.ID); !ok || existing.Closed() {
 		return
 	}
 	h.b.markLive(cl.ID, username)
@@ -65,13 +69,15 @@ func (h *presenceHook) OnDisconnect(cl *mqtt.Client, err error, expire bool) {
 		return
 	}
 	// Ignore a stale disconnect when a newer connection with the same id is live.
-	if existing, ok := h.b.svr.Clients.Get(cl.ID); ok && !existing.Closed() {
-		return
+	if svr := h.b.server(); svr != nil {
+		if existing, ok := svr.Clients.Get(cl.ID); ok && !existing.Closed() {
+			return
+		}
 	}
 	h.b.markOffline(cl.ID)
 	// The same thing may have several sessions with different client ids; keep
 	// the thing online until the last one closes.
-	if h.b.anyLiveClient(username) {
+	if h.b.anyTrackedClient(username) {
 		return
 	}
 

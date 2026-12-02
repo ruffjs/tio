@@ -305,6 +305,7 @@ type NatsJetStreamConfig struct {
 	MaxAgeSeconds       int64  `json:"maxAgeSeconds" mapstructure:"maxAgeSeconds"`
 	MaxMsgs             int64  `json:"maxMsgs" mapstructure:"maxMsgs"`
 	MaxBytes            int64  `json:"maxBytes" mapstructure:"maxBytes"`
+	Replicas            int    `json:"replicas" mapstructure:"replicas"`
 	DefaultMaxConsumers int    `json:"defaultMaxConsumers" mapstructure:"defaultMaxConsumers"`
 }
 
@@ -380,6 +381,12 @@ func ValidateNatsConfig(cfg NatsConfig, dbType string) error {
 
 	if cfg.JetStream.Enabled && cfg.JetStream.StoreDir == "" {
 		return fmt.Errorf("nats jetStream.storeDir must not be empty when JetStream is enabled")
+	}
+	if cfg.JetStream.Replicas < 0 {
+		return fmt.Errorf("nats jetStream.replicas must be >= 0")
+	}
+	if cfg.JetStream.Replicas > 1 && cfg.Mode != "external" && !isMultiNode {
+		return fmt.Errorf("nats single-node embedded jetStream.replicas must be <= 1, got %d", cfg.JetStream.Replicas)
 	}
 	if cfg.JetStream.DefaultMaxConsumers < -1 {
 		return fmt.Errorf("nats jetStream.defaultMaxConsumers must be -1, 0, or positive")

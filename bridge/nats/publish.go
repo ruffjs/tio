@@ -15,11 +15,10 @@ const (
 	dropWarnInterval = 10 * time.Second
 )
 
-// Forward publishes a device uplink to NATS. QoS 0 goes straight to core NATS;
-// QoS >= 1 is queued for JetStream when enabled. Conversion or publish failures
-// are counted and dropped.
-// shortcut: a stalled NATS socket can still block the QoS 0/core path and the
-// MQTT read loop for up to FlusherTimeout (5s); queue that path if unacceptable.
+// Forward publishes a device uplink to NATS. QoS 0 goes to the bounded
+// core-NATS queue; QoS >= 1 is queued for JetStream when enabled. Both paths
+// return without blocking on NATS socket writes so a stalled NATS connection
+// cannot stall the MQTT read loop.
 func (b *Bridge) Forward(topic string, payload []byte, qos byte) {
 	if b.core == nil {
 		return
@@ -34,6 +33,10 @@ func (b *Bridge) Forward(topic string, payload []byte, qos byte) {
 		return
 	}
 	if qos == 0 || b.reliable == nil {
+		if b.coreQueue != nil {
+			b.coreQueue.push(queuedMsg{subject: subject, topic: topic, payload: bytes.Clone(payload)})
+			return
+		}
 		if err := b.core.Publish(context.Background(), subject, payload); err != nil {
 			b.drop("publish", topic, err)
 			return
@@ -45,15 +48,28 @@ func (b *Bridge) Forward(topic string, payload []byte, qos byte) {
 	b.queue.push(queuedMsg{subject: subject, topic: topic, payload: bytes.Clone(payload)})
 }
 
-// ForwardPresence publishes a single presence message for a thing.
+// ForwardPresence publishes a single presence message for a thing without
+// blocking the MQTT presence hook when the NATS socket stalls.
 func (b *Bridge) ForwardPresence(evt connector.PresenceEvent, payload []byte) {
 	if b.core == nil {
 		return
 	}
-	subject := presenceSubject(evt.ThingId)
-	if err := b.core.Publish(context.Background(), subject, payload); err != nil {
-		b.drop("publish", connector.TopicPresenceEvent(evt.ThingId), err)
+	topic := connector.TopicPresenceEvent(evt.ThingId)
+	if b.stopping.Load() {
+		b.drop("stopped", topic, nil)
+		return
 	}
+	subject := presenceSubject(evt.ThingId)
+	if b.coreQueue != nil {
+		b.coreQueue.push(queuedMsg{subject: subject, topic: topic, payload: bytes.Clone(payload)})
+		return
+	}
+	if err := b.core.Publish(context.Background(), subject, payload); err != nil {
+		b.drop("publish", topic, err)
+		return
+	}
+	metrics.BridgeSent.WithLabelValues(bridgeName).Inc()
+	b.sent.Add(1)
 }
 
 func (b *Bridge) drop(reason, topic string, err error) {

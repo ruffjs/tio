@@ -162,6 +162,7 @@ func TestBridgeEmbeddedJetStream(t *testing.T) {
 		MaxAgeSeconds: 60,
 		MaxMsgs:       100,
 		MaxBytes:      1024,
+		Replicas:      1,
 	}
 
 	b, err := New(cfg, nil)
@@ -177,6 +178,7 @@ func TestBridgeEmbeddedJetStream(t *testing.T) {
 	require.Equal(t, 60*time.Second, info.Config.MaxAge)
 	require.Equal(t, int64(100), info.Config.MaxMsgs)
 	require.Equal(t, int64(1024), info.Config.MaxBytes)
+	require.Equal(t, 1, info.Config.Replicas)
 }
 
 func testBridgeConfig(t *testing.T) Config {

@@ -4,6 +4,7 @@ package embed
 
 import (
 	"sync/atomic"
+	"time"
 
 	"ruff.io/tio/auth"
 	"ruff.io/tio/config"
@@ -51,7 +52,7 @@ func BrokerInstance() *Broker {
 // InitBroker creates a new Broker and records it as the package singleton.
 // Each call returns a fresh instance (no sync.Once) so tests can create many.
 func InitBroker(opt Options) *Broker {
-	b := &Broker{opt: opt, codec: opt.Codec, bridge: opt.Bridge}
+	b := &Broker{opt: opt, codec: opt.Codec, bridge: opt.Bridge, clientsSnapTTL: time.Second}
 	brokerInstance.Store(b)
 	return b
 }
