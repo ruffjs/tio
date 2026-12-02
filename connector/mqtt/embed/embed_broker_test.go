@@ -958,3 +958,87 @@ func TestBrokerClientsPageFiltersAndCaches(t *testing.T) {
 		t.Fatalf("refreshed Total = %d, want 4 after snapshot TTL expiry", refreshed.Total)
 	}
 }
+
+func TestBrokerPrepareRestoresRetainedBeforeSubscribe(t *testing.T) {
+	cfg := config.InnerMqttStorage{Type: "file", FilePath: filepath.Join(t.TempDir(), "mqtt")}
+	first := startBroker(t, cfg)
+	if err := first.PublishRetained("check/retained", []byte("persisted")); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+
+	next := InitBroker(Options{TcpPort: freePort(t), Storage: cfg})
+	if err := next.ConfigureAuth(allowAllAuthzFn, allowAllAclFn); err != nil {
+		t.Fatal(err)
+	}
+	if err := next.Prepare(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = next.Shutdown() })
+	early := make(chan string, 1)
+	if err := next.Subscribe(t.Context(), "check/retained", func(m connector.Message) { early <- string(m.Payload()) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := next.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	late := make(chan string, 1)
+	if err := next.Subscribe(t.Context(), "check/retained", func(m connector.Message) { late <- string(m.Payload()) }); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-late:
+		if got != "persisted" {
+			t.Fatalf("late subscription got %q", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("control failed: late subscription did not get retained message")
+	}
+	select {
+	case got := <-early:
+		if got != "persisted" {
+			t.Fatalf("early subscription got %q", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("subscription registered in Prepare did not get persisted retained message")
+	}
+}
+
+func TestBrokerShutdownPersistsOfflinePresence(t *testing.T) {
+	cfg := config.InnerMqttStorage{Type: "file", FilePath: filepath.Join(t.TempDir(), "mqtt")}
+	first := InitBroker(Options{TcpPort: freePort(t), Storage: cfg, Codec: mustJSONCodec(t)})
+	if err := first.ConfigureAuth(allowAllAuthzFn, allowAllAclFn); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	online := make(chan connector.ClientInfo, 1)
+	first.OnLocalPresence(func(info connector.ClientInfo) {
+		if info.Connected {
+			online <- info
+		}
+	})
+	connectPahoAs(t, first.opt.TcpPort, "check-client", "check-thing")
+	_ = waitPresenceEvent(t, online)
+	if err := first.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+
+	next := startBroker(t, cfg)
+	t.Cleanup(func() { _ = next.Shutdown() })
+	retained := make(chan string, 1)
+	if err := next.Subscribe(t.Context(), connector.TopicPresence("check-thing"), func(m connector.Message) { retained <- string(m.Payload()) }); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-retained:
+		if evt := parsePresence(t, mustJSONCodec(t), got); evt.EventType != connector.EventDisconnected {
+			t.Fatalf("retained presence after restart is %s, want disconnected", evt.EventType)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no retained presence after restart")
+	}
+}

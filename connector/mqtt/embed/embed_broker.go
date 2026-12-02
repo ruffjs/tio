@@ -9,7 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"net"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -70,6 +73,8 @@ type Broker struct {
 	subMu     sync.RWMutex
 	closing   bool
 	subWG     sync.WaitGroup
+	conns     map[net.Conn]struct{}
+	connWG    sync.WaitGroup
 }
 
 func (b *Broker) ConfigureAuth(authzFn AuthzFn, aclFn AclFn) error {
@@ -78,9 +83,8 @@ func (b *Broker) ConfigureAuth(authzFn AuthzFn, aclFn AclFn) error {
 	return nil
 }
 
-// Prepare initializes the embedded comqtt server and registers internal hooks
-// without binding or serving network listeners yet, allowing callers to register
-// inline subscriptions before accepting MQTT client connections in Start.
+// Prepare restores the broker state so inline subscriptions can replay retained
+// messages before Start opens the network listeners.
 func (b *Broker) Prepare(_ context.Context) error {
 	if b.authzFn == nil || b.aclFn == nil {
 		return errors.New("connector not configured: call ConfigureAuth first")
@@ -102,6 +106,7 @@ func (b *Broker) Prepare(_ context.Context) error {
 	b.presenceEpoch = time.Now().UnixNano()
 	b.subCtx, b.subCancel = context.WithCancel(context.Background())
 	b.closing = false
+	b.conns = make(map[net.Conn]struct{})
 	b.subMu.Unlock()
 
 	if err := svr.AddHook(&authHook{authzFn: b.authzFn, aclFn: b.aclFn}, nil); err != nil {
@@ -116,6 +121,15 @@ func (b *Broker) Prepare(_ context.Context) error {
 		_ = b.Shutdown()
 		return fmt.Errorf("add publish hook: %w", err)
 	}
+	if err := b.addStorageHook(svr); err != nil {
+		_ = b.Shutdown()
+		return err
+	}
+	// Serve restores storage and starts the broker loop. Listeners are added in Start.
+	if err := svr.Serve(); err != nil {
+		_ = b.Shutdown()
+		return fmt.Errorf("serve: %w", err)
+	}
 	return nil
 }
 
@@ -128,22 +142,28 @@ func (b *Broker) Start(ctx context.Context) error {
 		svr = b.server()
 	}
 
-	// Listeners before storage: a bad cert fails here and leaves nothing open,
-	// whereas a badger/redis store opened first would leak on that error.
 	if err := b.addListeners(svr); err != nil {
 		_ = b.Shutdown()
 		return err
 	}
+	svr.Listeners.ServeAll(func(listener string, conn net.Conn) error {
+		b.subMu.Lock()
+		if b.closing {
+			b.subMu.Unlock()
+			return conn.Close()
+		}
+		b.conns[conn] = struct{}{}
+		b.connWG.Add(1)
+		b.subMu.Unlock()
 
-	if err := b.addStorageHook(svr); err != nil {
-		_ = b.Shutdown() // release listeners bound before the store failed
-		return err
-	}
-
-	if err := svr.Serve(); err != nil {
-		_ = b.Shutdown() // release listeners and hooks opened before Serve failed
-		return fmt.Errorf("serve: %w", err)
-	}
+		defer func() {
+			b.subMu.Lock()
+			delete(b.conns, conn)
+			b.subMu.Unlock()
+			b.connWG.Done()
+		}()
+		return svr.EstablishConnection(listener, conn)
+	})
 	return nil
 }
 
@@ -482,7 +502,7 @@ func (b *Broker) CloseAll(thingId string) error {
 // Shutdown closes the embedded comqtt server. It is idempotent.
 func (b *Broker) Shutdown() error {
 	b.subMu.Lock()
-	if b.svr == nil {
+	if b.svr == nil || b.closing {
 		b.subMu.Unlock()
 		return nil
 	}
@@ -493,7 +513,19 @@ func (b *Broker) Shutdown() error {
 		b.subCancel()
 	}
 	svr := b.svr
+	conns := slices.Collect(maps.Keys(b.conns))
 	b.subMu.Unlock()
+
+	// Let disconnect hooks persist offline presence before comqtt closes storage.
+	for _, cl := range svr.Clients.GetAll() {
+		if !cl.Net.Inline && !cl.Closed() {
+			_ = svr.DisconnectClient(cl, packets.ErrServerShuttingDown)
+		}
+	}
+	for _, conn := range conns {
+		_ = conn.Close() // also unblock connections still waiting for CONNECT
+	}
+	b.connWG.Wait()
 
 	err := svr.Close()
 
@@ -565,11 +597,7 @@ func (b *Broker) publishPresence(ci connector.ClientInfo) {
 		}
 	}
 
-	b.subMu.RLock()
-	svr := b.svr
-	closing := b.closing
-	b.subMu.RUnlock()
-	if svr != nil && !closing {
+	if svr := b.server(); svr != nil {
 		if err := svr.Publish(connector.TopicPresence(ci.Username), payload, true, 1); err != nil {
 			slog.Error("publish retained presence", "thingId", ci.Username, "error", err)
 		}

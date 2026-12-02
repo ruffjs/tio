@@ -95,9 +95,11 @@ func New(cfg Config, superUsers []config.UserPassword) (*Bridge, error) {
 	b.coreQueue = newMemQueue(cfg.Queue.MaxMessages, cfg.Queue.MaxBytes,
 		func(reason, topic string) { b.drop(reason, topic, nil) },
 		depthFn)
-	b.queue = newMemQueue(cfg.Queue.MaxMessages, cfg.Queue.MaxBytes,
-		func(reason, topic string) { b.drop(reason, topic, nil) },
-		depthFn)
+	if cfg.JetStream.Enabled {
+		b.queue = newMemQueue(cfg.Queue.MaxMessages, cfg.Queue.MaxBytes,
+			func(reason, topic string) { b.drop(reason, topic, nil) },
+			depthFn)
+	}
 	return b, nil
 }
 

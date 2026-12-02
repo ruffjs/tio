@@ -167,8 +167,8 @@ func main() {
 		log.Fatalf("NATS bridge start error: %v", err)
 	}
 
-	// Prepare the embedded broker without opening MQTT ports yet so inline
-	// subscriptions and the presence batcher are ready before devices connect.
+	// Restore MQTT state now so inline subscriptions can replay retained messages.
+	// Open the listeners after the subscriptions and presence batcher are ready.
 	if err := conn.Prepare(ctx); err != nil {
 		log.Fatalf("MQTT broker prepare error: %v", err)
 	}

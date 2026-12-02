@@ -239,14 +239,15 @@ sequenceDiagram
 
 1. **节点租约 Bucket：`TIO_NODES`**
    - Key：`{nodeId}`
-   - 配置：`TTL: 12s`（NATS Server 2.12+ 支持 KV Bucket/Per-Key TTL；或者 Value 中写入 `heartbeatUnixMs` 由巡检判断超时）。
-   - 每个 `tio` 节点每 **3s** 更新一次自身租约 Key。
+   - 配置：`TTL: 8s`（NATS Server 2.12+ 支持 KV Bucket/Per-Key TTL；或者 Value 中写入 `heartbeatUnixMs` 由巡检判断超时）。
+   - 每个 `tio` 节点每 **2s** 更新一次自身租约 Key。
 2. **故障检测与接管清理**：
-   - 所有存活节点每 **10s** 执行一次轻量巡检（可通过分布式锁 Key `TIO_LOCKS/reconciler` CAS 抢占，同一时刻仅 1 个存活节点担任巡检 Leader）。
-   - 发现某个 `deadNodeId` 在 `TIO_NODES` 中已过期（超过 12s 未续约）：
+   - 所有存活节点每 **1s** 执行一次轻量巡检（可通过分布式锁 Key `TIO_LOCKS/reconciler` CAS 抢占，同一时刻仅 1 个存活节点担任巡检 Leader）。
+   - 发现某个 `deadNodeId` 在 `TIO_NODES` 中已过期（超过 8s 未续约）：
      - 扫描 `TIO_PRESENCE` 中 `connected == true && nodeId == deadNodeId` 的条目（按批处理，避免瞬时冲击 DB）；
      - 注意：如果设备已经先一步自动重连到了 `tio-node-2`，其 `TIO_PRESENCE` 中的 `nodeId` 早已通过 CAS 变为 `tio-node-2`，**不会被误清理**；
      - 仅针对仍停留在 `deadNodeId` 的条目：CAS 更新 `TIO_PRESENCE` 为 `connected: false`，提交本地 `presenceBatcher` 批量更新 MySQL `conn_status`，并向业务 NATS `TIO_MQTT` Stream 补发 `disconnected` presence 事件（reason: `"node-lost"`）。
+   - **15s 清理预算**：租约过期和巡检合计最多预算 9s，剩余 6s 用于扫描、CAS、写库及事件发布。故障注入从进程退出计时，按受影响设备数验证端到端耗时。
 
 ---
 
@@ -322,9 +323,9 @@ connector:
 cluster:
   enabled: true
   nodeId: tio-node-1      # 集群内唯一标识；未填时默认复用 nats.server.serverName 或 hostname
-  heartbeatInterval: 3s
-  leaseTTL: 12s
-  reconcileInterval: 10s
+  heartbeatInterval: 2s
+  leaseTTL: 8s
+  reconcileInterval: 1s
   presenceReplicas: 3     # TIO_PRESENCE / TIO_RETAINED 副本数（3 节点集群设为 3）
   jobLeaderLock: true     # 启用基于 NATS KV 的 Job 调度单活选主
 

@@ -43,7 +43,7 @@ type BridgeOverview struct {
 }
 
 // BridgeMonitor samples the outbound bridge and keeps a bounded history.
-// Each sample is a few atomic loads plus one queue lock.
+// Each sample reads atomic counters and the active queues.
 type BridgeMonitor struct {
 	provider BridgeStatser
 	opt      hist.Options
