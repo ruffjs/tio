@@ -12,6 +12,7 @@ import (
 
 	"github.com/pkg/errors"
 	"ruff.io/tio"
+	"ruff.io/tio/metrics"
 	"ruff.io/tio/pkg/cache"
 	"ruff.io/tio/pkg/model"
 	"ruff.io/tio/shadow"
@@ -47,23 +48,41 @@ type PageQuery struct {
 	model.PageQuery
 }
 
+const (
+	thingCacheTTL       = 30 * time.Second
+	boundThingsCacheTTL = 30 * time.Second
+	gatewayBindCacheTTL = 5 * time.Minute
+)
+
 type thingSvc struct {
-	repo       Repo
-	idProvider tio.IdProvider
-	shadowSvc  shadow.Service
-	connector  connector.Connectivity
+	repo             Repo
+	idProvider       tio.IdProvider
+	shadowSvc        shadow.Service
+	connector        connector.Connectivity
+	thingCache       *cache.Cache
+	boundThingsCache *cache.Cache
+	gatewayBindCache *cache.Cache
 }
 
 var _ Service = (*thingSvc)(nil)
 
 func NewSvc(repo Repo, idProvider tio.IdProvider, ss shadow.Service, connector connector.Connectivity) Service {
-	return &thingSvc{repo: repo, idProvider: idProvider, shadowSvc: ss, connector: connector}
+	return &thingSvc{
+		repo:             repo,
+		idProvider:       idProvider,
+		shadowSvc:        ss,
+		connector:        connector,
+		thingCache:       cache.New(thingCacheTTL, time.Minute),
+		boundThingsCache: cache.New(boundThingsCacheTTL, time.Minute),
+		gatewayBindCache: cache.New(gatewayBindCacheTTL, time.Minute),
+	}
 }
 
 func (t *thingSvc) Create(ctx context.Context, th Thing, tags shadow.TagsValue, upsert bool) (Thing, error) {
 	if err := model.ValidateDeviceProfile(th.MessageProtocol, th.PayloadEncoding); err != nil {
 		return Thing{}, err
 	}
+	var old *Thing
 	exist := false
 	if th.Id == "" {
 		id, err := t.idProvider.ID()
@@ -76,7 +95,8 @@ func (t *thingSvc) Create(ctx context.Context, th Thing, tags shadow.TagsValue, 
 			return Thing{}, errors.WithMessagef(model.ErrInvalidParams, "id %q", th.Id)
 		}
 
-		old, err := t.repo.Get(ctx, th.Id)
+		var err error
+		old, err = t.repo.Get(ctx, th.Id)
 		if err != nil {
 			return Thing{}, errors.Wrap(err, "get thing "+th.Id)
 		}
@@ -113,6 +133,15 @@ func (t *thingSvc) Create(ctx context.Context, th Thing, tags shadow.TagsValue, 
 			return Thing{}, err
 		}
 		invalidateDeviceProfile(th.Id)
+		t.invalidateThingCache(th.Id)
+		if old != nil && old.GatewayThingId != "" {
+			t.delBoundCache(th.Id)
+			t.invalidateGatewayBoundCache(old.GatewayThingId)
+		}
+		if th.GatewayThingId != "" {
+			t.delBoundCache(th.Id)
+			t.invalidateGatewayBoundCache(th.GatewayThingId)
+		}
 		if tags != nil {
 			if err := t.shadowSvc.SetTag(ctx, th.Id, shadow.TagsReq{Tags: tags}); err != nil {
 				return Thing{}, err
@@ -122,11 +151,20 @@ func (t *thingSvc) Create(ctx context.Context, th Thing, tags shadow.TagsValue, 
 		if err != nil {
 			return Thing{}, err
 		}
+		if n != nil {
+			t.delBoundCache(th.Id)
+			t.invalidateGatewayBoundCache(n.GatewayThingId)
+		}
 		res = *n
 	} else {
 		res, err = t.repo.Create(ctx, th, tags)
 		if err != nil {
 			return Thing{}, err
+		}
+		t.invalidateThingCache(res.Id)
+		if res.GatewayThingId != "" {
+			t.delBoundCache(res.Id)
+			t.invalidateGatewayBoundCache(res.GatewayThingId)
 		}
 		// notify shadow service
 		t.shadowSvc.NotifyCreated(th.Id, shadow.ShadowWithEnable{Shadow: shadow.DefaultShadow(th.Id), Enabled: true})
@@ -165,6 +203,7 @@ func (t *thingSvc) Update(ctx context.Context, id string, tu ThingPatch) error {
 		t.connector.Close(id)
 	}
 	invalidateDeviceProfile(id)
+	t.invalidateThingCache(id)
 	return nil
 }
 
@@ -174,6 +213,9 @@ func (t *thingSvc) Delete(ctx context.Context, id string) error {
 		return err
 	}
 	invalidateDeviceProfile(id)
+	t.invalidateThingCache(id)
+	t.delBoundCache(id)
+	t.flushGatewayBoundCache()
 	err = t.connector.Remove(id)
 	if err != nil {
 		slog.Error("Failed to close thing connector client", "id", id, "error", err)
@@ -192,16 +234,25 @@ func (t *thingSvc) Query(ctx context.Context, pq PageQuery) (Page, error) {
 }
 
 func (t *thingSvc) Get(ctx context.Context, id string) (*Thing, error) {
+	if t.thingCache != nil {
+		if v, ok := t.thingCache.Get(id); ok {
+			cp := v.(Thing)
+			return &cp, nil
+		}
+	}
 	ch, err := t.repo.Get(ctx, id)
 	if err != nil {
+		metrics.DBErrors.WithLabelValues("thing", "get").Inc()
 		return ch, err
 	}
 	if ch == nil {
 		err = errors.Wrap(model.ErrNotFound, fmt.Sprintf("thingId %s", id))
 		return nil, err
-	} else {
-		return ch, err
 	}
+	if t.thingCache != nil {
+		t.thingCache.Set(id, *ch, cache.DefaultExpiration)
+	}
+	return ch, nil
 }
 
 func (t *thingSvc) Exist(ctx context.Context, id string) (bool, error) {
@@ -234,19 +285,26 @@ func (t *thingSvc) BindToGateway(ctx context.Context, thingIds []string, gateway
 		return errors.WithMessage(model.ErrInvalidParams, "only gateway thing can be the target to bind")
 	}
 
-	if err := t.validBindThings(ctx, thingIds); err != nil {
+	ths, err := t.validBindThings(ctx, thingIds)
+	if err != nil {
 		return err
 	}
 
 	err = t.repo.UpdateBatch(ctx, thingIds, thingPatch{GatewayThingId: &gatewayThingId})
+	t.invalidateGatewayBoundCache(gatewayThingId)
+	for _, th := range ths {
+		t.invalidateGatewayBoundCache(th.GatewayThingId)
+	}
 	for _, id := range thingIds {
 		t.delBoundCache(id)
+		t.invalidateThingCache(id)
 	}
 	return err
 }
 
 func (t *thingSvc) UnbindFromGateway(ctx context.Context, thingIds []string, gatewayThingId string) error {
-	if err := t.validBindThings(ctx, thingIds); err != nil {
+	ths, err := t.validBindThings(ctx, thingIds)
+	if err != nil {
 		return err
 	}
 	ids := thingIds
@@ -266,24 +324,29 @@ func (t *thingSvc) UnbindFromGateway(ctx context.Context, thingIds []string, gat
 	}
 
 	gw := ""
-	err := t.repo.UpdateBatch(ctx, ids, thingPatch{GatewayThingId: &gw})
+	err = t.repo.UpdateBatch(ctx, ids, thingPatch{GatewayThingId: &gw})
+	t.invalidateGatewayBoundCache(gatewayThingId)
+	for _, th := range ths {
+		t.invalidateGatewayBoundCache(th.GatewayThingId)
+	}
 	for _, id := range ids {
 		t.delBoundCache(id)
+		t.invalidateThingCache(id)
 	}
 	return err
 }
 
-func (t *thingSvc) validBindThings(ctx context.Context, thingIds []string) error {
+func (t *thingSvc) validBindThings(ctx context.Context, thingIds []string) ([]Thing, error) {
 	if len(thingIds) > MaxBindThings {
-		return fmt.Errorf("things count cannot exceed %d", MaxBindThings)
+		return nil, fmt.Errorf("things count cannot exceed %d", MaxBindThings)
 	}
 	ths, err := t.repo.GetBatch(ctx, thingIds)
 	if err != nil {
-		return fmt.Errorf("get things %q", thingIds)
+		return nil, fmt.Errorf("get things %q", thingIds)
 	}
 	for _, th := range ths {
 		if th.IsGateway {
-			return fmt.Errorf("gateway thing cannot unbind from or bind to another gateway")
+			return nil, fmt.Errorf("gateway thing cannot unbind from or bind to another gateway")
 		}
 	}
 	if len(ths) != len(thingIds) {
@@ -300,21 +363,20 @@ func (t *thingSvc) validBindThings(ctx context.Context, thingIds []string) error
 				notfound = append(notfound, id)
 			}
 		}
-		return errors.WithMessagef(model.ErrNotFound, "things %q", notfound)
+		return nil, errors.WithMessagef(model.ErrNotFound, "things %q", notfound)
 	}
 
-	return nil
+	return ths, nil
 }
 
-// Memory cache for binding relation
-var gatewayBindCache = cache.New(time.Minute*5, time.Minute*1)
-
 func (t *thingSvc) IsBoundGateway(ctx context.Context, thingId, gatewayThingId string) (bool, error) {
-	if gw, ok := gatewayBindCache.Get(thingId); ok {
-		if gw == gatewayThingId {
-			return true, nil
+	if t.gatewayBindCache != nil {
+		if gw, ok := t.gatewayBindCache.Get(thingId); ok {
+			if gw == gatewayThingId {
+				return true, nil
+			}
+			return false, nil
 		}
-		return false, nil
 	}
 
 	th, err := t.Get(ctx, thingId)
@@ -336,26 +398,58 @@ func (t *thingSvc) IsBoundGateway(ctx context.Context, thingId, gatewayThingId s
 	} else {
 		res = false
 	}
-	gatewayBindCache.Set(thingId, boundGw, cache.DefaultExpiration)
+	if t.gatewayBindCache != nil {
+		t.gatewayBindCache.Set(thingId, boundGw, cache.DefaultExpiration)
+	}
 
 	return res, nil
 }
 
+func (t *thingSvc) invalidateThingCache(id string) {
+	if t.thingCache != nil && id != "" {
+		t.thingCache.Delete(id)
+	}
+}
+
+func (t *thingSvc) invalidateGatewayBoundCache(gatewayThingId string) {
+	if t.boundThingsCache != nil && gatewayThingId != "" {
+		t.boundThingsCache.Delete(gatewayThingId)
+	}
+}
+
+func (t *thingSvc) flushGatewayBoundCache() {
+	if t.boundThingsCache != nil {
+		t.boundThingsCache.Flush()
+	}
+}
+
 func (t *thingSvc) delBoundCache(thingId string) {
-	gatewayBindCache.Delete(thingId)
+	if t.gatewayBindCache != nil {
+		t.gatewayBindCache.Delete(thingId)
+	}
 }
 
 func (t *thingSvc) GetBoundThingIds(ctx context.Context, gatewayThingId string) ([]string, error) {
+	if t.boundThingsCache != nil {
+		if v, ok := t.boundThingsCache.Get(gatewayThingId); ok {
+			ids := v.([]string)
+			return append([]string(nil), ids...), nil
+		}
+	}
 	l, err := t.repo.Query(ctx, PageQuery{
 		GatewayThingId: &gatewayThingId,
 		PageIndex:      1, PageSize: MaxBindThings,
 	})
 	if err != nil {
+		metrics.DBErrors.WithLabelValues("thing", "get_bound_things").Inc()
 		return nil, errors.WithMessage(err, "query gateway bound things")
 	}
 	ids := make([]string, 0, len(l.Content))
 	for _, th := range l.Content {
 		ids = append(ids, th.Thing.Id)
+	}
+	if t.boundThingsCache != nil {
+		t.boundThingsCache.Set(gatewayThingId, append([]string(nil), ids...), cache.DefaultExpiration)
 	}
 	return ids, nil
 }
@@ -368,7 +462,11 @@ func (t *thingSvc) UpdateAuthValue(ctx context.Context, id string, authValue str
 	}
 
 	patch := thingPatch{AuthValue: &authValue}
-	return t.repo.Update(ctx, id, patch)
+	if err := t.repo.Update(ctx, id, patch); err != nil {
+		return err
+	}
+	t.invalidateThingCache(id)
+	return nil
 }
 
 var idRegexp = regexp.MustCompile("^[0-9a-zA-Z_-]+$")

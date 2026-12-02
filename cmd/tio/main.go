@@ -48,9 +48,10 @@ var (
 )
 
 const (
-	// stopWaitTime leaves room for NATS drain, MQTT quiesce and server close
-	// inside a 5s SIGTERM budget.
-	stopWaitTime = time.Second * 3
+	// stopWaitTime bounds HTTP graceful shutdown so in-flight requests can finish.
+	stopWaitTime = time.Second * 10
+	// presenceDrainTimeout bounds flushing coalesced disconnect events after MQTT broker closes.
+	presenceDrainTimeout = time.Second * 10
 )
 
 func initLogger(cfg struct {
@@ -167,16 +168,29 @@ func main() {
 		log.Fatalf("NATS bridge start error: %v", err)
 	}
 
+	presenceCtx, presenceCancel := context.WithCancel(context.Background())
+
 	// Restore MQTT state now so inline subscriptions can replay retained messages.
 	// Open the listeners after the subscriptions and presence batcher are ready.
 	if err := conn.Prepare(ctx); err != nil {
+		presenceCancel()
 		log.Fatalf("MQTT broker prepare error: %v", err)
 	}
 	defer func() {
-		// Ingress first: stop device publishes before the egress bridge closes.
+		// 1. Ingress first: stop MQTT listeners & disconnect devices so OnDisconnect events are emitted.
 		if err := conn.Shutdown(); err != nil {
 			slog.Error("MQTT broker shutdown error", "error", err)
 		}
+		// 2. Flush coalesced presence events to DB before closing the NATS egress bridge.
+		if ps, ok := shadowSvc.(interface{ ShutdownPresence(context.Context) error }); ok {
+			drainCtx, drainCancel := context.WithTimeout(context.Background(), presenceDrainTimeout)
+			if err := ps.ShutdownPresence(drainCtx); err != nil {
+				slog.Error("Presence batcher shutdown error", "error", err)
+			}
+			drainCancel()
+		}
+		presenceCancel()
+		// 3. Drain remaining queued uplinks and final presence events to NATS.
 		if err := brg.Shutdown(); err != nil {
 			slog.Error("NATS bridge shutdown error", "error", err)
 		}
@@ -215,7 +229,7 @@ func main() {
 	mqttMon.Start(ctx)
 	defer mqttMon.Close() // flush before conn.Shutdown (defer LIFO)
 
-	shadowSvc.Init(ctx)
+	shadowSvc.Init(presenceCtx)
 
 	ruleMgr := rule.NewRuleMgr()
 	ruleMgr.Boot(ctx, shadowSvc, conn)
@@ -312,7 +326,7 @@ func startHttpSvr(ctx context.Context, cfg config.Config, container *restful.Con
 	}()
 	select {
 	case <-ctx.Done():
-		ctxShutdown, cancelShutdown := context.WithTimeout(ctx, stopWaitTime)
+		ctxShutdown, cancelShutdown := context.WithTimeout(context.Background(), stopWaitTime)
 		defer cancelShutdown()
 		if err := server.Shutdown(ctxShutdown); err != nil {
 			slog.Error("Http server error occurred during shutdown", "addr", addr, "error", err)

@@ -15,6 +15,7 @@ func FromConfig(cfg config.NatsConfig) Config {
 		Queue: QueueOptions{
 			MaxMessages: cfg.BridgeQueue.MaxMessages,
 			MaxBytes:    int64(cfg.BridgeQueue.MaxBytes),
+			MaxInflight: cfg.BridgeQueue.MaxInflight,
 		},
 		JetStream: JetStreamOptions{
 			Enabled:       cfg.JetStream.Enabled,

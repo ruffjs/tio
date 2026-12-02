@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"strings"
 
 	"ruff.io/tio/config"
@@ -34,14 +35,12 @@ func TopicAcl(bg connector.BindingGetter, superUsers []config.UserPassword, prot
 			boundIds, err := bg.GetBoundThingIds(context.Background(), username)
 			if err != nil {
 				slog.Error("get bound things for gateway ACL", "gateway", username, "error", err)
-			} else {
-				for _, bid := range boundIds {
-					pa, pd, sa, sd := thingTopicPermissions(protocolMode, bid)
-					pubAllow = append(pubAllow, pa...)
-					pubDeny = append(pubDeny, pd...)
-					subAllow = append(subAllow, sa...)
-					subDeny = append(subDeny, sd...)
-				}
+			} else if slices.Contains(boundIds, target) {
+				pa, pd, sa, sd := thingTopicPermissions(protocolMode, target)
+				pubAllow = append(pubAllow, pa...)
+				pubDeny = append(pubDeny, pd...)
+				subAllow = append(subAllow, sa...)
+				subDeny = append(subDeny, sd...)
 			}
 		}
 

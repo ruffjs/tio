@@ -181,6 +181,109 @@ func TestBridgeEmbeddedJetStream(t *testing.T) {
 	require.Equal(t, 1, info.Config.Replicas)
 }
 
+func TestBridgeJetStreamDurableConsumerCatchUp(t *testing.T) {
+	cfg := testBridgeConfig(t)
+	cfg.Queue = QueueOptions{MaxMessages: 4096, MaxBytes: 16 << 20, MaxInflight: 256}
+	cfg.JetStream = JetStreamOptions{Enabled: true, StoreDir: t.TempDir()}
+	superUsers := []config.UserPassword{{Name: "$biz", Password: "public"}}
+	b, err := New(cfg, superUsers)
+	require.NoError(t, err)
+	require.NoError(t, b.Start(context.Background()))
+	defer b.Shutdown()
+
+	nc, err := nats.Connect(b.ClientURL(),
+		nats.UserInfo("$biz", "public"),
+		nats.Timeout(2*time.Second))
+	require.NoError(t, err)
+	defer nc.Close()
+
+	js, err := nc.JetStream()
+	require.NoError(t, err)
+	sub, err := js.PullSubscribe("tio.>", "catchup-durable",
+		nats.BindStream(streamName),
+		nats.AckExplicit(),
+		nats.ManualAck())
+	require.NoError(t, err)
+
+	// Publish 2000 QoS 1 uplinks while the durable consumer is paused/idle.
+	const backlogCount = 2000
+	for i := range backlogCount {
+		b.Forward("tio/dev-catchup/data", []byte("backlog"), 1)
+		_ = i
+	}
+	require.Eventually(t, func() bool {
+		st := b.BridgeStats()
+		return st.Sent >= backlogCount && st.QueueMessages == 0 && st.Inflight == 0
+	}, 10*time.Second, 20*time.Millisecond)
+	require.Zero(t, b.BridgeStats().Dropped)
+
+	// Resume pulling while simultaneously publishing 500 live messages.
+	const liveCount = 500
+	const totalCount = backlogCount + liveCount
+	pubDone := make(chan struct{})
+	go func() {
+		defer close(pubDone)
+		for range liveCount {
+			b.Forward("tio/dev-catchup/data", []byte("live"), 1)
+		}
+	}()
+
+	received := 0
+	deadline := time.Now().Add(15 * time.Second)
+	for received < totalCount && time.Now().Before(deadline) {
+		msgs, err := sub.Fetch(256, nats.MaxWait(500*time.Millisecond))
+		if err != nil && err != nats.ErrTimeout {
+			require.NoError(t, err)
+		}
+		for _, m := range msgs {
+			require.NoError(t, m.AckSync())
+			received++
+		}
+	}
+	<-pubDone
+
+	require.Equal(t, totalCount, received)
+	require.Eventually(t, func() bool {
+		st := b.BridgeStats()
+		return st.Sent == uint64(totalCount) && st.QueueMessages == 0 && st.Inflight == 0
+	}, 5*time.Second, 20*time.Millisecond)
+	require.Zero(t, b.BridgeStats().Dropped)
+}
+
+func TestBridgeWarnsWhenJetStreamRetentionUnlimited(t *testing.T) {
+	t.Run("warns when all retention limits are zero", func(t *testing.T) {
+		var buf bytes.Buffer
+		old := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+		t.Cleanup(func() { slog.SetDefault(old) })
+
+		cfg := testBridgeConfig(t)
+		cfg.JetStream = JetStreamOptions{Enabled: true, StoreDir: t.TempDir()}
+		b, err := New(cfg, nil)
+		require.NoError(t, err)
+		require.NoError(t, b.Start(context.Background()))
+		defer b.Shutdown()
+
+		require.Contains(t, buf.String(), "no retention limit")
+	})
+
+	t.Run("does not warn when maxBytes is set", func(t *testing.T) {
+		var buf bytes.Buffer
+		old := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+		t.Cleanup(func() { slog.SetDefault(old) })
+
+		cfg := testBridgeConfig(t)
+		cfg.JetStream = JetStreamOptions{Enabled: true, StoreDir: t.TempDir(), MaxBytes: 1024}
+		b, err := New(cfg, nil)
+		require.NoError(t, err)
+		require.NoError(t, b.Start(context.Background()))
+		defer b.Shutdown()
+
+		require.NotContains(t, buf.String(), "no retention limit")
+	})
+}
+
 func testBridgeConfig(t *testing.T) Config {
 	t.Helper()
 	return Config{

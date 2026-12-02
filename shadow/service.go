@@ -14,6 +14,7 @@ import (
 	"ruff.io/tio/connector"
 
 	"github.com/pkg/errors"
+	"ruff.io/tio/metrics"
 	"ruff.io/tio/pkg/model"
 )
 
@@ -194,6 +195,7 @@ func (s *shadowSvc) SetReported(ctx context.Context, thingId string, sr StateReq
 func (s *shadowSvc) HandleLocalPresence(ctx context.Context, ci connector.ClientInfo) {
 	err := s.repo.UpdateConnStatus(ctx, []connector.ClientInfo{ci}, false)
 	if err != nil {
+		metrics.DBErrors.WithLabelValues("presence", "update_conn_status").Inc()
 		slog.Error("update conn error", "clientId", ci.ClientId, "error", err)
 	} else {
 		s.cache.Del(ci.ClientId)
@@ -208,6 +210,14 @@ func (s *shadowSvc) SubmitLocalPresence(ci connector.ClientInfo) {
 		return
 	}
 	s.HandleLocalPresence(context.Background(), ci)
+}
+
+// ShutdownPresence flushes pending presence updates and stops the batcher.
+func (s *shadowSvc) ShutdownPresence(ctx context.Context) error {
+	if b := s.presence.Load(); b != nil {
+		return b.Shutdown(ctx)
+	}
+	return nil
 }
 
 func (s *shadowSvc) doFirstSyncStatus(ctx context.Context) error {

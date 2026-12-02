@@ -79,6 +79,10 @@ func TestLoadConfigErrors(t *testing.T) {
 		{"invalid consumer limit", "nats:\n  enabled: true\n  configFile: nats.yaml\n", "nats:\n  jetStream:\n    defaultMaxConsumers: -2\n", "defaultMaxConsumers"},
 		{"negative replicas", "nats:\n  enabled: true\n  configFile: nats.yaml\n", "nats:\n  jetStream:\n    replicas: -1\n", "jetStream.replicas"},
 		{"single-node embedded replicas > 1", "nats:\n  enabled: true\n  configFile: nats.yaml\n", "nats:\n  jetStream:\n    replicas: 3\n", "jetStream.replicas"},
+		{"negative maxAgeSeconds", "nats:\n  enabled: true\n  configFile: nats.yaml\n", "nats:\n  jetStream:\n    maxAgeSeconds: -1\n", "jetStream.maxAgeSeconds"},
+		{"negative maxMsgs", "nats:\n  enabled: true\n  configFile: nats.yaml\n", "nats:\n  jetStream:\n    maxMsgs: -1\n", "jetStream.maxMsgs"},
+		{"negative maxBytes", "nats:\n  enabled: true\n  configFile: nats.yaml\n", "nats:\n  jetStream:\n    maxBytes: -1\n", "jetStream.maxBytes"},
+		{"embedded maxBytes exceeds maxStore", "nats:\n  enabled: true\n  configFile: nats.yaml\n", "nats:\n  jetStream:\n    enabled: true\n    maxStore: 1024\n    maxBytes: 2048\n", "jetStream.maxBytes"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -342,6 +346,14 @@ func TestProtocolValidate(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestValidateNatsConfig_JetStreamRetentionLimits(t *testing.T) {
+	cfg := validSingleNatsConfig()
+	cfg.Mode = "external"
+	cfg.JetStream.MaxStore = 1024
+	cfg.JetStream.MaxBytes = 2048
+	require.NoError(t, ValidateNatsConfig(cfg, DBMySQL))
 }
 
 func TestValidateNatsConfigRejectsEmptyPasswords(t *testing.T) {

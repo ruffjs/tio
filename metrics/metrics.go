@@ -213,6 +213,14 @@ var (
 			Help: "Total number of messages of any type sent since the broker started",
 		},
 	)
+
+	DBErrors = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "tio_db_errors_total",
+			Help: "Total database operation errors by component and operation",
+		},
+		[]string{"component", "op"},
+	)
 )
 
 func init() {
@@ -250,6 +258,9 @@ func init() {
 		BridgeRetried,
 		BridgeInflight,
 		BridgeQueued,
+
+		// Database metrics
+		DBErrors,
 	)
 }
 

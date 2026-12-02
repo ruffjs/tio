@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/wind-c/comqtt/v2/mqtt/system"
@@ -92,4 +93,68 @@ func TestMQTTMonitorSampleAndClose(t *testing.T) {
 	st.Close()
 	require.Len(t, got, 1)
 	assert.Equal(t, int64(10), got[0].MsgIn)
+}
+
+func gatherMetricValue(t *testing.T, name string) float64 {
+	t.Helper()
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+	for _, mf := range families {
+		if mf.GetName() != name {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			if c := m.GetCounter(); c != nil {
+				return c.GetValue()
+			}
+			if g := m.GetGauge(); g != nil {
+				return g.GetValue()
+			}
+		}
+	}
+	return 0
+}
+
+func TestMQTTMonitorUpdatesPrometheusMetrics(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mqtt-prom.jsonl")
+	info := &system.Info{
+		Version:          "v2.6.7",
+		Started:          1000,
+		Uptime:           10,
+		ClientsConnected: 42,
+		Subscriptions:    120,
+		Inflight:         7,
+		MessagesReceived: 50,
+		MessagesDropped:  2,
+	}
+	m := New(func() *system.Info { return info }, hist.Options{HistoryFile: path})
+	defer m.Close()
+
+	baseRecv := gatherMetricValue(t, "mqtt_broker_messages_received_total")
+	baseDrop := gatherMetricValue(t, "mqtt_broker_messages_dropped_total")
+
+	m.sample()
+	assert.Equal(t, float64(42), gatherMetricValue(t, "mqtt_broker_clients_connected"))
+	assert.Equal(t, float64(7), gatherMetricValue(t, "mqtt_broker_inflight_messages"))
+	assert.Equal(t, float64(120), gatherMetricValue(t, "mqtt_broker_subscriptions"))
+	assert.Equal(t, baseRecv+50, gatherMetricValue(t, "mqtt_broker_messages_received_total"))
+	assert.Equal(t, baseDrop+2, gatherMetricValue(t, "mqtt_broker_messages_dropped_total"))
+
+	info.ClientsConnected = 30
+	info.Inflight = 3
+	info.Subscriptions = 90
+	info.MessagesReceived = 75
+	info.MessagesDropped = 5
+	m.sample()
+
+	assert.Equal(t, float64(30), gatherMetricValue(t, "mqtt_broker_clients_connected"))
+	assert.Equal(t, float64(3), gatherMetricValue(t, "mqtt_broker_inflight_messages"))
+	assert.Equal(t, float64(90), gatherMetricValue(t, "mqtt_broker_subscriptions"))
+	assert.Equal(t, baseRecv+75, gatherMetricValue(t, "mqtt_broker_messages_received_total"))
+	assert.Equal(t, baseDrop+5, gatherMetricValue(t, "mqtt_broker_messages_dropped_total"))
+
+	// Simulated counter reset/drop should not panic.
+	info.MessagesReceived = 10
+	m.sample()
+	assert.Equal(t, baseRecv+75, gatherMetricValue(t, "mqtt_broker_messages_received_total"))
 }

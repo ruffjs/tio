@@ -5,8 +5,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/wind-c/comqtt/v2/mqtt/system"
 
+	"ruff.io/tio/metrics"
 	hist "ruff.io/tio/pkg/monitor"
 )
 
@@ -53,6 +55,7 @@ type MQTTMonitor struct {
 
 	mu          sync.Mutex
 	samples     []MQTTStats
+	prevSnap    *system.Info
 	closed      bool
 	lastRewrite time.Time
 }
@@ -130,6 +133,8 @@ func (m *MQTTMonitor) sample() {
 		m.mu.Unlock()
 		return
 	}
+	prevSnap := m.prevSnap
+	m.prevSnap = snap
 	m.samples = append(m.samples, s)
 	if over := len(m.samples) - m.maxSamples(); over > 0 {
 		m.samples = m.samples[over:]
@@ -141,9 +146,51 @@ func (m *MQTTMonitor) sample() {
 	}
 	m.mu.Unlock()
 
+	syncPrometheusMetrics(prevSnap, snap)
 	m.store.Append(s)
 	if rewrite != nil {
 		m.store.Rewrite(rewrite)
+	}
+}
+
+func syncPrometheusMetrics(prev, cur *system.Info) {
+	if cur.Version != "" {
+		metrics.MQTTBrokerVersion.WithLabelValues(cur.Version).Set(1)
+	}
+	metrics.MQTTBrokerStarted.Set(float64(cur.Started))
+	metrics.MQTTBrokerUptime.Set(float64(cur.Uptime))
+	metrics.MQTTBrokerClientsConnected.Set(float64(cur.ClientsConnected))
+	metrics.MQTTBrokerClientsDisconnected.Set(float64(cur.ClientsDisconnected))
+	metrics.MQTTBrokerClientsMaximum.Set(float64(cur.ClientsMaximum))
+	metrics.MQTTBrokerClientsTotal.Set(float64(cur.ClientsTotal))
+	metrics.MQTTBrokerRetained.Set(float64(cur.Retained))
+	metrics.MQTTBrokerInflight.Set(float64(cur.Inflight))
+	metrics.MQTTBrokerSubscriptions.Set(float64(cur.Subscriptions))
+
+	var prevBytesRecv, prevBytesSent, prevMsgsRecv, prevMsgsSent, prevMsgsDrop, prevInflightDrop, prevPktsRecv, prevPktsSent int64
+	if prev != nil {
+		prevBytesRecv = prev.BytesReceived
+		prevBytesSent = prev.BytesSent
+		prevMsgsRecv = prev.MessagesReceived
+		prevMsgsSent = prev.MessagesSent
+		prevMsgsDrop = prev.MessagesDropped
+		prevInflightDrop = prev.InflightDropped
+		prevPktsRecv = prev.PacketsReceived
+		prevPktsSent = prev.PacketsSent
+	}
+	addCounterDelta(metrics.MQTTBrokerBytesReceived, prevBytesRecv, cur.BytesReceived)
+	addCounterDelta(metrics.MQTTBrokerBytesSent, prevBytesSent, cur.BytesSent)
+	addCounterDelta(metrics.MQTTBrokerMessagesReceived, prevMsgsRecv, cur.MessagesReceived)
+	addCounterDelta(metrics.MQTTBrokerMessagesSent, prevMsgsSent, cur.MessagesSent)
+	addCounterDelta(metrics.MQTTBrokerMessagesDropped, prevMsgsDrop, cur.MessagesDropped)
+	addCounterDelta(metrics.MQTTBrokerInflightDropped, prevInflightDrop, cur.InflightDropped)
+	addCounterDelta(metrics.MQTTBrokerPacketsReceived, prevPktsRecv, cur.PacketsReceived)
+	addCounterDelta(metrics.MQTTBrokerPacketsSent, prevPktsSent, cur.PacketsSent)
+}
+
+func addCounterDelta(c prometheus.Counter, prevVal, curVal int64) {
+	if curVal > prevVal {
+		c.Add(float64(curVal - prevVal))
 	}
 }
 

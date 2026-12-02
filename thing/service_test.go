@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -523,4 +524,126 @@ func TestThingSvc_GatewayBind(t *testing.T) {
 		err = svc.BindToGateway(ctxTest, []string{th.Id}, "not-exist-gateway")
 		require.ErrorAs(t, err, &model.ErrNotFound, "should have found error")
 	})
+}
+
+type countingThingRepo struct {
+	thing.Repo
+	gets    atomic.Int64
+	queries atomic.Int64
+}
+
+func (r *countingThingRepo) Get(ctx context.Context, id string) (*thing.Thing, error) {
+	r.gets.Add(1)
+	return r.Repo.Get(ctx, id)
+}
+
+func (r *countingThingRepo) Query(ctx context.Context, pq thing.PageQuery) (model.PageData[thing.ThingWithConnStatus], error) {
+	r.queries.Add(1)
+	return r.Repo.Query(ctx, pq)
+}
+
+func newCountingThingSvc() (thing.Service, *countingThingRepo, *shadowMock.Connectivity) {
+	thing.ResetDeviceProfileCache()
+	db := mock.NewSqliteConnTest()
+	_ = db.AutoMigrate(thing.Entity{}, shadow.Entity{}, &shadow.ConnStatusEntity{})
+	conn := shadowMock.NewConnectivity()
+	shadowSvc := shadowWire.InitSvc(db, conn, shadow.Config{})
+	repo := &countingThingRepo{Repo: thing.NewThingRepo(db)}
+	return thing.NewSvc(repo, uuid.New(), shadowSvc, conn), repo, conn
+}
+
+func TestThingSvc_GetAndBoundThingIdsCache(t *testing.T) {
+	svc, repo, conn := newCountingThingSvc()
+	conn.On("Close", "cache-dev-1").Return(nil)
+	conn.On("Remove", "cache-dev-1").Return(nil)
+	conn.On("Close", "cache-sub-1").Return(nil)
+	conn.On("Remove", "cache-sub-1").Return(nil)
+
+	// Missing thing must not be negatively cached.
+	_, err := svc.Get(ctxTest, "cache-dev-1")
+	require.ErrorAs(t, err, &model.ErrNotFound)
+	_, err = svc.Create(ctxTest, thing.Thing{Id: "cache-dev-1", Enabled: true, AuthValue: "pw-1"}, nil, false)
+	require.NoError(t, err)
+	repo.gets.Store(0)
+
+	// Repeated Gets hit thingCache (1 DB read).
+	got, err := svc.Get(ctxTest, "cache-dev-1")
+	require.NoError(t, err)
+	require.Equal(t, "pw-1", got.AuthValue)
+	got2, err := svc.Get(ctxTest, "cache-dev-1")
+	require.NoError(t, err)
+	require.Equal(t, "pw-1", got2.AuthValue)
+	require.Equal(t, int64(1), repo.gets.Load())
+
+	// Update (disable) invalidates thingCache immediately.
+	disabled := false
+	require.NoError(t, svc.Update(ctxTest, "cache-dev-1", thing.ThingPatch{Enabled: &disabled}))
+	got, err = svc.Get(ctxTest, "cache-dev-1")
+	require.NoError(t, err)
+	require.False(t, got.Enabled)
+	require.Equal(t, int64(2), repo.gets.Load())
+
+	// UpdateAuthValue invalidates thingCache immediately.
+	require.NoError(t, svc.UpdateAuthValue(ctxTest, "cache-dev-1", "pw-2"))
+	got, err = svc.Get(ctxTest, "cache-dev-1")
+	require.NoError(t, err)
+	require.Equal(t, "pw-2", got.AuthValue)
+	require.Equal(t, int64(3), repo.gets.Load())
+
+	// Upsert invalidates thingCache immediately.
+	_, err = svc.Create(ctxTest, thing.Thing{Id: "cache-dev-1", Enabled: true, AuthValue: "pw-3"}, nil, true)
+	require.NoError(t, err)
+	repo.gets.Store(0)
+	got, err = svc.Get(ctxTest, "cache-dev-1")
+	require.NoError(t, err)
+	require.Equal(t, "pw-3", got.AuthValue)
+	require.Equal(t, int64(1), repo.gets.Load())
+
+	// Delete invalidates thingCache immediately.
+	require.NoError(t, svc.Delete(ctxTest, "cache-dev-1"))
+	_, err = svc.Get(ctxTest, "cache-dev-1")
+	require.ErrorAs(t, err, &model.ErrNotFound)
+
+	// Gateway bindings cache + invalidation across BindToGateway / re-bind / Unbind / Delete.
+	_, err = svc.Create(ctxTest, thing.Thing{Id: "cache-gw-1", IsGateway: true, Enabled: true}, nil, false)
+	require.NoError(t, err)
+	_, err = svc.Create(ctxTest, thing.Thing{Id: "cache-gw-2", IsGateway: true, Enabled: true}, nil, false)
+	require.NoError(t, err)
+	_, err = svc.Create(ctxTest, thing.Thing{Id: "cache-sub-1", Enabled: true}, nil, false)
+	require.NoError(t, err)
+	_, err = svc.Create(ctxTest, thing.Thing{Id: "cache-sub-2", Enabled: true}, nil, false)
+	require.NoError(t, err)
+
+	require.NoError(t, svc.BindToGateway(ctxTest, []string{"cache-sub-1", "cache-sub-2"}, "cache-gw-1"))
+	repo.queries.Store(0)
+	ids, err := svc.GetBoundThingIds(ctxTest, "cache-gw-1")
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"cache-sub-1", "cache-sub-2"}, ids)
+	// Mutating returned slice must not corrupt cache.
+	ids[0] = "tampered"
+	ids2, err := svc.GetBoundThingIds(ctxTest, "cache-gw-1")
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"cache-sub-1", "cache-sub-2"}, ids2)
+	require.Equal(t, int64(1), repo.queries.Load())
+
+	// Re-bind cache-sub-1 to cache-gw-2 invalidates both old & new gateway caches.
+	require.NoError(t, svc.BindToGateway(ctxTest, []string{"cache-sub-1"}, "cache-gw-2"))
+	idsGw1, err := svc.GetBoundThingIds(ctxTest, "cache-gw-1")
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"cache-sub-2"}, idsGw1)
+	idsGw2, err := svc.GetBoundThingIds(ctxTest, "cache-gw-2")
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"cache-sub-1"}, idsGw2)
+
+	// Unbind invalidates boundThingsCache.
+	require.NoError(t, svc.UnbindFromGateway(ctxTest, []string{"cache-sub-2"}, "cache-gw-1"))
+	idsGw1, err = svc.GetBoundThingIds(ctxTest, "cache-gw-1")
+	require.NoError(t, err)
+	require.Empty(t, idsGw1)
+
+	// Delete sub-device invalidates boundThingsCache.
+	require.NoError(t, svc.Delete(ctxTest, "cache-sub-1"))
+	idsGw2, err = svc.GetBoundThingIds(ctxTest, "cache-gw-2")
+	require.NoError(t, err)
+	require.Empty(t, idsGw2)
 }

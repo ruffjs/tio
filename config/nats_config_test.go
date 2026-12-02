@@ -25,8 +25,9 @@ func loadConfigErr(t *testing.T, body string) (config.Config, error) {
 
 func TestNatsBridgeQueueDefaults(t *testing.T) {
 	cfg := loadConfig(t, "nats:\n  enabled: false\n")
-	require.Equal(t, 8192, cfg.Nats.BridgeQueue.MaxMessages)
-	require.EqualValues(t, 16<<20, cfg.Nats.BridgeQueue.MaxBytes)
+	require.Equal(t, 20000, cfg.Nats.BridgeQueue.MaxMessages)
+	require.EqualValues(t, 64<<20, cfg.Nats.BridgeQueue.MaxBytes)
+	require.Equal(t, 256, cfg.Nats.BridgeQueue.MaxInflight)
 }
 
 func TestNatsBridgeQueueOverride(t *testing.T) {
@@ -36,9 +37,11 @@ nats:
   bridgeQueue:
     maxMessages: 100
     maxBytes: 3m
+    maxInflight: 64
 `)
 	require.Equal(t, 100, cfg.Nats.BridgeQueue.MaxMessages)
 	require.EqualValues(t, 3<<20, cfg.Nats.BridgeQueue.MaxBytes)
+	require.Equal(t, 64, cfg.Nats.BridgeQueue.MaxInflight)
 }
 
 func TestNatsBridgeQueuePartialOverride(t *testing.T) {
@@ -49,7 +52,8 @@ nats:
     maxMessages: 100
 `)
 	require.Equal(t, 100, cfg.Nats.BridgeQueue.MaxMessages)
-	require.EqualValues(t, 16<<20, cfg.Nats.BridgeQueue.MaxBytes)
+	require.EqualValues(t, 64<<20, cfg.Nats.BridgeQueue.MaxBytes)
+	require.Equal(t, 256, cfg.Nats.BridgeQueue.MaxInflight)
 }
 
 func TestNatsBridgeQueueNumericBytes(t *testing.T) {
@@ -65,6 +69,8 @@ func TestNatsBridgeQueueRejectsZero(t *testing.T) {
 func TestNatsBridgeQueueRejectsNegative(t *testing.T) {
 	_, err := loadConfigErr(t, "nats:\n  enabled: true\n  bridgeQueue:\n    maxBytes: -1\n")
 	require.Error(t, err)
+	_, err = loadConfigErr(t, "nats:\n  enabled: true\n  bridgeQueue:\n    maxInflight: -1\n")
+	require.ErrorContains(t, err, "maxInflight")
 }
 
 func TestNatsBridgeQueueRejectsUnknownField(t *testing.T) {

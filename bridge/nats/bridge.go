@@ -28,10 +28,11 @@ type JetStreamOptions struct {
 	MaxAgeSeconds int64
 }
 
-// QueueOptions bounds the in-memory reliable-egress queue.
+// QueueOptions bounds the in-memory reliable-egress queue and async inflight window.
 type QueueOptions struct {
 	MaxMessages int
 	MaxBytes    int64
+	MaxInflight int
 }
 
 // Config configures the optional NATS bridge.
@@ -47,10 +48,11 @@ type Config struct {
 }
 
 const (
-	streamName              = "TIO_MQTT"
-	defaultQueueMaxMessages = 8192
-	defaultQueueMaxBytes    = 16 << 20
-	shutdownDrainTimeout    = 3 * time.Second
+	streamName                  = "TIO_MQTT"
+	defaultQueueMaxMessages     = 20000
+	defaultQueueMaxBytes        = 64 << 20
+	defaultQueueMaxInflight     = 256
+	defaultShutdownDrainTimeout = 10 * time.Second
 )
 
 // Bridge is the optional outbound NATS bridge. It implements the
@@ -73,6 +75,7 @@ type Bridge struct {
 
 	workerCancel context.CancelFunc
 	workerDone   chan struct{}
+	drainTimeout time.Duration
 	stopping     atomic.Bool
 	lastDropWarn atomic.Int64
 
@@ -89,6 +92,9 @@ func New(cfg Config, superUsers []config.UserPassword) (*Bridge, error) {
 	}
 	if cfg.Queue.MaxBytes == 0 {
 		cfg.Queue.MaxBytes = defaultQueueMaxBytes
+	}
+	if cfg.Queue.MaxInflight <= 0 {
+		cfg.Queue.MaxInflight = defaultQueueMaxInflight
 	}
 	b := &Bridge{cfg: cfg, superUsers: superUsers, dropped: map[string]uint64{}}
 	depthFn := func(int) { b.updateQueuedMetric() }
@@ -176,7 +182,8 @@ func (b *Bridge) Start(ctx context.Context) error {
 	}
 
 	if b.cfg.JetStream.Enabled {
-		js, err := b.appConn.JetStream()
+		maxInflight := b.effectiveMaxInflight()
+		js, err := b.appConn.JetStream(nats.PublishAsyncMaxPending(max(maxInflight*2, 512)))
 		if err != nil {
 			b.cleanup()
 			return fmt.Errorf("jetstream context: %w", err)
@@ -209,14 +216,29 @@ func (b *Bridge) startCoreWorker(p publisher) {
 	}()
 }
 
+func (b *Bridge) effectiveMaxInflight() int {
+	if b.cfg.Queue.MaxInflight > 0 {
+		return b.cfg.Queue.MaxInflight
+	}
+	return defaultQueueMaxInflight
+}
+
+func (b *Bridge) shutdownDrainTimeout() time.Duration {
+	if b.drainTimeout > 0 {
+		return b.drainTimeout
+	}
+	return defaultShutdownDrainTimeout
+}
+
 func (b *Bridge) startWorker(p publisher) {
 	b.workerDone = make(chan struct{})
 	wctx, cancel := context.WithCancel(context.Background())
 	b.workerCancel = cancel
 	b.worker = newQueueWorker(b.queue, p, b.drop)
+	b.worker.maxInflight = b.effectiveMaxInflight()
 	b.worker.onSent = func() { b.sent.Add(1) }
 	b.worker.onRetry = func() { b.retried.Add(1) }
-	b.worker.onInflight = func(v int64) { b.inflight.Store(v) }
+	b.worker.onInflightDelta = func(delta int64) { b.inflight.Add(delta) }
 	go func() {
 		defer close(b.workerDone)
 		b.worker.run(wctx)
@@ -236,6 +258,10 @@ func (b *Bridge) cleanup() {
 
 func (b *Bridge) ensureStream() error {
 	cfg := b.cfg.JetStream
+	if cfg.MaxBytes == 0 && cfg.MaxAgeSeconds == 0 && cfg.MaxMsgs == 0 {
+		slog.Warn("nats JetStream stream has no retention limit (maxBytes/maxAgeSeconds/maxMsgs all 0); configure limits in production to avoid filling maxStore",
+			"stream", streamName)
+	}
 	sc := &nats.StreamConfig{
 		Name:     streamName,
 		Subjects: []string{"$iothub.>", "tio.>"},
@@ -262,8 +288,9 @@ func (b *Bridge) ensureStream() error {
 	return nil
 }
 
-// Shutdown drains the workers for up to 3s, then closes the connections. The
-// fields stay non-nil so a concurrent Forward still sees a closed conn.
+// Shutdown drains the workers for up to shutdownDrainTimeout (10s by default),
+// then closes the connections. The fields stay non-nil so a concurrent Forward
+// still sees a closed conn.
 func (b *Bridge) Shutdown() error {
 	b.stopping.Store(true)
 
@@ -274,7 +301,7 @@ func (b *Bridge) Shutdown() error {
 		b.queue.close()
 	}
 
-	drainCtx, drainCancel := context.WithTimeout(context.Background(), shutdownDrainTimeout)
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), b.shutdownDrainTimeout())
 	defer drainCancel()
 	waitWorker(drainCtx, b.coreWorkerDone, b.coreWorkerCancel)
 	waitWorker(drainCtx, b.workerDone, b.workerCancel)

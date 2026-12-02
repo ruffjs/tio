@@ -39,8 +39,9 @@ nats:
   # When enabled, JetStream has a separate queue for QoS >= 1 uplinks. Otherwise,
   # these uplinks use Core too. Each queue drops its oldest messages at either limit.
   bridgeQueue:
-    maxMessages: 8192
-    maxBytes: 16m
+    maxMessages: 20000
+    maxBytes: 64m
+    maxInflight: 256
   # Embedded NATS server settings (embedded mode).
   server:
     # Unique name for this NATS server node.

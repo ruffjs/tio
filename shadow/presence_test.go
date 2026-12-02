@@ -109,3 +109,65 @@ func TestPresenceBatcherRetriesFailedBatch(t *testing.T) {
 	cancel()
 	b.Wait()
 }
+
+type blockingPresenceRepo struct {
+	Repo
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (r *blockingPresenceRepo) UpdateConnStatus(ctx context.Context, _ []connector.ClientInfo, _ bool) error {
+	r.once.Do(func() { close(r.started) })
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-r.release:
+		return nil
+	}
+}
+
+func TestPresenceBatcherShutdownFlushesSubmittedEvents(t *testing.T) {
+	repo := &presenceRepoSpy{}
+	b := newPresenceBatcher(t.Context(), repo, newCache(), time.Hour, 100)
+
+	now := time.Now()
+	for i := range 250 {
+		b.Submit(connector.ClientInfo{
+			ClientId:       fmt.Sprintf("shut-dev-%d", i),
+			Username:       fmt.Sprintf("shut-dev-%d", i),
+			Connected:      false,
+			DisconnectedAt: &now,
+		})
+	}
+
+	drainCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	require.NoError(t, b.Shutdown(drainCtx))
+
+	total := 0
+	for _, batch := range repo.snapshot() {
+		total += len(batch)
+	}
+	require.Equal(t, 250, total)
+}
+
+func TestPresenceBatcherShutdownRespectsDeadline(t *testing.T) {
+	repo := &blockingPresenceRepo{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	b := newPresenceBatcher(t.Context(), repo, newCache(), time.Hour, 100)
+	b.Submit(connector.ClientInfo{ClientId: "slow-dev", Username: "slow-dev", Connected: false})
+
+	drainCtx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	err := b.Shutdown(drainCtx)
+	elapsed := time.Since(start)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Less(t, elapsed, time.Second)
+	close(repo.release)
+	b.Wait()
+}

@@ -144,7 +144,7 @@ func TestForwardQoS0AndPresenceNonBlockingWhenCoreStalls(t *testing.T) {
 	}}
 	cq := newMemQueue(8, 1<<20, func(string, string) {}, func(int) {})
 	q, _ := newTestQueue(8, 1<<20)
-	b := &Bridge{core: stalled, coreQueue: cq, queue: q}
+	b := &Bridge{core: stalled, coreQueue: cq, queue: q, drainTimeout: 200 * time.Millisecond}
 	b.startCoreWorker(stalled)
 
 	start := time.Now()
@@ -183,7 +183,7 @@ func TestBridgeShutdownStopsWorker(t *testing.T) {
 		<-ctx.Done()
 		return ctx.Err()
 	}}
-	b := &Bridge{core: &fakePublisher{}, reliable: reliable, queue: q}
+	b := &Bridge{core: &fakePublisher{}, reliable: reliable, queue: q, drainTimeout: 200 * time.Millisecond}
 	b.startWorker(reliable)
 	require.True(t, q.push(qmsg("slow", "x")))
 
@@ -195,6 +195,12 @@ func TestBridgeShutdownStopsWorker(t *testing.T) {
 	default:
 		t.Fatal("worker still running after Shutdown")
 	}
+}
+
+func TestBridgeDefaultDrainTimeout(t *testing.T) {
+	b, err := New(Config{Enabled: true}, nil)
+	require.NoError(t, err)
+	require.Equal(t, 10*time.Second, b.shutdownDrainTimeout())
 }
 
 func bridgeDropped(t *testing.T, reason string) float64 {

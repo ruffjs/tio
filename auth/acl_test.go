@@ -123,6 +123,17 @@ func TestTopicAclSkipsBindingLookupForOwnThing(t *testing.T) {
 	require.Equal(t, 1, bg.calls, "wildcard target must not query bound things")
 }
 
+func TestTopicAclGatewayChecksOnlyTargetThing(t *testing.T) {
+	bg := &stubBindingGetter{boundIds: []string{"sub-1", "sub-2", "sub-3"}}
+	aclFn := auth.TopicAcl(bg, nil, "dual")
+
+	require.True(t, aclFn("cid", "gw", "tio/sub-2/up/data", true))
+	require.False(t, aclFn("cid", "gw", "tio/sub-2/down/cmd", true))
+	require.True(t, aclFn("cid", "gw", "$iothub/things/sub-3/shadow/get", false))
+	require.False(t, aclFn("cid", "gw", "$iothub/things/unbound/shadow/get", true))
+	require.Equal(t, 4, bg.calls)
+}
+
 type stubBindingGetter struct {
 	boundIds []string
 	calls    int

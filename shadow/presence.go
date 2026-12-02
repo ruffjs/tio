@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"ruff.io/tio/connector"
+	"ruff.io/tio/metrics"
 )
 
 const (
@@ -24,12 +25,15 @@ type presenceBatcher struct {
 	interval  time.Duration
 	batchSize int
 	ctx       context.Context
+	cancel    context.CancelFunc
 
-	mu      sync.Mutex
-	pending map[string]connector.ClientInfo
-	closed  bool
+	mu       sync.Mutex
+	pending  map[string]connector.ClientInfo
+	drainCtx context.Context
+	closed   bool
 
 	wake chan struct{}
+	done chan struct{}
 	wg   sync.WaitGroup
 }
 
@@ -37,6 +41,7 @@ func newPresenceBatcher(ctx context.Context, repo Repo, cache Cache, interval ti
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	bctx, cancel := context.WithCancel(ctx)
 	if interval <= 0 {
 		interval = defaultPresenceFlushInterval
 	}
@@ -48,9 +53,11 @@ func newPresenceBatcher(ctx context.Context, repo Repo, cache Cache, interval ti
 		cache:     cache,
 		interval:  interval,
 		batchSize: batchSize,
-		ctx:       ctx,
+		ctx:       bctx,
+		cancel:    cancel,
 		pending:   make(map[string]connector.ClientInfo),
 		wake:      make(chan struct{}, 1),
+		done:      make(chan struct{}),
 	}
 	b.wg.Go(b.loop)
 	return b
@@ -80,27 +87,38 @@ func (b *presenceBatcher) signal() {
 }
 
 func (b *presenceBatcher) loop() {
+	defer close(b.done)
 	t := time.NewTicker(b.interval)
 	defer t.Stop()
 	for {
 		select {
 		case <-b.ctx.Done():
 			for b.hasPending() {
-				b.flush(true)
+				dctx := b.getDrainCtx()
+				if dctx != nil && dctx.Err() != nil {
+					break
+				}
+				b.flush(true, dctx)
 			}
 			b.mu.Lock()
 			b.closed = true
 			b.mu.Unlock()
 			return
 		case <-t.C:
-			b.flush(false)
+			b.flush(false, context.Background())
 		case <-b.wake:
-			b.flush(false)
+			b.flush(false, context.Background())
 		}
 	}
 }
 
-func (b *presenceBatcher) flush(final bool) {
+func (b *presenceBatcher) getDrainCtx() context.Context {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.drainCtx
+}
+
+func (b *presenceBatcher) flush(final bool, parentCtx context.Context) {
 	b.mu.Lock()
 	if len(b.pending) == 0 {
 		b.mu.Unlock()
@@ -120,9 +138,13 @@ func (b *presenceBatcher) flush(final bool) {
 	remaining := len(b.pending)
 	b.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), presenceFlushTimeout)
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, presenceFlushTimeout)
 	defer cancel()
 	if err := b.repo.UpdateConnStatus(ctx, batch, false); err != nil {
+		metrics.DBErrors.WithLabelValues("presence", "update_conn_status").Inc()
 		slog.Error("batch update conn error", "count", len(batch), "error", err)
 		if !final {
 			b.requeue(batch)
@@ -154,6 +176,22 @@ func (b *presenceBatcher) requeue(batch []connector.ClientInfo) {
 		if _, ok := b.pending[ci.ClientId]; !ok {
 			b.pending[ci.ClientId] = ci
 		}
+	}
+}
+
+func (b *presenceBatcher) Shutdown(drainCtx context.Context) error {
+	if drainCtx == nil {
+		drainCtx = context.Background()
+	}
+	b.mu.Lock()
+	b.drainCtx = drainCtx
+	b.mu.Unlock()
+	b.cancel()
+	select {
+	case <-b.done:
+		return nil
+	case <-drainCtx.Done():
+		return drainCtx.Err()
 	}
 }
 

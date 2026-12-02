@@ -295,6 +295,7 @@ type NatsConfig struct {
 type NatsBridgeQueueConfig struct {
 	MaxMessages int      `json:"maxMessages" mapstructure:"maxMessages"`
 	MaxBytes    ByteSize `json:"maxBytes" mapstructure:"maxBytes"`
+	MaxInflight int      `json:"maxInflight" mapstructure:"maxInflight"`
 }
 
 type NatsJetStreamConfig struct {
@@ -367,6 +368,9 @@ func ValidateNatsConfig(cfg NatsConfig, dbType string) error {
 	if cfg.BridgeQueue.MaxBytes <= 0 {
 		return fmt.Errorf("nats bridgeQueue.maxBytes must be > 0")
 	}
+	if cfg.BridgeQueue.MaxInflight < 0 {
+		return fmt.Errorf("nats bridgeQueue.maxInflight must be >= 0")
+	}
 
 	if s.ServerName == "" {
 		return fmt.Errorf("nats server.serverName must not be empty")
@@ -381,6 +385,18 @@ func ValidateNatsConfig(cfg NatsConfig, dbType string) error {
 
 	if cfg.JetStream.Enabled && cfg.JetStream.StoreDir == "" {
 		return fmt.Errorf("nats jetStream.storeDir must not be empty when JetStream is enabled")
+	}
+	if cfg.JetStream.MaxAgeSeconds < 0 {
+		return fmt.Errorf("nats jetStream.maxAgeSeconds must be >= 0")
+	}
+	if cfg.JetStream.MaxMsgs < 0 {
+		return fmt.Errorf("nats jetStream.maxMsgs must be >= 0")
+	}
+	if cfg.JetStream.MaxBytes < 0 {
+		return fmt.Errorf("nats jetStream.maxBytes must be >= 0")
+	}
+	if cfg.JetStream.Enabled && cfg.Mode != "external" && cfg.JetStream.MaxStore > 0 && cfg.JetStream.MaxBytes > cfg.JetStream.MaxStore {
+		return fmt.Errorf("nats jetStream.maxBytes (%d) must be <= jetStream.maxStore (%d)", cfg.JetStream.MaxBytes, cfg.JetStream.MaxStore)
 	}
 	if cfg.JetStream.Replicas < 0 {
 		return fmt.Errorf("nats jetStream.replicas must be >= 0")
