@@ -174,6 +174,8 @@ github.com/ogofly/comqtt/v2 v2.6.7-tio.2 h1:dpGC+23CAFq8LSo3gLebVQu4op1KUBCsuEnT
 github.com/ogofly/comqtt/v2 v2.6.7-tio.2/go.mod h1:H1Jp2yo6rm/SKuC4hg3gn3lQonwGgXLy+OntiuZFLZM=
 github.com/ogofly/comqtt/v2 v2.6.7-tio.4 h1:4FQ64jHdYtZJyjnRlGXdkBZjqGdqo1NYGYO+pGQT7Mo=
 github.com/ogofly/comqtt/v2 v2.6.7-tio.4/go.mod h1:H1Jp2yo6rm/SKuC4hg3gn3lQonwGgXLy+OntiuZFLZM=
+github.com/ogofly/comqtt/v2 v2.6.7-tio.5 h1:XoKIaJ0PTfdWsc6/7TRxqoNRtVRRMc7704GBC0myvIo=
+github.com/ogofly/comqtt/v2 v2.6.7-tio.5/go.mod h1:H1Jp2yo6rm/SKuC4hg3gn3lQonwGgXLy+OntiuZFLZM=
 github.com/pandatix/go-abnf v0.5.5 h1:EXex5KkRQx4Dm6GnpAcQnIMBs9KiK0uf8p/wq+4t9PM=
 github.com/pandatix/go-abnf v0.5.5/go.mod h1:AE0KD3/VNoCjGzc1gqetRKshbI4SYErXQ/8kPenR5mc=
 github.com/panjf2000/ants/v2 v2.12.1 h1:BWvU2wHpyXWxhhNXsGB6JXLCNbshyLd1QxvoAmZnu10=

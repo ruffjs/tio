@@ -1,11 +1,14 @@
 package embed
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -1040,5 +1043,137 @@ func TestBrokerShutdownPersistsOfflinePresence(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("no retained presence after restart")
+	}
+}
+
+func writeMQTTUTF8(buf *bytes.Buffer, s string) {
+	var lenBuf [2]byte
+	binary.BigEndian.PutUint16(lenBuf[:], uint16(len(s)))
+	buf.Write(lenBuf[:])
+	buf.WriteString(s)
+}
+
+func encodeMQTTPacket(header byte, body []byte) []byte {
+	var out bytes.Buffer
+	out.WriteByte(header)
+	x := len(body)
+	for {
+		encodedByte := byte(x % 128)
+		x /= 128
+		if x > 0 {
+			encodedByte |= 0x80
+		}
+		out.WriteByte(encodedByte)
+		if x == 0 {
+			break
+		}
+	}
+	out.Write(body)
+	return out.Bytes()
+}
+
+func TestBrokerSlowAndHalfOpenClientDoesNotBlockHealthyClient(t *testing.T) {
+	b := newTestBroker(t)
+
+	rawConn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", b.opt.TcpPort), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial slow client: %v", err)
+	}
+	defer rawConn.Close()
+	_ = rawConn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	// CONNECT (MQTT 3.1.1, CleanSession=1, Username flag=1)
+	var connBody bytes.Buffer
+	writeMQTTUTF8(&connBody, "MQTT")
+	connBody.WriteByte(0x04) // protocol level 3.1.1
+	connBody.WriteByte(0x82) // username flag + clean session
+	connBody.Write([]byte{0x00, 0x3c})
+	writeMQTTUTF8(&connBody, "slow-half-open")
+	writeMQTTUTF8(&connBody, "slow-half-open")
+	if _, err := rawConn.Write(encodeMQTTPacket(0x10, connBody.Bytes())); err != nil {
+		t.Fatalf("write CONNECT: %v", err)
+	}
+	var connAck [4]byte
+	if _, err := io.ReadFull(rawConn, connAck[:]); err != nil {
+		t.Fatalf("read CONNACK: %v", err)
+	}
+	if connAck[0] != 0x20 || connAck[3] != 0x00 {
+		t.Fatalf("unexpected CONNACK: %x", connAck)
+	}
+
+	// SUBSCRIBE "test/slow/+" with QoS 1
+	var subBody bytes.Buffer
+	subBody.Write([]byte{0x00, 0x01})
+	writeMQTTUTF8(&subBody, "test/slow/+")
+	subBody.WriteByte(0x01)
+	if _, err := rawConn.Write(encodeMQTTPacket(0x82, subBody.Bytes())); err != nil {
+		t.Fatalf("write SUBSCRIBE: %v", err)
+	}
+	var subAck [5]byte
+	if _, err := io.ReadFull(rawConn, subAck[:]); err != nil {
+		t.Fatalf("read SUBACK: %v", err)
+	}
+	if subAck[0] != 0x90 {
+		t.Fatalf("unexpected SUBACK: %x", subAck)
+	}
+	// Clear deadline and intentionally stop reading from rawConn to simulate a stalled/half-open peer.
+	_ = rawConn.SetDeadline(time.Time{})
+	waitConnected(t, b, "slow-half-open")
+
+	healthy := connectPahoAs(t, b.opt.TcpPort, "healthy-dev", "healthy-dev")
+	waitConnected(t, b, "healthy-dev")
+	healthyCh := make(chan string, 32)
+	if tok := healthy.Subscribe("test/healthy/ping", 1, func(_ mqtt.Client, m mqtt.Message) {
+		healthyCh <- string(m.Payload())
+	}); !tok.WaitTimeout(5*time.Second) || tok.Error() != nil {
+		t.Fatalf("healthy subscribe: %v", tok.Error())
+	}
+
+	// Flood slow subscriber while concurrently delivering to healthy subscriber.
+	payload := bytes.Repeat([]byte("x"), 4096)
+	start := time.Now()
+	const slowMsgs = 300
+	for i := range slowMsgs {
+		if err := b.PublishReliable("test/slow/msg", payload); err != nil {
+			t.Fatalf("PublishReliable(slow) %d failed: %v", i, err)
+		}
+	}
+	if elapsed := time.Since(start); elapsed >= 2*time.Second {
+		t.Fatalf("PublishReliable(slow) took %v, expected non-blocking < 2s", elapsed)
+	}
+
+	// Monitoring snapshot must not block on the stalled client's socket write lock.
+	pageStart := time.Now()
+	page := b.ClientsPage(1, 20, "")
+	if elapsed := time.Since(pageStart); elapsed >= 500*time.Millisecond {
+		t.Fatalf("ClientsPage took %v while slow client stalled, expected < 500ms", elapsed)
+	}
+	if page.Total < 2 {
+		t.Fatalf("ClientsPage Total = %d, want >= 2", page.Total)
+	}
+
+	const healthyMsgs = 20
+	for i := range healthyMsgs {
+		if err := b.PublishReliable("test/healthy/ping", fmt.Appendf(nil, "ping-%d", i)); err != nil {
+			t.Fatalf("PublishReliable(healthy) %d failed: %v", i, err)
+		}
+	}
+
+	deadline := time.After(2 * time.Second)
+	for i := range healthyMsgs {
+		select {
+		case <-healthyCh:
+		case <-deadline:
+			t.Fatalf("timed out waiting for healthy message %d/%d", i+1, healthyMsgs)
+		}
+	}
+
+	// Broker shutdown must finish promptly even with the stalled TCP socket still open.
+	shutStart := time.Now()
+	if err := b.Shutdown(); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if elapsed := time.Since(shutStart); elapsed >= 5*time.Second {
+		t.Fatalf("Shutdown took %v with half-open client open", elapsed)
 	}
 }

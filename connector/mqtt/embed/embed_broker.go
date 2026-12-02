@@ -516,10 +516,12 @@ func (b *Broker) Shutdown() error {
 	conns := slices.Collect(maps.Keys(b.conns))
 	b.subMu.Unlock()
 
-	// Let disconnect hooks persist offline presence before comqtt closes storage.
+	// Stop client connections directly so disconnect hooks persist offline presence
+	// before comqtt closes storage, without blocking synchronously in
+	// DisconnectClient -> WritePacket for up to 1.5*Keepalive on stalled half-open sockets.
 	for _, cl := range svr.Clients.GetAll() {
 		if !cl.Net.Inline && !cl.Closed() {
-			_ = svr.DisconnectClient(cl, packets.ErrServerShuttingDown)
+			cl.Stop(packets.ErrServerShuttingDown)
 		}
 	}
 	for _, conn := range conns {
