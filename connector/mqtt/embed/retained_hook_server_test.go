@@ -16,6 +16,7 @@ import (
 // Redis/Badger. The real hooks scan every retained message inside this call.
 type retainedCountingHook struct {
 	mqtt.HookBase
+	shared    bool
 	calls     atomic.Int64
 	retained  []storage.Message
 	onRetain  atomic.Int64
@@ -29,6 +30,8 @@ func (h *retainedCountingHook) Provides(b byte) bool {
 	case mqtt.StoredRetainedMessages, mqtt.OnRetainMessage, mqtt.OnRetainedExpired,
 		mqtt.OnConnectAuthenticate, mqtt.OnACLCheck:
 		return true
+	case mqtt.SharedRetainedStore:
+		return h.shared
 	default:
 		return false
 	}
@@ -70,8 +73,8 @@ func startCountingServer(t *testing.T, hook mqtt.Hook) int {
 	return port
 }
 
-func TestRetainedStoreCalledPerSubscription(t *testing.T) {
-	base := new(retainedCountingHook)
+func TestSharedRetainedStoreCalledPerSubscription(t *testing.T) {
+	base := &retainedCountingHook{shared: true}
 	port := startCountingServer(t, base)
 	startCalls := base.calls.Load()
 	if startCalls == 0 {
@@ -81,9 +84,9 @@ func TestRetainedStoreCalledPerSubscription(t *testing.T) {
 	const clients = 5
 	const subsPerClient = 2
 	for i := 0; i < clients; i++ {
-		c := connectPaho(t, port, fmt.Sprintf("uncached-%d", i))
+		c := connectPaho(t, port, fmt.Sprintf("shared-%d", i))
 		for j := 0; j < subsPerClient; j++ {
-			subscribePaho(t, c, fmt.Sprintf("uncached/%d/%d", i, j))
+			subscribePaho(t, c, fmt.Sprintf("shared/%d/%d", i, j))
 		}
 	}
 
@@ -98,14 +101,10 @@ func TestRetainedStoreReadOnlyAtStartup(t *testing.T) {
 			{TopicName: "plant/device", Payload: []byte("child"), Created: time.Now().Unix(), FixedHeader: packets.FixedHeader{Type: packets.Publish, Retain: true}},
 		},
 	}
-	hook := newStartupRetainedHook(base)
-	port := startCountingServer(t, hook)
+	port := startCountingServer(t, base)
 	startCalls := base.calls.Load()
 	if startCalls != 1 {
 		t.Fatalf("startup loads = %d, want 1", startCalls)
-	}
-	if hook.Provides(mqtt.StoredRetainedMessages) {
-		t.Fatal("StoredRetainedMessages should be hidden after startup")
 	}
 
 	const clients = 5
@@ -145,8 +144,7 @@ func TestStartupRetainedMessageAndLocalUpdates(t *testing.T) {
 			FixedHeader: packets.FixedHeader{Type: packets.Publish, Retain: true},
 		}},
 	}
-	hook := newStartupRetainedHook(base)
-	port := startCountingServer(t, hook)
+	port := startCountingServer(t, base)
 	if got := base.calls.Load(); got != 1 {
 		t.Fatalf("startup loads = %d, want 1", got)
 	}

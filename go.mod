@@ -111,5 +111,5 @@ require (
 	gorm.io/driver/sqlserver v1.6.4 // indirect
 )
 
-// Temporary comqtt patches for #197 and retained /# matching. See PATCHES.md.
-replace github.com/wind-c/comqtt/v2 => github.com/ogofly/comqtt/v2 v2.6.7-tio.2
+// Temporary comqtt patch for retained /# matching (#197 and #199 are merged upstream). See PATCHES.md.
+replace github.com/wind-c/comqtt/v2 => github.com/ogofly/comqtt/v2 v2.6.7-tio.4
