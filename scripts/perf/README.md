@@ -6,6 +6,8 @@
 
 本机基线、根因分析和完整结果见 [RESULTS.md](RESULTS.md)。本文只保留工具用法、参数和已知限制。
 
+10k Linux 基线、弱网、重启和 SQLite 对照见 [Phase 1 Linux 验证记录](../../docs/2026-12-03-linux-phase1-validation.md)。
+
 ## 前置条件
 
 - Go 1.27（与仓库一致）
@@ -89,7 +91,7 @@ curl -s -u admin:public http://127.0.0.1:19000/api/v1/mqttBroker/embed/stats
 `config.example.yaml` 的关键点：
 
 - `connector.mqttBroker.storage.type: none`
-  历史版本的 comqtt 在存在 storage hook 时，每次 SUBSCRIBE 都会通过 `StoredRetainedMessages` 全量扫描 retained 并解码；那次压测因此使用 `none`。当前分支的 `startupRetainedHook` 在启动时只全量读取一次 retained，之后订阅从本地 topic 索引回放。file/redis 是否满足目标规模需要重新压测；每个 broker 应使用独立的 Redis DB 或 `keyPrefix`。
+  历史版本的 comqtt 在存在 storage hook 时，每次 SUBSCRIBE 都会通过 `StoredRetainedMessages` 全量扫描 retained 并解码；那次压测因此使用 `none`。当前 comqtt 已包含上游 PR #200 的修复，单节点存储在启动时加载 retained，订阅从本地 topic 索引回放。详见 [PATCHES.md](../../PATCHES.md)。file/redis 是否满足目标规模需要重新压测；每个 broker 应使用独立的 Redis DB 或 `keyPrefix`。
 - `log.level: info`
   与生产一致；调试时可临时改成 `warn` 降低日志量，但会改变结果口径。
 - `pprof.enabled: true`

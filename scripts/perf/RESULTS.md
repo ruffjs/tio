@@ -18,7 +18,7 @@
 
 ## 1. file/redis storage 在 5k/10k 不可用（历史结果）
 
-> 以下数据来自 `startupRetainedHook` 之前的版本。当前分支在启动时恢复 retained，订阅从本地 topic 索引回放。file/redis 需要重新压测。
+> 以下数据来自每次订阅都会扫描 retained 存储的版本。当前 comqtt 已包含上游 PR #200 的单节点回放修复，file/redis 需要重新压测。
 
 comqtt 2.6.7 的订阅路径（历史版本）：
 
@@ -41,7 +41,7 @@ processSubscribe
 | 2,000 | 第一波就用了 71s |
 | 5,000 | 5m11s，只有 2,512/5,000 完成 6 条订阅；CPU 峰值约 620%；badger 报 `Transaction Conflict` |
 
-当时单节点、设备 `CleanSession=true` 的场景建议使用 `storage.type: none`。当前分支已通过 `startupRetainedHook` 改为启动时读取一次 retained，之后订阅使用本地 topic 索引；单节点可以重新评估 file/redis，但共享 Redis `keyPrefix` 的多进程部署仍不支持。上游通用修复见 [comqtt issue #199](https://github.com/wind-c/comqtt/issues/199)。
+当时单节点、设备 `CleanSession=true` 的场景建议使用 `storage.type: none`。上游修复已让单节点在启动时加载 retained，订阅通过本地 topic 索引回放。验证现有版本的 file/redis 容量需要新的压测，每个单节点 broker 应使用独立的 Redis DB 或 `keyPrefix`。详见 [comqtt issue #199](https://github.com/wind-c/comqtt/issues/199)。
 
 ## 2. 10k 客户端同时断开重连的本机限制
 

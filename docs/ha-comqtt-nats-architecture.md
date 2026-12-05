@@ -356,6 +356,7 @@ nats:
    - 保持 `feat_comqtt_nats` 当前单节点接入架构上线，先将 **NATS MQ 层**通过 `mode: external` 接入 3 节点 NATS Cluster（`TIO_MQTT` Stream 配置 `Replicas: 3`），保障上层业务消费高可用；
    - 优化 [bridge/nats/worker.go](../bridge/nats/worker.go) 为有界异步 `PublishAsync` 窗口，消除极端突发长尾；
    - 增加 `Thing` 鉴权短期缓存（TTL + 变更失效），防止连接风暴冲击 MySQL `back_log`。
+   - 10k 单节点 Linux 实测与适用范围见 [Phase 1 Linux 验证记录](2026-12-03-linux-phase1-validation.md)。
 2. **Phase 2：`ClusterConnector` 多活核心闭环（中期，2–3 周）**
    - 实现 `connector/cluster/`：`TIO_PRESENCE` 路由表与缓存、跨节点下行转发、跨节点 Takeover / Kick、Direct Method 跨节点回包；
    - 补充 `Shadow` 缓存失效广播与 `TIO_RETAINED` 同步；
