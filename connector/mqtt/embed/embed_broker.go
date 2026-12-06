@@ -52,24 +52,17 @@ type Broker struct {
 	// liveByClient/liveByUser index live sessions by authenticated principal.
 	// It keeps IsConnected/ClientInfo O(1) and AllClientInfo O(n) instead of
 	// scanning every broker client per lookup.
-	liveMu             sync.Mutex
-	sessionSeq         atomic.Uint64
-	pendingCandidates  map[*mqtt.Client]SessionInfo
-	pendingByConn      map[net.Conn]SessionInfo
-	liveSessions       map[uint64]*mqtt.Client
-	sessionSeqByClient map[*mqtt.Client]uint64
-	liveClientSeq      map[string]uint64
-	liveByClient       map[string]string
-	liveByUser         map[string]map[string]struct{}
+	liveMu       sync.Mutex
+	liveByClient map[string]string
+	liveByUser   map[string]map[string]struct{}
 
-	coordinator         SessionCoordinator
-	retainedInterceptor RetainedInterceptor
-	postPreConnectHook  func(SessionInfo)
-
-	admissionMu       sync.Mutex
-	admissionLocks    map[string]*clientAdmissionEntry
-	admissionByClient map[*mqtt.Client]string
-	admissionByConn   map[net.Conn]*mqtt.Client
+	// cluster is nil in single-node mode; populated only when SetClusterExtension
+	// is called before Prepare.
+	cluster atomic.Pointer[clusterRuntime]
+	// sessionSeq assigns monotonically increasing physical session handles
+	// across the lifetime of Broker so Shutdown / extension replacement never
+	// reuses an old seq for a new connection.
+	sessionSeq atomic.Uint64
 
 	clientsSnapMu  sync.Mutex
 	clientsSnapAt  time.Time
@@ -99,120 +92,21 @@ func (b *Broker) ConfigureAuth(authzFn AuthzFn, aclFn AclFn) error {
 	return nil
 }
 
-// SetSessionCoordinator registers a cluster coordinator to arbitrate session
-// ownership before presence is emitted. Passing nil restores single-node mode.
-func (b *Broker) SetSessionCoordinator(c SessionCoordinator) {
+// SetClusterExtension registers an optional ClusterExtension to intercept
+// session lifecycle and retained publishes. Must be called before Prepare
+// (or after Shutdown). Passing nil restores lightweight single-node mode.
+func (b *Broker) SetClusterExtension(ext ClusterExtension) error {
 	b.subMu.Lock()
-	b.coordinator = c
-	b.subMu.Unlock()
-}
-
-func (b *Broker) sessionCoordinator() SessionCoordinator {
-	b.subMu.RLock()
-	defer b.subMu.RUnlock()
-	return b.coordinator
-}
-
-// SetRetainedInterceptor registers a synchronous interceptor for non-inline
-// retained MQTT publishes. Passing nil restores single-node local retain.
-func (b *Broker) SetRetainedInterceptor(fn RetainedInterceptor) {
-	b.subMu.Lock()
-	b.retainedInterceptor = fn
-	b.subMu.Unlock()
-}
-
-func (b *Broker) getRetainedInterceptor() RetainedInterceptor {
-	b.subMu.RLock()
-	defer b.subMu.RUnlock()
-	return b.retainedInterceptor
-}
-
-// SetPostPreConnectHookForTest installs an optional hook invoked immediately
-// after SessionCoordinator.OnPreConnect returns true and before comqtt enters
-// inheritClientSession.
-func (b *Broker) SetPostPreConnectHookForTest(fn func(SessionInfo)) {
-	b.subMu.Lock()
-	b.postPreConnectHook = fn
-	b.subMu.Unlock()
-}
-
-func (b *Broker) getPostPreConnectHook() func(SessionInfo) {
-	b.subMu.RLock()
-	defer b.subMu.RUnlock()
-	return b.postPreConnectHook
-}
-
-type clientAdmissionEntry struct {
-	mu   sync.Mutex
-	refs int
-}
-
-func (b *Broker) acquireClientAdmission(cl *mqtt.Client) {
-	if cl == nil {
-		return
+	defer b.subMu.Unlock()
+	if b.svr != nil {
+		return errors.New("cannot change cluster extension after Prepare")
 	}
-	b.admissionMu.Lock()
-	if b.admissionLocks == nil {
-		b.admissionLocks = make(map[string]*clientAdmissionEntry)
-		b.admissionByClient = make(map[*mqtt.Client]string)
-		b.admissionByConn = make(map[net.Conn]*mqtt.Client)
+	if ext == nil {
+		b.cluster.Store(nil)
+		return nil
 	}
-	entry := b.admissionLocks[cl.ID]
-	if entry == nil {
-		entry = &clientAdmissionEntry{}
-		b.admissionLocks[cl.ID] = entry
-	}
-	entry.refs++
-	b.admissionMu.Unlock()
-
-	entry.mu.Lock()
-
-	b.admissionMu.Lock()
-	b.admissionByClient[cl] = cl.ID
-	if cl.Net.Conn != nil {
-		b.admissionByConn[cl.Net.Conn] = cl
-	}
-	b.admissionMu.Unlock()
-}
-
-func (b *Broker) releaseClientAdmission(cl *mqtt.Client) {
-	if cl == nil {
-		return
-	}
-	b.admissionMu.Lock()
-	clientID, ok := b.admissionByClient[cl]
-	if !ok {
-		b.admissionMu.Unlock()
-		return
-	}
-	delete(b.admissionByClient, cl)
-	if cl.Net.Conn != nil && b.admissionByConn[cl.Net.Conn] == cl {
-		delete(b.admissionByConn, cl.Net.Conn)
-	}
-	entry := b.admissionLocks[clientID]
-	if entry != nil {
-		entry.refs--
-		if entry.refs <= 0 {
-			delete(b.admissionLocks, clientID)
-		}
-	}
-	b.admissionMu.Unlock()
-
-	if entry != nil {
-		entry.mu.Unlock()
-	}
-}
-
-func (b *Broker) releaseClientAdmissionByConn(conn net.Conn) {
-	if conn == nil {
-		return
-	}
-	b.admissionMu.Lock()
-	cl := b.admissionByConn[conn]
-	b.admissionMu.Unlock()
-	if cl != nil {
-		b.releaseClientAdmission(cl)
-	}
+	b.cluster.Store(newClusterRuntime(ext))
+	return nil
 }
 
 // Prepare restores the broker state so inline subscriptions can replay retained
@@ -239,19 +133,35 @@ func (b *Broker) Prepare(_ context.Context) error {
 	b.subCtx, b.subCancel = context.WithCancel(context.Background())
 	b.closing = false
 	b.conns = make(map[net.Conn]struct{})
+	rt := b.cluster.Load()
 	b.subMu.Unlock()
 
-	if err := svr.AddHook(&authHook{b: b, authzFn: b.authzFn, aclFn: b.aclFn}, nil); err != nil {
-		_ = b.Shutdown()
-		return fmt.Errorf("add auth hook: %w", err)
-	}
-	if err := svr.AddHook(&presenceHook{b: b}, nil); err != nil {
-		_ = b.Shutdown()
-		return fmt.Errorf("add presence hook: %w", err)
-	}
-	if err := svr.AddHook(&publishHook{b: b}, nil); err != nil {
-		_ = b.Shutdown()
-		return fmt.Errorf("add publish hook: %w", err)
+	if rt != nil {
+		if err := svr.AddHook(&clusterAuthHook{b: b, auth: authHook{authzFn: b.authzFn, aclFn: b.aclFn}, rt: rt}, nil); err != nil {
+			_ = b.Shutdown()
+			return fmt.Errorf("add auth hook: %w", err)
+		}
+		if err := svr.AddHook(&clusterPresenceHook{b: b, rt: rt}, nil); err != nil {
+			_ = b.Shutdown()
+			return fmt.Errorf("add presence hook: %w", err)
+		}
+		if err := svr.AddHook(&clusterPublishHook{b: b, rt: rt}, nil); err != nil {
+			_ = b.Shutdown()
+			return fmt.Errorf("add publish hook: %w", err)
+		}
+	} else {
+		if err := svr.AddHook(&authHook{authzFn: b.authzFn, aclFn: b.aclFn}, nil); err != nil {
+			_ = b.Shutdown()
+			return fmt.Errorf("add auth hook: %w", err)
+		}
+		if err := svr.AddHook(&presenceHook{b: b}, nil); err != nil {
+			_ = b.Shutdown()
+			return fmt.Errorf("add presence hook: %w", err)
+		}
+		if err := svr.AddHook(&publishHook{b: b}, nil); err != nil {
+			_ = b.Shutdown()
+			return fmt.Errorf("add publish hook: %w", err)
+		}
 	}
 	if err := b.addStorageHook(svr); err != nil {
 		_ = b.Shutdown()
@@ -278,6 +188,7 @@ func (b *Broker) Start(ctx context.Context) error {
 		_ = b.Shutdown()
 		return err
 	}
+	rt := b.cluster.Load()
 	svr.Listeners.ServeAll(func(listener string, conn net.Conn) error {
 		b.subMu.Lock()
 		if b.closing {
@@ -289,11 +200,8 @@ func (b *Broker) Start(ctx context.Context) error {
 		b.subMu.Unlock()
 
 		defer func() {
-			b.releaseClientAdmissionByConn(conn)
-			if aborted, ok := b.consumeAbortedCandidate(conn); ok {
-				if coord := b.sessionCoordinator(); coord != nil {
-					coord.OnCandidateAborted(aborted)
-				}
+			if rt != nil {
+				rt.onConnClosed(conn)
 			}
 			b.subMu.Lock()
 			delete(b.conns, conn)
@@ -472,18 +380,11 @@ func (m RetainedMeta) hasMQTT5Metadata() bool {
 }
 
 func (b *Broker) PublishRetained(topic string, payload []byte) error {
-	return b.PublishRetainedWithQoS(topic, payload, 1)
-}
-
-// PublishRetainedWithQoS publishes a retained message locally with an explicit
-// MQTT QoS level (0, 1, or 2), updating both the retained index and storage
-// hooks and delivering once to current subscribers.
-func (b *Broker) PublishRetainedWithQoS(topic string, payload []byte, qos byte) error {
 	svr := b.server()
 	if svr == nil {
 		return errors.New("broker not started")
 	}
-	return svr.Publish(topic, payload, true, qos)
+	return svr.Publish(topic, payload, true, 1)
 }
 
 // PublishRetainedWithMeta stores a retained packet with full transferable
@@ -495,7 +396,7 @@ func (b *Broker) PublishRetainedWithMeta(topic string, payload []byte, meta Reta
 	if svr == nil {
 		return errors.New("broker not started")
 	}
-	if !meta.hasMQTT5Metadata() && b.getRetainedInterceptor() == nil {
+	if !meta.hasMQTT5Metadata() && b.cluster.Load() == nil {
 		return svr.Publish(topic, payload, true, meta.Qos)
 	}
 	now := time.Now().Unix()
@@ -530,18 +431,6 @@ func (b *Broker) PublishRetainedWithMeta(topic string, payload []byte, meta Reta
 	livePk.Created = now
 	svr.PublishToSubscribers(livePk, true)
 	return nil
-}
-
-// SetLocalRetainedOnly updates or deletes the local comqtt retained index
-// (default QoS 1) without re-publishing a live message to existing subscribers.
-func (b *Broker) SetLocalRetainedOnly(topic string, payload []byte) error {
-	return b.SetLocalRetainedOnlyWithMeta(topic, payload, RetainedMeta{Qos: 1})
-}
-
-// SetLocalRetainedOnlyWithQoS updates or deletes the local comqtt retained
-// index with an explicit MQTT QoS level without re-publishing a live message.
-func (b *Broker) SetLocalRetainedOnlyWithQoS(topic string, payload []byte, qos byte) error {
-	return b.SetLocalRetainedOnlyWithMeta(topic, payload, RetainedMeta{Qos: qos})
 }
 
 // SetLocalRetainedOnlyWithMeta updates or deletes the local comqtt retained
@@ -660,125 +549,14 @@ func (b *Broker) anyTrackedClient(thingId string) bool {
 	return len(b.liveByUser[thingId]) > 0
 }
 
-func (b *Broker) registerCandidate(cl *mqtt.Client, username string) SessionInfo {
-	info := SessionInfo{
-		Seq:        b.sessionSeq.Add(1),
-		ClientID:   cl.ID,
-		Username:   username,
-		RemoteAddr: cl.Net.Remote,
-		EventTime:  time.Now(),
-	}
-	b.liveMu.Lock()
-	if b.pendingCandidates == nil {
-		b.pendingCandidates = make(map[*mqtt.Client]SessionInfo)
-		b.pendingByConn = make(map[net.Conn]SessionInfo)
-	}
-	b.pendingCandidates[cl] = info
-	if cl.Net.Conn != nil {
-		b.pendingByConn[cl.Net.Conn] = info
-	}
-	b.liveMu.Unlock()
-	return info
-}
-
-func (b *Broker) cancelCandidate(cl *mqtt.Client) {
-	b.liveMu.Lock()
-	delete(b.pendingCandidates, cl)
-	if cl.Net.Conn != nil {
-		delete(b.pendingByConn, cl.Net.Conn)
-	}
-	b.liveMu.Unlock()
-}
-
-func (b *Broker) consumeAbortedCandidate(conn net.Conn) (SessionInfo, bool) {
-	if conn == nil {
-		return SessionInfo{}, false
-	}
-	b.liveMu.Lock()
-	defer b.liveMu.Unlock()
-	info, ok := b.pendingByConn[conn]
-	if !ok {
-		return SessionInfo{}, false
-	}
-	delete(b.pendingByConn, conn)
-	for cl, cInfo := range b.pendingCandidates {
-		if cInfo.Seq == info.Seq {
-			delete(b.pendingCandidates, cl)
-			break
-		}
-	}
-	return info, true
-}
-
-func (b *Broker) registerLiveSession(cl *mqtt.Client, username string) SessionInfo {
-	b.liveMu.Lock()
-	defer b.liveMu.Unlock()
-	info, hasCand := b.pendingCandidates[cl]
-	if hasCand {
-		delete(b.pendingCandidates, cl)
-		if cl.Net.Conn != nil {
-			delete(b.pendingByConn, cl.Net.Conn)
-		}
-		info.EventTime = time.Now()
-	} else {
-		info = SessionInfo{
-			Seq:        b.sessionSeq.Add(1),
-			ClientID:   cl.ID,
-			Username:   username,
-			RemoteAddr: cl.Net.Remote,
-			EventTime:  time.Now(),
-		}
-	}
-	seq := info.Seq
-	if b.liveByClient == nil {
-		b.liveByClient = make(map[string]string)
-		b.liveByUser = make(map[string]map[string]struct{})
-	}
-	if b.liveSessions == nil {
-		b.liveSessions = make(map[uint64]*mqtt.Client)
-		b.sessionSeqByClient = make(map[*mqtt.Client]uint64)
-		b.liveClientSeq = make(map[string]uint64)
-	}
-	b.liveSessions[seq] = cl
-	b.sessionSeqByClient[cl] = seq
-	b.liveClientSeq[cl.ID] = seq
-	if old, ok := b.liveByClient[cl.ID]; ok && old != username {
-		b.removeLiveLocked(cl.ID, old)
-	}
-	b.liveByClient[cl.ID] = username
-	if b.liveByUser[username] == nil {
-		b.liveByUser[username] = make(map[string]struct{})
-	}
-	b.liveByUser[username][cl.ID] = struct{}{}
-	return info
-}
-
-func (b *Broker) unregisterLiveSession(cl *mqtt.Client) uint64 {
-	b.liveMu.Lock()
-	defer b.liveMu.Unlock()
-	seq, ok := b.sessionSeqByClient[cl]
-	if ok {
-		delete(b.sessionSeqByClient, cl)
-		delete(b.liveSessions, seq)
-	}
-	if curSeq, exists := b.liveClientSeq[cl.ID]; !exists || curSeq == seq {
-		delete(b.liveClientSeq, cl.ID)
-		if username, ok := b.liveByClient[cl.ID]; ok {
-			b.removeLiveLocked(cl.ID, username)
-		}
-	}
-	return seq
-}
-
 // HasLiveSession reports whether the exact physical session seq is still open.
+// Returns false when no ClusterExtension is attached.
 func (b *Broker) HasLiveSession(seq uint64) bool {
-	if seq == 0 {
+	rt := b.cluster.Load()
+	if rt == nil {
 		return false
 	}
-	b.liveMu.Lock()
-	cl := b.liveSessions[seq]
-	b.liveMu.Unlock()
-	return cl != nil && !cl.Closed()
+	return rt.hasLiveSession(seq)
 }
 
 // CloseSessionWithTakeover stops the exact physical session seq with
@@ -789,17 +567,11 @@ func (b *Broker) CloseSessionWithTakeover(seq uint64) bool {
 
 // CloseSession stops the exact physical session seq with the given cause.
 func (b *Broker) CloseSession(seq uint64, reason error) bool {
-	if seq == 0 {
+	rt := b.cluster.Load()
+	if rt == nil {
 		return false
 	}
-	b.liveMu.Lock()
-	cl := b.liveSessions[seq]
-	b.liveMu.Unlock()
-	if cl == nil || cl.Closed() {
-		return false
-	}
-	cl.Stop(reason)
-	return true
+	return rt.closeSession(seq, reason)
 }
 
 func (b *Broker) markLive(clientID, username string) {
@@ -940,6 +712,9 @@ func (b *Broker) Shutdown() error {
 	b.connWG.Wait()
 
 	err := svr.Close()
+	if rt := b.cluster.Load(); rt != nil {
+		rt.reset()
+	}
 
 	b.subMu.Lock()
 	b.svr = nil
@@ -968,12 +743,6 @@ func (b *Broker) OnLocalPresence(h connector.PresenceHandler) {
 	b.presenceMu.Lock()
 	defer b.presenceMu.Unlock()
 	b.presenceHandlers = append(b.presenceHandlers, h)
-}
-
-// EmitPresence publishes a presence update (MQTT retained snapshot + event,
-// local presence handlers, and NATS bridge).
-func (b *Broker) EmitPresence(ci connector.ClientInfo) (string, []byte, bool) {
-	return b.publishPresence(ci, true)
 }
 
 // EmitPresenceEventOnly publishes the presence event stream, local presence

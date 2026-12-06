@@ -125,13 +125,13 @@ func TestSecondReview1_SameClientPausedOldCandidateCannotCloseNewWinner(t *testi
 	oldEntered := make(chan struct{})
 	releaseOld := make(chan struct{})
 	var hookCalls atomic.Int32
-	nodeA.local.SetPostPreConnectHookForTest(func(s embed.SessionInfo) {
+	nodeA.conn.SetPostPreConnectHookForTest(func(s embed.SessionInfo) {
 		if s.Username == id && hookCalls.Add(1) == 1 {
 			close(oldEntered)
 			<-releaseOld
 		}
 	})
-	t.Cleanup(func() { nodeA.local.SetPostPreConnectHookForTest(nil) })
+	t.Cleanup(func() { nodeA.conn.SetPostPreConnectHookForTest(nil) })
 
 	// Launch older candidate (pauses right after OnPreConnect before inheritClientSession).
 	oldDone := make(chan struct{})

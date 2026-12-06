@@ -35,16 +35,33 @@ type SessionInfo struct {
 	EventTime  time.Time
 }
 
-// SessionCoordinator optionally intercepts session lifecycle events so a
-// cluster layer can arbitrate global ownership before comqtt replaces an
-// existing local session with the same clientId, commit ownership once
-// established, clean up aborted handshakes, and handle disconnects. When nil
-// (single-node default), Broker publishes presence directly.
+// SessionCoordinator intercepts session lifecycle events so a cluster layer
+// can arbitrate global ownership before comqtt replaces an existing local
+// session with the same clientId, commit ownership once established, clean up
+// aborted handshakes, and handle disconnects.
 type SessionCoordinator interface {
 	OnPreConnect(s SessionInfo) bool
 	OnSessionEstablished(s SessionInfo)
 	OnCandidateAborted(s SessionInfo)
 	OnSessionDisconnected(s SessionInfo, err error, takenOver bool)
+}
+
+// ClusterExtension integrates a cluster coordinator with Broker's session
+// lifecycle and retained publish path. Register it via SetClusterExtension
+// before Prepare; when unset (single-node default), Broker installs only its
+// lightweight single-node hooks with zero cluster overhead.
+type ClusterExtension interface {
+	SessionCoordinator
+	// OnRetainedPublish synchronously intercepts non-inline MQTT retained
+	// publishes (empty payload means delete) BEFORE comqtt updates its local
+	// retained index, preserving the publisher's original QoS and transferable
+	// MQTT 5 properties. Returning nil causes the cluster publish hook to skip
+	// comqtt's local retainMessage (avoiding any race with the cluster watcher)
+	// while still sending standard QoS 1/2 ACKs and delivering the original
+	// RETAIN=1 packet once to live subscribers (preserving MQTT 5 Retain As
+	// Published, QoS, and properties). Returning an error rejects the publish
+	// without mutating the local index.
+	OnRetainedPublish(topic string, payload []byte, meta RetainedMeta) error
 }
 
 // UserProperty is a single MQTT 5 user property key/value pair.
@@ -67,17 +84,6 @@ type RetainedMeta struct {
 	CreatedUnix       int64          `json:"createdUnix,omitzero"`
 	ExpiresAtUnix     int64          `json:"expiresAtUnix,omitzero"`
 }
-
-// RetainedInterceptor synchronously intercepts non-inline MQTT retained
-// publishes (empty payload means delete) BEFORE comqtt updates its local
-// retained index, preserving the publisher's original QoS and transferable
-// MQTT 5 properties. When it returns nil, publishHook sets pk.Ignore=true and
-// dispatches once in OnPublished so comqtt skips its own retainMessage
-// (avoiding any race with the cluster watcher) while still sending standard
-// QoS 1/2 ACKs and delivering the original RETAIN=1 packet once to live
-// subscribers (preserving MQTT 5 Retain As Published, QoS, and properties).
-// Returning an error rejects the publish without mutating the local index.
-type RetainedInterceptor func(topic string, payload []byte, meta RetainedMeta) error
 
 // Options configures the embedded comqtt broker.
 type Options struct {

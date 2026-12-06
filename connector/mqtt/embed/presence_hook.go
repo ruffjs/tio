@@ -1,7 +1,6 @@
 package embed
 
 import (
-	"bytes"
 	"errors"
 	"net"
 	"strings"
@@ -24,22 +23,18 @@ func (h *presenceHook) ID() string {
 }
 
 func (h *presenceHook) Provides(b byte) bool {
-	return bytes.Contains([]byte{
-		mqtt.OnSessionEstablished,
-		mqtt.OnDisconnect,
-	}, []byte{b})
+	return b == mqtt.OnSessionEstablished || b == mqtt.OnDisconnect
 }
 
-func (h *presenceHook) OnSessionEstablished(cl *mqtt.Client, pk packets.Packet) {
-	if cl.Net.Conn != nil {
-		_ = cl.Net.Conn.SetWriteDeadline(time.Time{})
-	}
-	defer h.b.releaseClientAdmission(cl)
-
+func configureTCPKeepAlive(cl *mqtt.Client) {
 	if tcpConn, ok := cl.Net.Conn.(*net.TCPConn); ok {
 		// MQTT has its own heartbeat; widen TCP keepalive to avoid chatter.
 		tcpConn.SetKeepAliveConfig(net.KeepAliveConfig{Enable: true, Idle: 2 * time.Hour, Interval: 75 * time.Second, Count: 3})
 	}
+}
+
+func (h *presenceHook) OnSessionEstablished(cl *mqtt.Client, pk packets.Packet) {
+	configureTCPKeepAlive(cl)
 
 	username := string(cl.Properties.Username)
 	// A concurrent connect+disconnect of the same id can leave the session map
@@ -51,14 +46,9 @@ func (h *presenceHook) OnSessionEstablished(cl *mqtt.Client, pk packets.Packet) 
 	if existing, ok := svr.Clients.Get(cl.ID); !ok || existing != cl || existing.Closed() {
 		return
 	}
-	now := time.Now()
-	if coord := h.b.sessionCoordinator(); coord != nil {
-		info := h.b.registerLiveSession(cl, username)
-		coord.OnSessionEstablished(info)
-		return
-	}
 	h.b.markLive(cl.ID, username)
 
+	now := time.Now()
 	h.b.publishPresence(connector.ClientInfo{
 		ClientId:    cl.ID,
 		Username:    username,
@@ -70,21 +60,6 @@ func (h *presenceHook) OnSessionEstablished(cl *mqtt.Client, pk packets.Packet) 
 
 func (h *presenceHook) OnDisconnect(cl *mqtt.Client, err error, expire bool) {
 	username := string(cl.Properties.Username)
-	if coord := h.b.sessionCoordinator(); coord != nil {
-		seq := h.b.unregisterLiveSession(cl)
-		if seq == 0 {
-			return
-		}
-		takenOver := errors.Is(cl.StopCause(), packets.ErrSessionTakenOver)
-		coord.OnSessionDisconnected(SessionInfo{
-			Seq:        seq,
-			ClientID:   cl.ID,
-			Username:   username,
-			RemoteAddr: cl.Net.Remote,
-			EventTime:  time.Now(),
-		}, err, takenOver)
-		return
-	}
 	// A session taken over by a newer connection with the same client id must
 	// not emit a spurious disconnect: comqtt stops the old client before adding
 	// the new one, so the live-client guard below cannot see the successor yet.

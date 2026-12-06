@@ -650,13 +650,13 @@ func TestReview3_RemoveKickFailurePreservesRouteAndRetrySucceeds(t *testing.T) {
 		paused, resume := make(chan struct{}), make(chan struct{})
 		var release sync.Once
 		defer release.Do(func() { close(resume) })
-		owner.local.SetPostPreConnectHookForTest(func(info embed.SessionInfo) {
+		owner.conn.SetPostPreConnectHookForTest(func(info embed.SessionInfo) {
 			if info.Username == id {
 				close(paused)
 				<-resume
 			}
 		})
-		t.Cleanup(func() { owner.local.SetPostPreConnectHookForTest(nil) })
+		t.Cleanup(func() { owner.conn.SetPostPreConnectHookForTest(nil) })
 
 		type connectRes struct {
 			cl  paho.Client
@@ -716,13 +716,13 @@ func TestReview3_RemoveKickFailurePreservesRouteAndRetrySucceeds(t *testing.T) {
 		paused, resume := make(chan struct{}), make(chan struct{})
 		var release sync.Once
 		defer release.Do(func() { close(resume) })
-		owner.local.SetPostPreConnectHookForTest(func(info embed.SessionInfo) {
+		owner.conn.SetPostPreConnectHookForTest(func(info embed.SessionInfo) {
 			if info.Username == id {
 				close(paused)
 				<-resume
 			}
 		})
-		t.Cleanup(func() { owner.local.SetPostPreConnectHookForTest(nil) })
+		t.Cleanup(func() { owner.conn.SetPostPreConnectHookForTest(nil) })
 
 		type connectRes struct {
 			cl  paho.Client
@@ -775,13 +775,13 @@ func TestReview3_CloseAllRequiresPositiveCloseOrOffline(t *testing.T) {
 		paused, resume := make(chan struct{}), make(chan struct{})
 		var release sync.Once
 		defer release.Do(func() { close(resume) })
-		owner.local.SetPostPreConnectHookForTest(func(info embed.SessionInfo) {
+		owner.conn.SetPostPreConnectHookForTest(func(info embed.SessionInfo) {
 			if info.Username == id {
 				close(paused)
 				<-resume
 			}
 		})
-		t.Cleanup(func() { owner.local.SetPostPreConnectHookForTest(nil) })
+		t.Cleanup(func() { owner.conn.SetPostPreConnectHookForTest(nil) })
 
 		type connectRes struct {
 			cl  paho.Client
@@ -824,7 +824,7 @@ func TestReview3_CloseAllRequiresPositiveCloseOrOffline(t *testing.T) {
 		require.NoError(t, caller.conn.CloseAll(id))
 
 		// Device may reconnect normally afterward.
-		owner.local.SetPostPreConnectHookForTest(nil)
+		owner.conn.SetPostPreConnectHookForTest(nil)
 		reconn := connectDevice(t, owner.mqttPort, id, id)
 		require.True(t, reconn.IsConnectionOpen())
 	})
@@ -838,13 +838,13 @@ func TestReview3_CloseAllRequiresPositiveCloseOrOffline(t *testing.T) {
 		paused, resume := make(chan struct{}), make(chan struct{})
 		var release sync.Once
 		defer release.Do(func() { close(resume) })
-		owner.local.SetPostPreConnectHookForTest(func(info embed.SessionInfo) {
+		owner.conn.SetPostPreConnectHookForTest(func(info embed.SessionInfo) {
 			if info.Username == id {
 				close(paused)
 				<-resume
 			}
 		})
-		t.Cleanup(func() { owner.local.SetPostPreConnectHookForTest(nil) })
+		t.Cleanup(func() { owner.conn.SetPostPreConnectHookForTest(nil) })
 
 		type connectRes struct {
 			cl  paho.Client

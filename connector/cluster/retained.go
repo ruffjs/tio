@@ -97,13 +97,13 @@ func (c *Connector) PublishRetained(topic string, payload []byte) error {
 	return nil
 }
 
-// handleClientRetained synchronously intercepts non-inline MQTT retained
-// publishes/deletes BEFORE comqtt updates its local retained index.
-// It commits to authoritative TIO_RETAINED KV with the publisher's original
-// QoS, transferable MQTT 5 properties, and absolute expiry timestamp, then
-// waits for the single-goroutine TIO_RETAINED watcher to apply that revision
-// (or newer) to the local retained index.
-func (c *Connector) handleClientRetained(topic string, payload []byte, meta embed.RetainedMeta) error {
+// OnRetainedPublish implements embed.ClusterExtension.
+// It synchronously intercepts non-inline MQTT retained publishes/deletes BEFORE
+// comqtt updates its local retained index, commits to authoritative
+// TIO_RETAINED KV with the publisher's original QoS, transferable MQTT 5
+// properties, and absolute expiry timestamp, and waits for the single-goroutine
+// TIO_RETAINED watcher to apply that revision (or newer) to the local index.
+func (c *Connector) OnRetainedPublish(topic string, payload []byte, meta embed.RetainedMeta) error {
 	if c.stopping.Load() || !c.started.Load() {
 		return errors.New("cluster connector not ready")
 	}

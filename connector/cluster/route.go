@@ -211,12 +211,6 @@ func (c *Connector) allocateClaimVersion() (uint64, error) {
 	return ack.Sequence, nil
 }
 
-// AllocateClaimVersionForTest exposes claim version allocation for failover
-// monotonicity tests.
-func (c *Connector) AllocateClaimVersionForTest() (uint64, error) {
-	return c.allocateClaimVersion()
-}
-
 func isKVConflict(err error) bool {
 	return errors.Is(err, nats.ErrKeyExists) || errors.Is(err, nats.ErrKeyRevisionMismatch)
 }
@@ -381,6 +375,9 @@ func (c *Connector) OnPreConnect(s embed.SessionInfo) bool {
 	}
 	st.pending[s.Seq] = pc
 	st.mu.Unlock()
+	if hook := c.postPreConnectHook.Load(); hook != nil {
+		(*hook)(s)
+	}
 	return true
 }
 
