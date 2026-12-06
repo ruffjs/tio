@@ -98,6 +98,7 @@ type Options struct {
 	Storage           config.InnerMqttStorage
 	Codec             codec.Codec
 	ProtocolMode      string
+	PresenceTopics    string
 	Bridge            Bridge
 }
 

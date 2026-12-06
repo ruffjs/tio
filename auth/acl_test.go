@@ -74,6 +74,41 @@ func TestTopicAcl(t *testing.T) {
 		// gateway binding extends the ACL to bound things
 		{"gateway bound thing", "dual", nil, "gw", "$iothub/things/dev2/x", true, []string{"dev2"}, true},
 		{"gateway unbound thing", "dual", nil, "gw", "$iothub/things/dev3/x", true, []string{"dev2"}, false},
+
+		// tio/{id}/presence is broker-published, superuser-only subscribe; devices & bound gateways denied
+		{"superuser subscribe simple presence exact", "dual", []config.UserPassword{{Name: "$biz"}}, "$biz", "tio/dev1/presence", false, nil, true},
+		{"superuser subscribe simple presence wildcard", "simple", []config.UserPassword{{Name: "$biz"}}, "$biz", "tio/+/presence", false, nil, true},
+		{"dual device publish simple presence denied", "dual", nil, "dev1", "tio/dev1/presence", true, nil, false},
+		{"simple device publish simple presence denied", "simple", nil, "dev1", "tio/dev1/presence", true, nil, false},
+		{"dual device subscribe simple presence denied", "dual", nil, "dev1", "tio/dev1/presence", false, nil, false},
+		{"simple device subscribe simple presence denied", "simple", nil, "dev1", "tio/dev1/presence", false, nil, false},
+		{"simple device presence hash wildcard denied", "simple", nil, "dev1", "tio/dev1/presence/#", false, nil, false},
+		{"simple device wildcard subscribe simple presence denied", "simple", nil, "dev1", "tio/+/presence", false, nil, false},
+		{"gateway publish bound simple presence denied", "dual", nil, "gw", "tio/dev2/presence", true, []string{"dev2"}, false},
+		{"gateway subscribe bound simple presence denied", "dual", nil, "gw", "tio/dev2/presence", false, []string{"dev2"}, false},
+		{"gateway presence hash wildcard bound simple presence denied", "simple", nil, "gw", "tio/dev2/presence/#", false, []string{"dev2"}, false},
+		{"gateway wildcard subscribe bound simple presence denied", "simple", nil, "gw", "tio/dev2/#", false, []string{"dev2"}, false},
+		{"gateway single-level wildcard bound simple presence denied", "simple", nil, "gw", "tio/dev2/+", false, []string{"dev2"}, false},
+
+		// deeper/sibling subpaths under presence remain allowed (exact deny is NOT a subtree deny)
+		{"simple device publish presence detail allowed", "simple", nil, "dev1", "tio/dev1/presence/detail", true, nil, true},
+		{"simple device subscribe presence detail allowed", "simple", nil, "dev1", "tio/dev1/presence/detail", false, nil, true},
+		{"simple device subscribe presence child wildcard allowed", "simple", nil, "dev1", "tio/dev1/presence/detail/#", false, nil, true},
+		{"simple device subscribe presence plus child allowed", "simple", nil, "dev1", "tio/dev1/presence/+", false, nil, true},
+		{"dual device publish presence detail allowed", "dual", nil, "dev1", "tio/dev1/presence/detail", true, nil, true},
+		{"dual device subscribe presence detail allowed", "dual", nil, "dev1", "tio/dev1/presence/detail", false, nil, true},
+		{"gateway publish bound presence detail allowed", "dual", nil, "gw", "tio/dev2/presence/detail", true, []string{"dev2"}, true},
+		{"gateway subscribe bound presence detail allowed", "dual", nil, "gw", "tio/dev2/presence/detail", false, []string{"dev2"}, true},
+
+		// legacy retained presence snapshot cannot be spoofed by devices or bound gateways,
+		// while deeper paths beneath presence remain publishable
+		{"legacy device publish retained presence denied", "legacy", nil, "dev1", "$iothub/things/dev1/presence", true, nil, false},
+		{"dual device publish retained presence denied", "dual", nil, "dev1", "$iothub/things/dev1/presence", true, nil, false},
+		{"gateway publish bound retained presence denied", "dual", nil, "gw", "$iothub/things/dev2/presence", true, []string{"dev2"}, false},
+		{"legacy device publish retained presence detail allowed", "legacy", nil, "dev1", "$iothub/things/dev1/presence/detail", true, nil, true},
+		{"dual device publish retained presence detail allowed", "dual", nil, "dev1", "$iothub/things/dev1/presence/detail", true, nil, true},
+		{"gateway publish bound retained presence detail allowed", "dual", nil, "gw", "$iothub/things/dev2/presence/detail", true, []string{"dev2"}, true},
+		{"legacy device subscribe retained presence still allowed", "legacy", nil, "dev1", "$iothub/things/dev1/presence", false, nil, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

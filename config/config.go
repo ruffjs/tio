@@ -80,6 +80,42 @@ type InnerMqttBroker struct {
 	Storage           InnerMqttStorage `json:"-" mapstructure:"storage"`
 	SuperUsers        []UserPassword   `json:"superUsers"`
 	MaximumInflight   uint16           `json:"maximumInflight"`
+	PresenceTopics    string           `json:"presenceTopics" mapstructure:"presenceTopics"`
+}
+
+const (
+	PresenceTopicsAuto     = "auto"
+	PresenceTopicsLegacy   = "legacy"
+	PresenceTopicsEvent    = "event"
+	PresenceTopicsDisabled = "disabled"
+)
+
+// ResolvePresenceTopics validates connector.mqttBroker.presenceTopics and
+// resolves "auto" (or empty) to the concrete emission policy for the given
+// protocol mode and cluster toggle.
+func ResolvePresenceTopics(raw, protocolMode string, clusterEnabled bool) (string, error) {
+	mode := strings.ToLower(strings.TrimSpace(raw))
+	if mode == "" {
+		mode = PresenceTopicsAuto
+	}
+	switch mode {
+	case PresenceTopicsAuto:
+		if clusterEnabled || strings.ToLower(strings.TrimSpace(protocolMode)) == "simple" {
+			return PresenceTopicsDisabled, nil
+		}
+		return PresenceTopicsLegacy, nil
+	case PresenceTopicsLegacy:
+		if clusterEnabled {
+			return "", fmt.Errorf("connector.mqttBroker.presenceTopics=%q is not supported when cluster.enabled=true; use %q, %q, or %q",
+				PresenceTopicsLegacy, PresenceTopicsAuto, PresenceTopicsEvent, PresenceTopicsDisabled)
+		}
+		return PresenceTopicsLegacy, nil
+	case PresenceTopicsEvent, PresenceTopicsDisabled:
+		return mode, nil
+	default:
+		return "", fmt.Errorf("connector.mqttBroker.presenceTopics must be %q, %q, %q, or %q, got %q",
+			PresenceTopicsAuto, PresenceTopicsLegacy, PresenceTopicsEvent, PresenceTopicsDisabled, raw)
+	}
 }
 
 type Protocol struct {
@@ -219,6 +255,9 @@ func loadConfig(main *viper.Viper) (Config, error) {
 		return Config{}, err
 	}
 	if err := ValidateClusterConfig(cfg.Cluster, cfg.Nats); err != nil {
+		return Config{}, err
+	}
+	if _, err := ResolvePresenceTopics(cfg.Connector.MqttBroker.PresenceTopics, cfg.Protocol.Mode, cfg.Cluster.Enabled); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil

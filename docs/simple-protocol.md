@@ -67,18 +67,17 @@ QoS >= 1 的设备上行在 JetStream 开启时进入有界内存队列，由 br
 
 ## Presence
 
-三种模式都会为所有 Thing 发布在线状态，供后端服务对接：
+在线状态快照与上下线事件流按部署模式和 `connector.mqttBroker.presenceTopics` 策略分离：
 
-| MQTT Topic | retain | 说明 |
-|---|---|---|
-| `$iothub/things/{thingId}/presence` | 是 | 当前在线状态快照 |
-| `$iothub/events/things/{thingId}/presence` | 否 | 上下线事件流 |
+- **北向在线快照**：统一通过 HTTP API 查询（集群模式下权威状态存储在 NATS KV `TIO_PRESENCE`）。
+- **北向事件流**：启用 NATS bridge 时，Tio 发布 `tio.{thingId}.presence`（进入 `TIO_MQTT` Stream），作为 NATS 侧唯一的 presence 事件消息。
+- **MQTT Presence Topic（按 `connector.mqttBroker.presenceTopics` 控制，默认 `auto`）**：
+  - **单机 `legacy` / `dual`（`auto` 或 `legacy`）**：保持兼容，继续发布 `$iothub/things/{thingId}/presence`（retained 快照）与 `$iothub/events/things/{thingId}/presence`（非 retained 事件流）；可通过 `presenceTopics: disabled` 显式关闭。
+  - **单机 `simple` 与集群模式（`cluster.enabled: true`）**：默认（`auto`）不发送任何 MQTT presence topic（集群模式禁止 `legacy` 以避免 `TIO_RETAINED` 写放大）；如需本机服务端（如本机 Rule Engine）通过 MQTT 订阅事件，可配置 `presenceTopics: event`，仅在本机发送非 retained 的 `tio/{thingId}/presence`。
 
-两个 Topic 的消息都包含 `timestamp`（Unix 毫秒）和 `timestampUs`（Unix 微秒），表示 Tio 观测到状态变更的同一时刻。需要微秒精度的消费者优先读取 `timestampUs`，处理旧消息时读取 `timestamp`。
+`tio/{thingId}/presence` 仅允许 `superUsers` 订阅，普通设备与绑定网关禁止发布或订阅（含通配符）；同时禁止设备向 `$iothub/things/{thingId}/presence` 写入伪造快照。
 
-Payload 编码统一使用部署的 `protocol.defaultEncoding`，不随 Thing 配置变化。Simple 模式的普通设备没有这些 Topic 的权限；Legacy/Dual 模式的设备沿用原有 `$iothub` 权限，可以订阅自己的 Presence 和事件流。使用超级用户凭证的后端服务在所有模式下均可订阅。
-
-启用 NATS bridge 时，Tio 额外发布一条 `tio.{thingId}.presence`（payload 为 presence 事件），作为 NATS 侧唯一的 presence 消息；两条 MQTT Topic 保持不变。
+所有 Presence 事件均包含 `timestamp`（Unix 毫秒）和 `timestampUs`（Unix 微秒），表示 Tio 观测到状态变更的同一时刻。Payload 编码统一使用部署的 `protocol.defaultEncoding`，不随 Thing 配置变化。
 
 超级用户可通过 MQTT 或 NATS 发布、订阅 `TIO_APP` 账号内的全部 Topic/Subject，不受部署 `mode` 限制；MQTT 支持 `#` 订阅，NATS 支持 `>` 订阅。
 

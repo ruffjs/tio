@@ -695,17 +695,15 @@ func runHAFullStackChecks(t *testing.T, nodes []*haNodeProc, natsURL string) {
 	require.Equal(t, http.StatusOK, code, string(body))
 
 	// -------------------------------------------------------------------------
-	// 5. Cross-node Retained Sync & Delete (presence retained + custom retained)
+	// 5. Cross-node Retained Sync & Delete (business retained only; no MQTT retained presence)
 	// -------------------------------------------------------------------------
 	bizA := mustConnectMQTT(t, nodeA.mqttPort, "$biz-ha-a-"+suffix, "$biz", "public")
-	// Retained presence snapshot of devTakeB (connected on B) must be readable from A
-	// and preserve exact external MQTT presence JSON schema (no internal fields).
+	// Cluster mode disables legacy MQTT retained presence; online snapshots live in HTTP/KV.
 	presSnapCh := mustSubscribe(t, bizA, connector.TopicPresence(takeID))
 	select {
-	case msg := <-presSnapCh:
-		assertExternalPresenceJSONSchema(t, msg, takeID, "connected")
-	case <-time.After(5 * time.Second):
-		t.Fatal("timeout waiting for synced retained presence on A")
+	case unexpected := <-presSnapCh:
+		t.Fatalf("cluster mode must not emit legacy MQTT retained presence: %s", string(unexpected))
+	case <-time.After(250 * time.Millisecond):
 	}
 
 	if natsPresCh != nil {

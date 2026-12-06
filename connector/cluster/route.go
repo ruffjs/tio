@@ -1153,17 +1153,17 @@ func (c *Connector) finalizeDisconnect(
 }
 
 // emitPresenceIfCurrent serializes per-thing version checking and synchronous
-// MQTT/DB/NATS emission (via st.emitMu, keeping slow TIO_RETAINED KV writes
-// outside the lock) so an older presence callback on this node can never
-// overtake a newer one without blocking other devices.
+// DB/NATS (and optional local MQTT event) emission via st.emitMu so an older
+// presence callback on this node can never overtake a newer one without
+// blocking other devices.
 func (c *Connector) emitPresenceIfCurrent(thingID string, st *thingState, ci connector.ClientInfo, connected bool) {
 	st.emitMu.Lock()
+	defer st.emitMu.Unlock()
 
 	st.mu.Lock()
 	if ci.PresenceRevision <= st.publishedRev ||
 		isNewerVersion(st.maxSeenRev, st.maxSeenEpoch, ci.PresenceRevision, ci.PresenceEpoch) {
 		st.mu.Unlock()
-		st.emitMu.Unlock()
 		slog.Debug("suppressing stale presence callback",
 			"nodeId", c.nodeID, "thingId", thingID, "connected", connected,
 			"rev", ci.PresenceRevision, "maxSeenRev", st.maxSeenRev, "publishedRev", st.publishedRev)
@@ -1171,7 +1171,6 @@ func (c *Connector) emitPresenceIfCurrent(thingID string, st *thingState, ci con
 	}
 	if route, ok := c.getRoute(thingID); ok && isNewerVersion(route.KVRev, route.Record.Epoch, ci.PresenceRevision, ci.PresenceEpoch) {
 		st.mu.Unlock()
-		st.emitMu.Unlock()
 		slog.Debug("suppressing stale presence callback against route cache",
 			"nodeId", c.nodeID, "thingId", thingID, "connected", connected,
 			"rev", ci.PresenceRevision, "routeRev", route.KVRev)
@@ -1180,12 +1179,7 @@ func (c *Connector) emitPresenceIfCurrent(thingID string, st *thingState, ci con
 	st.publishedRev = ci.PresenceRevision
 	st.mu.Unlock()
 
-	topic, payload, ok := c.local.EmitPresenceEventOnly(ci)
-	st.emitMu.Unlock()
-
-	if ok {
-		c.syncPresenceRetained(topic, payload, connected, ci.PresenceEpoch, ci.PresenceRevision)
-	}
+	c.local.EmitPresenceEventOnly(ci)
 }
 
 func (c *Connector) releasePresenceKVAsync(

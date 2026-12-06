@@ -418,3 +418,57 @@ func TestValidateClusterConfig(t *testing.T) {
 		PresenceReplicas: 3,
 	}, extNats))
 }
+
+func TestResolvePresenceTopicsAndLoadConfig(t *testing.T) {
+	cases := []struct {
+		name           string
+		raw            string
+		protocolMode   string
+		clusterEnabled bool
+		want           string
+		wantErr        string
+	}{
+		{"single legacy auto", "", "legacy", false, PresenceTopicsLegacy, ""},
+		{"single dual auto", "auto", "dual", false, PresenceTopicsLegacy, ""},
+		{"single simple auto", "auto", "simple", false, PresenceTopicsDisabled, ""},
+		{"single legacy disabled", "disabled", "legacy", false, PresenceTopicsDisabled, ""},
+		{"single dual event", "event", "dual", false, PresenceTopicsEvent, ""},
+		{"single simple legacy", "legacy", "simple", false, PresenceTopicsLegacy, ""},
+		{"cluster legacy auto", "auto", "legacy", true, PresenceTopicsDisabled, ""},
+		{"cluster dual auto", "", "dual", true, PresenceTopicsDisabled, ""},
+		{"cluster event", "event", "dual", true, PresenceTopicsEvent, ""},
+		{"cluster disabled", "disabled", "dual", true, PresenceTopicsDisabled, ""},
+		{"cluster legacy rejected", "legacy", "dual", true, "", "not supported when cluster.enabled=true"},
+		{"invalid value", "bogus", "legacy", false, "", "presenceTopics must be"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ResolvePresenceTopics(tc.raw, tc.protocolMode, tc.clusterEnabled)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+
+	// Verify LoadConfigFile rejects cluster.enabled=true + presenceTopics=legacy.
+	dir := t.TempDir()
+	fn := filepath.Join(dir, "config.yaml")
+	yaml := `
+connector:
+  mqttBroker:
+    presenceTopics: legacy
+nats:
+  enabled: true
+  jetStream:
+    enabled: true
+cluster:
+  enabled: true
+  nodeId: node-1
+`
+	require.NoError(t, os.WriteFile(fn, []byte(yaml), 0o600))
+	_, err := LoadConfigFile(fn)
+	require.ErrorContains(t, err, "presenceTopics")
+}

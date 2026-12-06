@@ -162,9 +162,10 @@ sequenceDiagram
    - **路由缓存兜底**：若本地未命中且路由缓存的 `targetNodeId` 记录刚巧过期（极小概率发生于刚切走的窗口），目标节点收到后发现本机已无该设备连接，直接丢弃即可（与本地 MQTT 发布时设备恰好离线语义一致）。
 2. **自定义非 `thingId` 主题或通配广播（如规则引擎 Sink 发布自定义公共主题）**：
    - 无法提取 `thingId` 时，若开启集群广播转发，可发往 `$tio.cluster.broadcast.down`（携带 `originNodeId` 防回环），各节点收到后投递给本机订阅该主题的客户端。
-3. **跨节点 Retained 消息（`PublishRetained`）**：
-   - 避开 `comqtt` 文档指出的“不能多进程共享 Redis `keyPrefix`”限制：将需要跨节点生效的 Retained 消息（主要为系统或规则引擎通过 `PublishRetained` 写入的状态，以及在线状态 `$iothub/things/{id}/presence`）同步写入 NATS KV Bucket **`TIO_RETAINED`**（Key 为 base64url(topic)，Value 为 payload，空 payload 删除）。
-   - 各节点通过 `WatchAll()` 将 `TIO_RETAINED` 增量同步到本机 `comqtt` 内存 Retained 索引中（调用本机 `svr.Publish(topic, payload, true, 0)` 或直接更新内存 store）。这样设备重连到任何一台 `tio` 节点，都能毫秒级从本地内存读取最新的 Retained 消息。
+3. **跨节点 Retained 消息（`PublishRetained`）与 Presence 通道分离**：
+   - 避开 `comqtt` 文档指出的“不能多进程共享 Redis `keyPrefix`”限制：将需要跨节点生效的业务/规则 Retained 消息（通过 `PublishRetained` 或客户端 `RETAIN=1` 写入）同步写入 NATS KV Bucket **`TIO_RETAINED`**（Key 为 base64url(topic)，Value 包含 payload、原 QoS、可传递 MQTT 5 属性及绝对过期时间；空 payload 删除）。
+   - 各节点通过 `WatchAll()` 将 `TIO_RETAINED` 增量同步到本机 `comqtt` 内存 Retained 索引中，设备重连到任意节点均可毫秒级从本机内存读取最新业务 Retained 消息。
+   - **Presence 不再写入 `TIO_RETAINED`**：集群模式下彻底关闭旧 MQTT retained presence（`$iothub/things/{id}/presence`），北向在线快照统一走 HTTP API / NATS KV `TIO_PRESENCE`，北向事件流统一走 NATS `tio.{id}.presence`（`TIO_MQTT` Stream）；如需本机服务端/Rule Engine 通过 MQTT 订阅事件，可显式配置 `connector.mqttBroker.presenceTopics: event`，仅在本机发射非 retained `tio/{id}/presence`（仅 `superUsers` 可订阅）。从 Phase 2 切换时的 `TIO_RETAINED` 停机清空与单机本地持久化存量清理步骤见 [Phase 3 设计方案 §2.5](./superpowers/specs/2026-12-06-ha-phase3-lease-presence-design.md#25-从-phase-2-切换与本地存量清理)。
 
 ---
 
@@ -202,7 +203,7 @@ sequenceDiagram
 当管理 API `DELETE /api/v1/mqttBroker/clients/{thingId}` 打到 `tio-node-2` 时：
 1. 若本机存在该设备连接，先关闭本机连接。
 2. 查路由表得知还连在（或可能连在）`tio-node-1`，通过 **Core NATS Request-Reply** 向 `$tio.node.tio-node-1.ctrl` 发送 `Kick{thingId}`（超时 2s）。
-3. `tio-node-1` 调用本地 `Close(thingId)` 并返回结果（`found` / `not found`）；`Remove(thingId)` 额外删除 `TIO_RETAINED` 中对应的 presence 条目。
+3. `tio-node-1` 调用本地精确物理会话关闭并返回确认结果（`found` + `closedRev`）；`Remove(thingId)` 仅在确认关闭物理会话或 KV 已离线时按 revision CAS 清理 `TIO_PRESENCE`（集群模式不再写/删 presence retained）。
 
 ---
 

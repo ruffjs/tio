@@ -133,6 +133,7 @@ func TestMain(m *testing.M) {
 		Storage:           cfg.Connector.MqttBroker.Storage,
 		Codec:             deviceCodec,
 		ProtocolMode:      cfg.Protocol.Mode,
+		PresenceTopics:    cfg.Connector.MqttBroker.PresenceTopics,
 		Bridge:            natsBrg,
 	})
 

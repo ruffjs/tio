@@ -31,9 +31,6 @@ type retainedEnvelope struct {
 	OriginNodeID      string               `json:"originNodeId,omitempty"`
 	OriginInstance    string               `json:"originInstance,omitempty"`
 	ClientOriginated  bool                 `json:"clientOriginated,omitzero"`
-	PresenceConnected bool                 `json:"presenceConnected,omitzero"`
-	PresenceEpoch     int64                `json:"presenceEpoch,omitzero"`
-	PresenceRevision  uint64               `json:"presenceRevision,omitzero"`
 	UpdatedAtUs       int64                `json:"updatedAtUs"`
 }
 
@@ -62,12 +59,10 @@ func (e retainedEnvelope) toRetainedMeta() embed.RetainedMeta {
 }
 
 type retainedLocalState struct {
-	appliedRev    uint64
-	presenceEpoch int64
-	presenceRev   uint64
-	syncGen       uint64
-	lastErrRev    uint64
-	lastErr       error
+	appliedRev uint64
+	syncGen    uint64
+	lastErrRev uint64
+	lastErr    error
 }
 
 // PublishRetained treats TIO_RETAINED KV as authoritative: it commits the put
@@ -87,7 +82,7 @@ func (c *Connector) PublishRetained(topic string, payload []byte) error {
 		return nil
 	}
 
-	rev, err := c.putRetainedKV(topic, payload, meta, false, false, 0, 0)
+	rev, err := c.putRetainedKV(topic, payload, meta, false)
 	if err != nil {
 		return fmt.Errorf("put retained %q in %s: %w", topic, BucketRetained, err)
 	}
@@ -118,7 +113,7 @@ func (c *Connector) OnRetainedPublish(topic string, payload []byte, meta embed.R
 		return nil
 	}
 
-	rev, err := c.putRetainedKV(topic, payload, meta, true, false, 0, 0)
+	rev, err := c.putRetainedKV(topic, payload, meta, true)
 	if err != nil {
 		return fmt.Errorf("put client retained %q in %s: %w", topic, BucketRetained, err)
 	}
@@ -133,9 +128,6 @@ func (c *Connector) putRetainedKV(
 	payload []byte,
 	meta embed.RetainedMeta,
 	clientOriginated bool,
-	presenceConnected bool,
-	presenceEpoch int64,
-	presenceRev uint64,
 ) (uint64, error) {
 	kv := c.getRetainedKV()
 	if kv == nil {
@@ -157,9 +149,6 @@ func (c *Connector) putRetainedKV(
 		OriginNodeID:      c.nodeID,
 		OriginInstance:    c.instanceID,
 		ClientOriginated:  clientOriginated,
-		PresenceConnected: presenceConnected,
-		PresenceEpoch:     presenceEpoch,
-		PresenceRevision:  presenceRev,
 		UpdatedAtUs:       time.Now().UnixMicro(),
 	}
 	data, err := json.Marshal(env)
@@ -272,95 +261,6 @@ func (c *Connector) applyLocalRetained(topic string, payload []byte, meta embed.
 		return c.local.SetLocalRetainedOnlyWithMeta(topic, payload, meta)
 	}
 	return c.local.PublishRetainedWithMeta(topic, payload, meta)
-}
-
-// syncPresenceRetained updates $iothub/things/{id}/presence in TIO_RETAINED
-// using CAS so a stale presence event cannot overwrite a newer owner's snapshot.
-// The TIO_RETAINED watcher then applies the winning entry serially by KV revision.
-func (c *Connector) syncPresenceRetained(topic string, payload []byte, connected bool, epoch int64, rev uint64) {
-	kv := c.getRetainedKV()
-	if kv == nil || topic == "" {
-		return
-	}
-	key := EncodeRetainedKey(topic)
-	env := retainedEnvelope{
-		Topic:             topic,
-		Payload:           payload,
-		Qos:               new(uint8(1)),
-		OriginNodeID:      c.nodeID,
-		OriginInstance:    c.instanceID,
-		PresenceConnected: connected,
-		PresenceEpoch:     epoch,
-		PresenceRevision:  rev,
-		UpdatedAtUs:       time.Now().UnixMicro(),
-	}
-	data, err := json.Marshal(env)
-	if err != nil {
-		slog.Error("marshal presence retained envelope", "topic", topic, "error", err)
-		return
-	}
-
-	for attempt := range 8 {
-		entry, err := kv.Get(key)
-		if err != nil {
-			if errors.Is(err, nats.ErrKeyNotFound) {
-				if _, cErr := kv.Create(key, data); cErr == nil {
-					return
-				} else if isKVConflict(cErr) {
-					sleepJitter(attempt)
-					continue
-				} else {
-					slog.Warn("create presence retained KV failed", "topic", topic, "error", cErr)
-					return
-				}
-			}
-			slog.Warn("get presence retained KV failed", "topic", topic, "error", err)
-			return
-		}
-
-		var existing retainedEnvelope
-		if uErr := json.Unmarshal(entry.Value(), &existing); uErr == nil {
-			if isNewerVersion(existing.PresenceRevision, existing.PresenceEpoch, rev, epoch) {
-				return
-			}
-		}
-
-		if _, uErr := kv.Update(key, data, entry.Revision()); uErr == nil {
-			return
-		} else if isKVConflict(uErr) {
-			sleepJitter(attempt)
-			continue
-		} else {
-			slog.Warn("update presence retained KV failed", "topic", topic, "error", uErr)
-			return
-		}
-	}
-}
-
-// deletePresenceRetainedIfNotNewer removes a thing's retained presence only if
-// no newer online owner (PresenceConnected && PresenceEpoch > cutoffEpoch) has
-// written it since Remove began. Watcher propagates the deletion locally.
-func (c *Connector) deletePresenceRetainedIfNotNewer(topic string, cutoffEpoch int64) {
-	kv := c.getRetainedKV()
-	if kv == nil {
-		return
-	}
-	key := EncodeRetainedKey(topic)
-	entry, err := kv.Get(key)
-	if err != nil {
-		return
-	}
-	var existing retainedEnvelope
-	if uErr := json.Unmarshal(entry.Value(), &existing); uErr == nil {
-		if existing.PresenceConnected && existing.PresenceEpoch > cutoffEpoch {
-			return
-		}
-	}
-	if err := kv.Delete(key, nats.LastRevision(entry.Revision())); err != nil {
-		if !errors.Is(err, nats.ErrKeyRevisionMismatch) && !errors.Is(err, nats.ErrKeyNotFound) {
-			slog.Warn("delete presence retained KV failed", "topic", topic, "error", err)
-		}
-	}
 }
 
 func (c *Connector) startRetainedWatcher(parentCtx, initCtx context.Context) error {
@@ -583,18 +483,6 @@ func (c *Connector) applyRetainedWatchEntry(entry nats.KeyValueEntry, syncGen ui
 		c.retainedMu.Unlock()
 		return
 	}
-	if env.PresenceEpoch > 0 && isNewerVersion(st.presenceRev, st.presenceEpoch, env.PresenceRevision, env.PresenceEpoch) {
-		st.appliedRev = rev
-		st.syncGen = syncGen
-		if rev >= st.lastErrRev {
-			st.lastErr = nil
-			st.lastErrRev = 0
-		}
-		c.retainedMeta[env.Topic] = st
-		c.notifyRetainedLocked()
-		c.retainedMu.Unlock()
-		return
-	}
 	c.retainedMu.Unlock()
 
 	// Drop already-expired retained entries (e.g. during restart snapshot or
@@ -632,10 +520,6 @@ func (c *Connector) applyRetainedWatchEntry(entry nats.KeyValueEntry, syncGen ui
 		st.lastErrRev = 0
 	}
 	st.syncGen = syncGen
-	if env.PresenceEpoch > 0 && isNewerVersion(env.PresenceRevision, env.PresenceEpoch, st.presenceRev, st.presenceEpoch) {
-		st.presenceEpoch = env.PresenceEpoch
-		st.presenceRev = env.PresenceRevision
-	}
 	c.retainedMeta[env.Topic] = st
 	c.notifyRetainedLocked()
 	c.retainedMu.Unlock()

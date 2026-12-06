@@ -63,10 +63,11 @@ func TopicAcl(bg connector.BindingGetter, superUsers []config.UserPassword, prot
 func thingTopicPermissions(mode, thingId string) (pubAllow, pubDeny, subAllow, subDeny []string) {
 	if mode == "simple" || mode == "dual" {
 		prefix := protocol.TopicSimplePrefix + thingId
+		simplePresence := connector.TopicSimplePresence(thingId)
 		pubAllow = append(pubAllow, prefix+"/#")
-		pubDeny = append(pubDeny, prefix+"/"+protocol.LevelDown+"/#")
+		pubDeny = append(pubDeny, prefix+"/"+protocol.LevelDown+"/#", simplePresence)
 		subAllow = append(subAllow, prefix+"/#")
-		subDeny = append(subDeny, prefix+"/"+protocol.LevelUp+"/#")
+		subDeny = append(subDeny, prefix+"/"+protocol.LevelUp+"/#", simplePresence)
 	}
 	if mode == "legacy" || mode == "dual" {
 		thingPrefix := shadow.TopicThingsPrefix + thingId
@@ -74,6 +75,7 @@ func thingTopicPermissions(mode, thingId string) (pubAllow, pubDeny, subAllow, s
 		// Gateways publish their own vendor topic namespace.
 		gatewayPrefix := "$iothub/user/gateways/" + thingId
 		pubAllow = append(pubAllow, thingPrefix+"/#", userPrefix+"/#", gatewayPrefix+"/#")
+		pubDeny = append(pubDeny, connector.TopicPresence(thingId))
 		subAllow = append(subAllow, thingPrefix+"/#", userPrefix+"/#",
 			connector.TopicPresenceEvent(thingId))
 	}
@@ -115,11 +117,14 @@ func filterAllowed(filter string, allow, deny []string) bool {
 	return false
 }
 
-// filterOverlapsDeny reports whether the subscription filter can match a topic
-// inside a denied subtree. A filter like tio/{id}/# or tio/{id}/+ reaches the
-// denied tio/{id}/up/# subtree even though the filter is not a subset of the
-// deny pattern, so it must be rejected too.
+// filterOverlapsDeny reports whether the filter can match any topic covered by
+// deny. A deny entry ending in "/#" covers a whole subtree (e.g. tio/{id}/up/#
+// matches tio/{id}/up and all descendants), whereas a deny entry without "/#"
+// covers only that exact topic (so sibling or deeper paths like
+// tio/{id}/presence/detail remain unaffected, while wildcards such as
+// tio/{id}/#, tio/{id}/+, and tio/{id}/presence/# still overlap it).
 func filterOverlapsDeny(filter, deny string) bool {
+	isSubtree := strings.HasSuffix(deny, "/#")
 	base := strings.TrimSuffix(deny, "/#")
 	fp := strings.Split(filter, "/")
 	dp := strings.Split(base, "/")
@@ -128,9 +133,7 @@ func filterOverlapsDeny(filter, deny string) bool {
 			return true
 		}
 		if i >= len(dp) {
-			// The filter is deeper than the denied subtree root, so every
-			// topic it matches is inside that subtree.
-			return true
+			return isSubtree
 		}
 		if fp[i] == "+" {
 			continue
@@ -139,9 +142,10 @@ func filterOverlapsDeny(filter, deny string) bool {
 			return false
 		}
 	}
-	// The filter ends at or before the denied root: it overlaps only when it
-	// reaches the root itself.
-	return len(fp) >= len(dp)
+	if isSubtree {
+		return len(fp) >= len(dp)
+	}
+	return len(fp) == len(dp)
 }
 
 // filterMatches reports whether every topic matched by filter is also matched

@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"ruff.io/tio/config"
 	"ruff.io/tio/connector"
 	"ruff.io/tio/pkg/codec"
 
@@ -105,8 +106,21 @@ func (b *Broker) SetClusterExtension(ext ClusterExtension) error {
 		b.cluster.Store(nil)
 		return nil
 	}
+	if _, err := config.ResolvePresenceTopics(b.opt.PresenceTopics, b.opt.ProtocolMode, true); err != nil {
+		return err
+	}
 	b.cluster.Store(newClusterRuntime(ext))
 	return nil
+}
+
+// PresenceTopicsPolicy returns the resolved MQTT presence topic emission mode
+// ("legacy", "event", or "disabled").
+func (b *Broker) PresenceTopicsPolicy() string {
+	mode, err := config.ResolvePresenceTopics(b.opt.PresenceTopics, b.opt.ProtocolMode, b.cluster.Load() != nil)
+	if err != nil {
+		return config.PresenceTopicsDisabled
+	}
+	return mode
 }
 
 // Prepare restores the broker state so inline subscriptions can replay retained
@@ -114,6 +128,9 @@ func (b *Broker) SetClusterExtension(ext ClusterExtension) error {
 func (b *Broker) Prepare(_ context.Context) error {
 	if b.authzFn == nil || b.aclFn == nil {
 		return errors.New("connector not configured: call ConfigureAuth first")
+	}
+	if _, err := config.ResolvePresenceTopics(b.opt.PresenceTopics, b.opt.ProtocolMode, b.cluster.Load() != nil); err != nil {
+		return err
 	}
 	b.subMu.Lock()
 	if b.svr != nil {
@@ -731,11 +748,13 @@ func (b *Broker) Remove(thingId string) error {
 	if err := b.Close(thingId); err != nil && !errors.Is(err, connector.ErrConnectionNotFound) {
 		return err
 	}
-	go func() {
-		// wait for the thing connection to close
-		time.Sleep(time.Second)
-		_ = b.PublishRetained(connector.TopicPresence(thingId), nil)
-	}()
+	if b.PresenceTopicsPolicy() == config.PresenceTopicsLegacy {
+		go func() {
+			// wait for the thing connection to close
+			time.Sleep(time.Second)
+			_ = b.PublishRetained(connector.TopicPresence(thingId), nil)
+		}()
+	}
 	return nil
 }
 
@@ -745,19 +764,19 @@ func (b *Broker) OnLocalPresence(h connector.PresenceHandler) {
 	b.presenceHandlers = append(b.presenceHandlers, h)
 }
 
-// EmitPresenceEventOnly publishes the presence event stream, local presence
-// handlers (DB), and NATS bridge WITHOUT publishing retained locally; cluster
-// mode uses this so TIO_RETAINED watcher applies retained presence serially by
-// KV revision.
-func (b *Broker) EmitPresenceEventOnly(ci connector.ClientInfo) (string, []byte, bool) {
-	return b.publishPresence(ci, false)
+// EmitPresenceEventOnly emits presence to local handlers (DB), the NATS bridge
+// (tio.{id}.presence), and — only when presenceTopics is "event" — the local
+// non-retained MQTT topic tio/{id}/presence. It never publishes MQTT retained
+// presence.
+func (b *Broker) EmitPresenceEventOnly(ci connector.ClientInfo) {
+	b.publishPresence(ci, false)
 }
 
 // publishPresence records the client's presence in the local cache and emits
 // the presence event to MQTT, local handlers and (if enabled) the bridge.
-func (b *Broker) publishPresence(ci connector.ClientInfo, publishRetained bool) (string, []byte, bool) {
+func (b *Broker) publishPresence(ci connector.ClientInfo, publishRetained bool) {
 	if !isPublishPresent(ci.Username) {
-		return "", nil, false
+		return
 	}
 	if ci.PresenceEpoch == 0 {
 		ci.PresenceEpoch = b.presenceEpoch
@@ -792,19 +811,27 @@ func (b *Broker) publishPresence(ci connector.ClientInfo, publishRetained bool) 
 		payload, err = b.codec.Marshal(evt)
 		if err != nil {
 			slog.Error("marshal presence event", "thingId", ci.Username, "error", err)
-			return "", nil, false
+			return
 		}
 	}
 
-	retainedTopic := connector.TopicPresence(ci.Username)
 	if svr := b.server(); svr != nil {
-		if publishRetained {
-			if err := svr.Publish(retainedTopic, payload, true, 1); err != nil {
-				slog.Error("publish retained presence", "thingId", ci.Username, "error", err)
+		switch b.PresenceTopicsPolicy() {
+		case config.PresenceTopicsLegacy:
+			if publishRetained {
+				if err := svr.Publish(connector.TopicPresence(ci.Username), payload, true, 1); err != nil {
+					slog.Error("publish retained presence", "thingId", ci.Username, "error", err)
+				}
 			}
-		}
-		if err := svr.Publish(connector.TopicPresenceEvent(ci.Username), payload, false, 1); err != nil {
-			slog.Error("publish presence event", "thingId", ci.Username, "error", err)
+			if err := svr.Publish(connector.TopicPresenceEvent(ci.Username), payload, false, 1); err != nil {
+				slog.Error("publish presence event", "thingId", ci.Username, "error", err)
+			}
+		case config.PresenceTopicsEvent:
+			if err := svr.Publish(connector.TopicSimplePresence(ci.Username), payload, false, 1); err != nil {
+				slog.Error("publish simple presence event", "thingId", ci.Username, "error", err)
+			}
+		case config.PresenceTopicsDisabled:
+			// MQTT presence topics disabled; northbound consumers use NATS / HTTP API.
 		}
 	}
 
@@ -822,7 +849,6 @@ func (b *Broker) publishPresence(ci connector.ClientInfo, publishRetained bool) 
 	if b.bridge != nil {
 		b.bridge.ForwardPresence(evt, payload)
 	}
-	return retainedTopic, payload, true
 }
 
 func (b *Broker) StatsInfo() *system.Info {

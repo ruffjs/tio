@@ -72,6 +72,13 @@ connector:
         password: public
       - name: $tio
         password: public
+    # MQTT presence topic emission policy:
+    # - "auto" (default): single-node legacy/dual keeps legacy retained + event topics;
+    #                     single-node simple and cluster mode emit no MQTT presence topics (use NATS).
+    # - "legacy": single-node only; emit $iothub/things/{id}/presence (retained) and $iothub/events/things/{id}/presence.
+    # - "event": emit local non-retained tio/{id}/presence (superuser-only subscribe; no retained).
+    # - "disabled": emit no MQTT presence topics.
+    presenceTopics: auto
 
 # Shadow (device state) configuration
 shadow:

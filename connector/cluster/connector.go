@@ -1042,12 +1042,11 @@ func (c *Connector) sendKickRPC(targetNode, thingID string, targetRev uint64, cl
 	return rep.Found, rep.ClosedRev, nil
 }
 
-// Remove disconnects the thing across the cluster and cleans up its retained
-// presence and TIO_PRESENCE KV record without affecting any newer owner that
-// reconnects concurrently. If no physical session was positively confirmed
-// closed while authoritative KV still shows an online or pending session,
-// authoritative route and retained state are preserved and a retryable error
-// is returned.
+// Remove disconnects the thing across the cluster and cleans up its
+// TIO_PRESENCE KV record without affecting any newer owner that reconnects
+// concurrently. If no physical session was positively confirmed closed while
+// authoritative KV still shows an online or pending session, the authoritative
+// route is preserved and a retryable error is returned.
 func (c *Connector) Remove(thingID string) error {
 	cutoffEpoch := c.nextEpoch(0)
 	found, closedRev, kickErr := c.kickAcrossClusterWithRev(thingID, true)
@@ -1062,7 +1061,6 @@ func (c *Connector) Remove(thingID string) error {
 		entry, err := kv.Get(thingID)
 		if err != nil {
 			if errors.Is(err, nats.ErrKeyNotFound) {
-				c.deletePresenceRetainedIfNotNewer(connector.TopicPresence(thingID), cutoffEpoch)
 				return nil
 			}
 			if kickErr != nil {
@@ -1103,7 +1101,7 @@ func (c *Connector) Remove(thingID string) error {
 	return nil
 }
 
-// cleanupRemovedThing removes TIO_PRESENCE and retained presence only when:
+// cleanupRemovedThing removes TIO_PRESENCE only when:
 //   - the KV record is already offline (!Connected && !Pending), OR
 //   - kickedRev > 0 and the KV record is still at that exact kicked revision.
 // Any online/pending record at a different/newer revision is left untouched.
@@ -1115,9 +1113,6 @@ func (c *Connector) cleanupRemovedThing(thingID string, cutoffEpoch int64, kicke
 
 	entry, err := kv.Get(thingID)
 	if err != nil {
-		if errors.Is(err, nats.ErrKeyNotFound) {
-			c.deletePresenceRetainedIfNotNewer(connector.TopicPresence(thingID), cutoffEpoch)
-		}
 		return
 	}
 
@@ -1139,7 +1134,6 @@ func (c *Connector) cleanupRemovedThing(thingID string, cutoffEpoch int64, kicke
 	if err := kv.Delete(thingID, nats.LastRevision(rev)); err != nil {
 		if errors.Is(err, nats.ErrKeyNotFound) {
 			c.deleteRouteCache(thingID, rev)
-			c.deletePresenceRetainedIfNotNewer(connector.TopicPresence(thingID), cutoffEpoch)
 			return
 		}
 		if !errors.Is(err, nats.ErrKeyRevisionMismatch) {
@@ -1152,7 +1146,6 @@ func (c *Connector) cleanupRemovedThing(thingID string, cutoffEpoch int64, kicke
 		if gErr != nil {
 			if errors.Is(gErr, nats.ErrKeyNotFound) {
 				c.deleteRouteCache(thingID, rev)
-				c.deletePresenceRetainedIfNotNewer(connector.TopicPresence(thingID), cutoffEpoch)
 			}
 			return
 		}
@@ -1169,11 +1162,9 @@ func (c *Connector) cleanupRemovedThing(thingID string, cutoffEpoch int64, kicke
 			return
 		}
 		c.deleteRouteCache(thingID, latestRev)
-		c.deletePresenceRetainedIfNotNewer(connector.TopicPresence(thingID), cutoffEpoch)
 		return
 	}
 	c.deleteRouteCache(thingID, rev)
-	c.deletePresenceRetainedIfNotNewer(connector.TopicPresence(thingID), cutoffEpoch)
 }
 
 func (c *Connector) OnLocalPresence(handler connector.PresenceHandler) {

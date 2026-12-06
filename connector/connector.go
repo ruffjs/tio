@@ -15,6 +15,9 @@ const (
 
 	TopicPresenceTmpl = "$iothub/things/{thingId}/presence"
 	TopicPresenceAll  = "$iothub/things/+/presence"
+
+	TopicSimplePresenceTmpl = "tio/{thingId}/presence"
+	TopicSimplePresenceAll  = "tio/+/presence"
 )
 
 const (
@@ -93,4 +96,8 @@ func TopicPresence(thingId string) string {
 
 func TopicPresenceEvent(thingId string) string {
 	return strings.ReplaceAll(TopicEventPresenceTmpl, "{thingId}", thingId)
+}
+
+func TopicSimplePresence(thingId string) string {
+	return strings.ReplaceAll(TopicSimplePresenceTmpl, "{thingId}", thingId)
 }

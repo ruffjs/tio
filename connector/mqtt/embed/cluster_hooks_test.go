@@ -164,6 +164,133 @@ func TestSingleNodePropertyFreePublishRetainedWithMetaPersistsAcrossRestart(t *t
 	}
 }
 
+func TestSingleNodePresenceTopicsPolicyMatrix(t *testing.T) {
+	cases := []struct {
+		name           string
+		protocolMode   string
+		presenceTopics string
+		wantLegacy     bool
+		wantEvent      bool
+	}{
+		{"legacy_auto", "legacy", "auto", true, false},
+		{"dual_auto", "dual", "auto", true, false},
+		{"legacy_disabled", "legacy", "disabled", false, false},
+		{"dual_disabled", "dual", "disabled", false, false},
+		{"simple_auto", "simple", "auto", false, false},
+		{"dual_event", "dual", "event", false, true},
+		{"simple_event", "simple", "event", false, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			port := freePort(t)
+			fwd := make(chan connector.PresenceEvent, 8)
+			localPres := make(chan connector.ClientInfo, 8)
+			b := InitBroker(Options{
+				TcpPort:        port,
+				Storage:        config.InnerMqttStorage{Type: "none"},
+				Codec:          mustJSONCodec(t),
+				ProtocolMode:   tc.protocolMode,
+				PresenceTopics: tc.presenceTopics,
+				Bridge:         testBridge{presence: fwd},
+			})
+			require.NoError(t, b.ConfigureAuth(allowAllAuthzFn, allowAllAclFn))
+			b.OnLocalPresence(func(ci connector.ClientInfo) {
+				localPres <- ci
+			})
+			require.NoError(t, b.Prepare(t.Context()))
+			require.NoError(t, b.Start(t.Context()))
+			defer b.Shutdown()
+
+			const id = "dev-policy"
+			legacyRet := make(chan string, 4)
+			legacyEvt := make(chan string, 4)
+			simpleEvt := make(chan string, 4)
+			require.NoError(t, b.Subscribe(t.Context(), connector.TopicPresence(id), func(m connector.Message) {
+				legacyRet <- string(m.Payload())
+			}))
+			require.NoError(t, b.Subscribe(t.Context(), connector.TopicPresenceEvent(id), func(m connector.Message) {
+				legacyEvt <- string(m.Payload())
+			}))
+			require.NoError(t, b.Subscribe(t.Context(), connector.TopicSimplePresence(id), func(m connector.Message) {
+				simpleEvt <- string(m.Payload())
+			}))
+
+			cl := connectPaho(t, port, id)
+			defer cl.Disconnect(0)
+
+			// Local presence handler (DB) and NATS bridge always fire regardless of MQTT presenceTopics.
+			select {
+			case ci := <-localPres:
+				require.True(t, ci.Connected)
+			case <-time.After(2 * time.Second):
+				t.Fatal("missing local presence callback")
+			}
+			select {
+			case evt := <-fwd:
+				require.Equal(t, connector.EventConnected, evt.EventType)
+			case <-time.After(2 * time.Second):
+				t.Fatal("missing forwarded NATS presence event")
+			}
+
+			if tc.wantLegacy {
+				select {
+				case got := <-legacyRet:
+					require.Contains(t, got, `"eventType":"connected"`)
+				case <-time.After(2 * time.Second):
+					t.Fatal("expected legacy retained presence")
+				}
+				select {
+				case got := <-legacyEvt:
+					require.Contains(t, got, `"eventType":"connected"`)
+				case <-time.After(2 * time.Second):
+					t.Fatal("expected legacy presence event")
+				}
+			} else {
+				select {
+				case got := <-legacyRet:
+					t.Fatalf("unexpected legacy retained presence: %s", got)
+				case <-time.After(120 * time.Millisecond):
+				}
+				select {
+				case got := <-legacyEvt:
+					t.Fatalf("unexpected legacy presence event: %s", got)
+				case <-time.After(80 * time.Millisecond):
+				}
+			}
+
+			if tc.wantEvent {
+				select {
+				case got := <-simpleEvt:
+					require.Contains(t, got, `"eventType":"connected"`)
+				case <-time.After(2 * time.Second):
+					t.Fatal("expected simple non-retained tio/{id}/presence event")
+				}
+				// Verify tio/{id}/presence is NOT retained for a late subscriber.
+				late := make(chan string, 2)
+				require.NoError(t, b.Subscribe(t.Context(), connector.TopicSimplePresence(id), func(m connector.Message) {
+					late <- string(m.Payload())
+				}))
+				select {
+				case got := <-late:
+					t.Fatalf("tio/{id}/presence must not be retained, got replay: %s", got)
+				case <-time.After(120 * time.Millisecond):
+				}
+			} else {
+				select {
+				case got := <-simpleEvt:
+					t.Fatalf("unexpected simple presence event: %s", got)
+				case <-time.After(80 * time.Millisecond):
+				}
+			}
+		})
+	}
+
+	// Cluster extension rejects presenceTopics="legacy".
+	b := InitBroker(Options{PresenceTopics: config.PresenceTopicsLegacy})
+	require.ErrorContains(t, b.SetClusterExtension(stubClusterExtension{}), "presenceTopics")
+}
+
 func BenchmarkSingleNodePublish(b *testing.B) {
 	brk := InitBroker(Options{})
 	if err := brk.ConfigureAuth(

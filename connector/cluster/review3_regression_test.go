@@ -2,7 +2,6 @@ package cluster_test
 
 import (
 	"context"
-	"encoding/json/v2"
 	"errors"
 	"strings"
 	"sync"
@@ -503,7 +502,7 @@ func TestReview3_DisconnectKVFailureRetryLostACKAndTakeover(t *testing.T) {
 
 		cl.Disconnect(0)
 
-		// Verify all three layers converge offline: DB, NATS presence, and TIO_RETAINED.
+		// Verify all three authoritative layers converge offline: DB, NATS presence, and TIO_PRESENCE KV.
 		require.Eventually(t, func() bool {
 			return !readConnStatusDB(t, env.db, id).Connected
 		}, 5*time.Second, 20*time.Millisecond)
@@ -512,23 +511,14 @@ func TestReview3_DisconnectKVFailureRetryLostACKAndTakeover(t *testing.T) {
 		require.NoError(t, err)
 		require.Contains(t, string(msg.Data), `"eventType":"disconnected"`)
 
+		rec, rev := readPresenceKV(t, env.natsSrv.JetStream(), id)
+		require.Greater(t, rev, uint64(0))
+		require.False(t, rec.Connected)
+
 		retKV, err := env.natsSrv.JetStream().KeyValue(cluster.BucketRetained)
 		require.NoError(t, err)
-		presKey := cluster.EncodeRetainedKey(connector.TopicPresence(id))
-		require.Eventually(t, func() bool {
-			e, err := retKV.Get(presKey)
-			if err != nil {
-				return false
-			}
-			var retEnv struct {
-				Payload           []byte `json:"payload"`
-				PresenceConnected bool   `json:"presenceConnected"`
-			}
-			if err := json.Unmarshal(e.Value(), &retEnv); err != nil {
-				return false
-			}
-			return !retEnv.PresenceConnected && strings.Contains(string(retEnv.Payload), `"eventType":"disconnected"`)
-		}, 3*time.Second, 20*time.Millisecond)
+		_, rErr := retKV.Get(cluster.EncodeRetainedKey(connector.TopicPresence(id)))
+		require.ErrorIs(t, rErr, nats.ErrKeyNotFound, "cluster mode must not write presence to TIO_RETAINED")
 
 		// Confirm we actually exercised >= 2 failed Gets AND >= 1 CAS conflict retry.
 		require.GreaterOrEqual(t, faultKV.getFailures.Load(), int32(2))
@@ -572,18 +562,11 @@ func TestReview3_RemoveKickFailurePreservesRouteAndRetrySucceeds(t *testing.T) {
 		devB := connectDevice(t, nodeB.mqttPort, id, id)
 		require.True(t, devB.IsConnectionOpen())
 
-		presTopic := connector.TopicPresence(id)
 		presKV, err := env.natsSrv.JetStream().KeyValue(cluster.BucketPresence)
-		require.NoError(t, err)
-		retKV, err := env.natsSrv.JetStream().KeyValue(cluster.BucketRetained)
 		require.NoError(t, err)
 		require.Eventually(t, func() bool {
 			rec, rev := readPresenceKV(t, env.natsSrv.JetStream(), id)
-			if rev == 0 || !rec.Connected || rec.NodeID != "node-b" {
-				return false
-			}
-			_, rErr := retKV.Get(cluster.EncodeRetainedKey(presTopic))
-			return rErr == nil
+			return rev > 0 && rec.Connected && rec.NodeID == "node-b"
 		}, 3*time.Second, 20*time.Millisecond)
 
 		// Simulate transient control-channel outage from Node A while KV stays up.
@@ -592,23 +575,20 @@ func TestReview3_RemoveKickFailurePreservesRouteAndRetrySucceeds(t *testing.T) {
 		require.Error(t, err, "Remove must fail when remote kick is unconfirmed and session is online")
 		require.True(t, strings.Contains(err.Error(), "kick") || strings.Contains(err.Error(), "no responders"))
 
-		// Authoritative route in TIO_PRESENCE and retained presence MUST still be intact!
+		// Authoritative route in TIO_PRESENCE MUST still be intact!
 		rec, rev := readPresenceKV(t, env.natsSrv.JetStream(), id)
 		require.Greater(t, rev, uint64(0))
 		require.True(t, rec.Connected)
 		require.Equal(t, "node-b", rec.NodeID)
-		_, err = retKV.Get(cluster.EncodeRetainedKey(presTopic))
-		require.NoError(t, err)
 		require.True(t, devB.IsConnectionOpen())
 
-		// Control channel recovers -> retrying Remove succeeds, kicks device, and cleans KV + retained!
+		// Control channel recovers -> retrying Remove succeeds, kicks device, and cleans TIO_PRESENCE!
 		nodeA.conn.SetDropKickRPCForTest(false)
 		require.NoError(t, nodeA.conn.Remove(id))
 		require.Eventually(t, func() bool { return !devB.IsConnectionOpen() }, 3*time.Second, 20*time.Millisecond)
 		require.Eventually(t, func() bool {
 			_, pErr := presKV.Get(id)
-			_, rErr := retKV.Get(cluster.EncodeRetainedKey(presTopic))
-			return errors.Is(pErr, nats.ErrKeyNotFound) && errors.Is(rErr, nats.ErrKeyNotFound)
+			return errors.Is(pErr, nats.ErrKeyNotFound)
 		}, 3*time.Second, 20*time.Millisecond)
 	})
 

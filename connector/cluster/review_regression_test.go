@@ -538,15 +538,7 @@ func TestReview3_DelayedOfflineDoesNotFollowNewOnline(t *testing.T) {
 	const id = "lamp-delayed-offline"
 	seedThingRow(t, env.db, id)
 
-	// Subscribe to both MQTT event topic on nodeA and NATS business presence subject.
-	bizA := connectDevice(t, nodeA.mqttPort, "$biz-pres-watch", "$biz")
-	mqttEvtCh := make(chan []byte, 16)
-	st := bizA.Subscribe(connector.TopicPresenceEvent(id), 1, func(_ paho.Client, m paho.Message) {
-		mqttEvtCh <- bytes.Clone(m.Payload())
-	})
-	require.True(t, st.WaitTimeout(5*time.Second))
-	require.NoError(t, st.Error())
-
+	// Subscribe to NATS business presence subject (cluster default disables MQTT presence topics).
 	natsPresCh := make(chan []byte, 16)
 	natsSub, err := env.natsSrv.AppConn().Subscribe("tio."+id+".presence", func(m *nats.Msg) {
 		natsPresCh <- bytes.Clone(m.Data)
@@ -562,12 +554,7 @@ func TestReview3_DelayedOfflineDoesNotFollowNewOnline(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("node A did not publish its online event")
 	}
-	// Drain initial online events from MQTT & NATS.
-	select {
-	case <-mqttEvtCh:
-	case <-time.After(3 * time.Second):
-		t.Fatal("missing initial MQTT online presence event")
-	}
+	// Drain initial online event from NATS.
 	select {
 	case <-natsPresCh:
 	case <-time.After(3 * time.Second):
@@ -628,20 +615,16 @@ func TestReview3_DelayedOfflineDoesNotFollowNewOnline(t *testing.T) {
 	case <-time.After(300 * time.Millisecond):
 	}
 	select {
-	case raw := <-mqttEvtCh:
-		require.NotContains(t, string(raw), `"disconnected"`, "node A emitted stale offline to MQTT event topic")
-	case <-time.After(150 * time.Millisecond):
-	}
-	select {
 	case raw := <-natsPresCh:
 		require.NotContains(t, string(raw), `"disconnected"`, "node A emitted stale offline to NATS presence subject")
 	case <-time.After(150 * time.Millisecond):
 	}
 }
 
-// Item 3 protocol compatibility regression: external MQTT retained presence,
-// MQTT event presence, and NATS tio.{id}.presence must keep exact original
-// fields and encoding (both JSON and CBOR) with zero internal metadata leaked.
+// Item 3 protocol compatibility regression: NATS tio.{id}.presence and
+// opt-in local non-retained MQTT tio/{id}/presence must keep exact external
+// fields and encoding (both JSON and CBOR) with zero internal metadata leaked,
+// and cluster mode must never write presence into TIO_RETAINED.
 func TestReview3_ExternalPresencePayloadFieldsAndEncodingUnchanged(t *testing.T) {
 	allowedKeys := map[string]bool{
 		"timestamp":        true,
@@ -652,7 +635,7 @@ func TestReview3_ExternalPresencePayloadFieldsAndEncodingUnchanged(t *testing.T)
 		"remoteAddr":       true,
 		"disconnectReason": true,
 	}
-	forbiddenKeys := []string{"presenceRevision", "presenceEpoch", "claimVersion", "nodeId", "epoch", "revision"}
+	forbiddenKeys := []string{"presenceRevision", "presenceEpoch", "claimVersion", "nodeId", "epoch", "revision", "instanceId"}
 
 	for _, enc := range []string{"json", "cbor"} {
 		t.Run(enc, func(t *testing.T) {
@@ -661,7 +644,7 @@ func TestReview3_ExternalPresencePayloadFieldsAndEncodingUnchanged(t *testing.T)
 			c, err := codec.New(enc)
 			require.NoError(t, err)
 
-			startWithCodec := func(nodeID string) *testClusterNode {
+			startWithCodec := func(nodeID, presenceTopics string) *testClusterNode {
 				brg, err := natsbridge.New(natsbridge.Config{
 					Enabled:      true,
 					Mode:         "external",
@@ -675,11 +658,12 @@ func TestReview3_ExternalPresencePayloadFieldsAndEncodingUnchanged(t *testing.T)
 
 				port := freePort(t)
 				local := embed.InitBroker(embed.Options{
-					TcpPort:      port,
-					Storage:      config.InnerMqttStorage{Type: "none"},
-					Codec:        c,
-					ProtocolMode: "dual",
-					Bridge:       brg,
+					TcpPort:        port,
+					Storage:        config.InnerMqttStorage{Type: "none"},
+					Codec:          c,
+					ProtocolMode:   "dual",
+					PresenceTopics: presenceTopics,
+					Bridge:         brg,
 				})
 				require.NoError(t, local.ConfigureAuth(
 					func(a connector.AuthContext) (connector.AuthResult, bool) {
@@ -701,8 +685,8 @@ func TestReview3_ExternalPresencePayloadFieldsAndEncodingUnchanged(t *testing.T)
 				return &testClusterNode{nodeID: nodeID, mqttPort: port, bridge: brg, local: local, conn: cc}
 			}
 
-			nodeA := startWithCodec("enc-node-a")
-			nodeB := startWithCodec("enc-node-b")
+			nodeA := startWithCodec("enc-node-a", config.PresenceTopicsEvent)
+			nodeB := startWithCodec("enc-node-b", config.PresenceTopicsAuto)
 			id := "lamp-enc-" + enc
 			seedThingRow(t, db, id)
 
@@ -716,7 +700,7 @@ func TestReview3_ExternalPresencePayloadFieldsAndEncodingUnchanged(t *testing.T)
 
 			bizA := connectDevice(t, nodeA.mqttPort, "$biz-evt-"+enc, "$biz")
 			evtCh := make(chan []byte, 8)
-			et := bizA.Subscribe(connector.TopicPresenceEvent(id), 1, func(_ paho.Client, m paho.Message) {
+			et := bizA.Subscribe(connector.TopicSimplePresence(id), 1, func(_ paho.Client, m paho.Message) {
 				evtCh <- bytes.Clone(m.Payload())
 			})
 			require.True(t, et.WaitTimeout(5*time.Second))
@@ -728,7 +712,7 @@ func TestReview3_ExternalPresencePayloadFieldsAndEncodingUnchanged(t *testing.T)
 			select {
 			case mqttEvtRaw = <-evtCh:
 			case <-time.After(5 * time.Second):
-				t.Fatal("timeout waiting for MQTT presence event")
+				t.Fatal("timeout waiting for local MQTT tio/{id}/presence event")
 			}
 			select {
 			case natsRaw = <-natsCh:
@@ -737,25 +721,23 @@ func TestReview3_ExternalPresencePayloadFieldsAndEncodingUnchanged(t *testing.T)
 			}
 			require.Equal(t, mqttEvtRaw, natsRaw, "MQTT and NATS presence payloads must match byte-for-byte")
 
-			// Verify retained presence synced to nodeB also matches byte-for-byte!
+			// Verify cluster mode writes NO retained presence to TIO_RETAINED or nodeB.
+			retKV, err := hub.JetStream().KeyValue(cluster.BucketRetained)
+			require.NoError(t, err)
+			_, rErr := retKV.Get(cluster.EncodeRetainedKey(connector.TopicPresence(id)))
+			require.ErrorIs(t, rErr, nats.ErrKeyNotFound)
 			bizB := connectDevice(t, nodeB.mqttPort, "$biz-ret-"+enc, "$biz")
-			var retRaw []byte
-			require.Eventually(t, func() bool {
-				ch := make(chan []byte, 4)
-				st := bizB.Subscribe(connector.TopicPresence(id), 1, func(_ paho.Client, m paho.Message) {
-					ch <- bytes.Clone(m.Payload())
-				})
-				if !st.WaitTimeout(2*time.Second) || st.Error() != nil {
-					return false
-				}
-				select {
-				case retRaw = <-ch:
-					return len(retRaw) > 0
-				case <-time.After(200 * time.Millisecond):
-					return false
-				}
-			}, 5*time.Second, 50*time.Millisecond)
-			require.Equal(t, mqttEvtRaw, retRaw, "synced retained presence payload must match byte-for-byte")
+			retCh := make(chan []byte, 4)
+			stB := bizB.Subscribe(connector.TopicPresence(id), 1, func(_ paho.Client, m paho.Message) {
+				retCh <- bytes.Clone(m.Payload())
+			})
+			require.True(t, stB.WaitTimeout(2*time.Second))
+			require.NoError(t, stB.Error())
+			select {
+			case unexpected := <-retCh:
+				t.Fatalf("unexpected retained presence on nodeB: %q", string(unexpected))
+			case <-time.After(200 * time.Millisecond):
+			}
 
 			// Decode with expected codec and verify exact field set (no internal metadata).
 			var m map[string]any

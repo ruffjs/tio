@@ -108,7 +108,7 @@ func TestStep2_CrossNodeKickRemoveAndStaleProtection(t *testing.T) {
 	time.Sleep(150 * time.Millisecond)
 	require.True(t, devB2.IsConnectionOpen(), "newer owner must stay connected after stale kick")
 
-	// Cross-node Remove cleans up connection, TIO_PRESENCE, and retained presence.
+	// Cross-node Remove cleans up connection and TIO_PRESENCE (no presence retained in TIO_RETAINED).
 	require.NoError(t, nodeA.conn.Remove(thingID))
 	require.Eventually(t, func() bool {
 		return !devB2.IsConnectionOpen()
@@ -122,12 +122,13 @@ func TestStep2_CrossNodeKickRemoveAndStaleProtection(t *testing.T) {
 
 	require.Eventually(t, func() bool {
 		_, errP := kvPres.Get(thingID)
-		_, errR := kvRet.Get(presRetKey)
-		return errors.Is(errP, nats.ErrKeyNotFound) && errors.Is(errR, nats.ErrKeyNotFound)
+		return errors.Is(errP, nats.ErrKeyNotFound)
 	}, 5*time.Second, 50*time.Millisecond)
+	_, errR := kvRet.Get(presRetKey)
+	require.ErrorIs(t, errR, nats.ErrKeyNotFound, "cluster mode must not store presence in TIO_RETAINED")
 
 	// Guarded Remove cleanup: if a thing immediately reconnects after Remove,
-	// the delayed cleanup pass must NOT wipe the new owner's KV or retained presence!
+	// the delayed cleanup pass must NOT wipe the new owner's TIO_PRESENCE!
 	const fastID = "lamp-remove-reconnect"
 	seedThingRow(t, env.db, fastID)
 	devOld := connectDevice(t, nodeB.mqttPort, fastID, fastID)
@@ -157,7 +158,7 @@ func TestStep2_CrossNodeKickRemoveAndStaleProtection(t *testing.T) {
 	require.True(t, rec.Connected)
 	require.Equal(t, "node-b", rec.NodeID)
 	_, err = kvRet.Get(cluster.EncodeRetainedKey(connector.TopicPresence(fastID)))
-	require.NoError(t, err, "new owner retained presence must not be deleted by older Remove cleanup")
+	require.ErrorIs(t, err, nats.ErrKeyNotFound, "cluster mode must not write presence to TIO_RETAINED")
 }
 
 func TestStep2_CrossNodeDirectMethod_LegacyAndSimple_JSONAndCBOR(t *testing.T) {
@@ -420,17 +421,21 @@ func TestStep2_RetainedSyncDeleteAndStartupReplay(t *testing.T) {
 	require.True(t, ptok.WaitTimeout(5*time.Second))
 	require.NoError(t, ptok.Error())
 
-	// Also connect a regular thing on A so its retained presence snapshot is in TIO_RETAINED.
+	// Also connect a regular thing on A and confirm cluster mode does NOT write
+	// presence retained into TIO_RETAINED (online snapshots live in TIO_PRESENCE).
 	seedThingRow(t, db, "lamp-ret")
 	_ = connectDevice(t, nodeA.mqttPort, "lamp-ret", "lamp-ret")
 
 	require.Eventually(t, func() bool {
 		_, err1 := kvRet.Get(cluster.EncodeRetainedKey(topicClient))
-		_, err2 := kvRet.Get(cluster.EncodeRetainedKey(connector.TopicPresence("lamp-ret")))
-		return err1 == nil && err2 == nil
+		ok, _ := nodeB.conn.IsConnected("lamp-ret")
+		return err1 == nil && ok
 	}, 5*time.Second, 20*time.Millisecond)
+	_, errPresRet := kvRet.Get(cluster.EncodeRetainedKey(connector.TopicPresence("lamp-ret")))
+	require.ErrorIs(t, errPresRet, nats.ErrKeyNotFound, "cluster mode must not store presence in TIO_RETAINED")
 
-	// Start node C AFTER retained messages exist -> must replay both immediately on startup!
+	// Start node C AFTER retained messages exist -> must replay business retained
+	// immediately on startup and NOT replay any legacy presence retained!
 	nodeC := startClusterNode(t, natsURL, db, "node-c", "dual")
 	subC := connectDevice(t, nodeC.mqttPort, "$biz-ret-c", "$biz")
 	chCfgC := subscribeChan(t, subC, topicClient)
@@ -443,11 +448,9 @@ func TestStep2_RetainedSyncDeleteAndStartupReplay(t *testing.T) {
 		t.Fatal("timeout waiting for startup replayed client retained message on C")
 	}
 	select {
-	case got := <-chPresC:
-		require.Contains(t, got, `"eventType":"connected"`)
-		require.Contains(t, got, `"thingId":"lamp-ret"`)
-	case <-time.After(5 * time.Second):
-		t.Fatal("timeout waiting for startup replayed presence retained message on C")
+	case unexpected := <-chPresC:
+		t.Fatalf("unexpected legacy retained presence replayed on C: %q", unexpected)
+	case <-time.After(200 * time.Millisecond):
 	}
 
 	// Delete client retained message via MQTT on A -> deleted on C too.

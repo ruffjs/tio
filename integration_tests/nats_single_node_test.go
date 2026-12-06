@@ -14,9 +14,13 @@ import (
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
+	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/require"
 
+	"ruff.io/tio/auth"
+	"ruff.io/tio/config"
 	tioconnector "ruff.io/tio/connector"
+	"ruff.io/tio/connector/mqtt/embed"
 	mq "ruff.io/tio/internal/mqtttest"
 	"ruff.io/tio/pkg/model"
 	"ruff.io/tio/pkg/protocol"
@@ -399,20 +403,11 @@ func TestPresenceConnectDisconnect(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	observerId := ID()
-	crateThing(observerId)
-	observer := newSuperClient(ctx, observerId+"-obs")
-	err := observer.Connect(ctx)
-	require.NoError(t, err)
-	defer observer.Disconnect()
-
-	presenceTopic := tioconnector.TopicPresenceEvent(thingId)
 	connectReceived := make(chan struct{}, 1)
 	disconnectReceived := make(chan struct{}, 1)
-
-	err = observer.Subscribe(presenceTopic, 1, func(_ mqtt.Client, m mqtt.Message) {
+	handlePresencePayload := func(payload []byte) {
 		var evt tioconnector.PresenceEvent
-		if err := testCodec.Unmarshal(m.Payload(), &evt); err != nil {
+		if err := testCodec.Unmarshal(payload, &evt); err != nil {
 			return
 		}
 		if evt.EventType == tioconnector.EventConnected {
@@ -426,13 +421,35 @@ func TestPresenceConnectDisconnect(t *testing.T) {
 			default:
 			}
 		}
-	})
-	require.NoError(t, err)
+	}
 
-	time.Sleep(100 * time.Millisecond)
+	if mqttBroker.PresenceTopicsPolicy() == config.PresenceTopicsLegacy {
+		observerId := ID()
+		crateThing(observerId)
+		observer := newSuperClient(ctx, observerId+"-obs")
+		err := observer.Connect(ctx)
+		require.NoError(t, err)
+		defer observer.Disconnect()
+
+		presenceTopic := tioconnector.TopicPresenceEvent(thingId)
+		err = observer.Subscribe(presenceTopic, 1, func(_ mqtt.Client, m mqtt.Message) {
+			handlePresencePayload(m.Payload())
+		})
+		require.NoError(t, err)
+		time.Sleep(100 * time.Millisecond)
+	} else {
+		// In simple auto mode, MQTT presence topics are disabled; observe via NATS tio.{id}.presence.
+		nc := bridgeAppConn(t)
+		sub, err := nc.Subscribe("tio."+thingId+".presence", func(m *nats.Msg) {
+			handlePresencePayload(m.Data)
+		})
+		require.NoError(t, err)
+		defer sub.Unsubscribe()
+		require.NoError(t, nc.Flush())
+	}
 
 	device := newThingMqttClient(ctx, thingId, "test-password")
-	err = device.Connect(ctx)
+	err := device.Connect(ctx)
 	require.NoError(t, err)
 
 	select {
@@ -464,31 +481,62 @@ func TestMultiplePresenceSubscribers(t *testing.T) {
 	crateThing(obsA)
 	crateThing(obsB)
 
-	clientA := newSuperClient(ctx, obsA+"-obsA")
+	brokerPort := mqttPort()
+	presenceTopic := tioconnector.TopicPresenceEvent(thingId)
+	if mqttBroker.PresenceTopicsPolicy() != config.PresenceTopicsLegacy {
+		// In simple mode, opt into PresenceTopics="event" on a dedicated broker
+		// to verify multiple superuser MQTT subscribers on tio/{id}/presence.
+		brokerPort = freePort()
+		evBroker := embed.InitBroker(embed.Options{
+			TcpPort:        brokerPort,
+			Storage:        config.InnerMqttStorage{Type: "none"},
+			Codec:          testCodec,
+			ProtocolMode:   cfg.Protocol.Mode,
+			PresenceTopics: config.PresenceTopicsEvent,
+		})
+		authzFn := auth.AuthzMqttClient(ctx, cfg.Connector.MqttBroker.SuperUsers, thingSvc, nil,
+			cfg.Auth.AllowPasswordBootstrap)
+		aclFn := auth.TopicAcl(thingSvc, cfg.Connector.MqttBroker.SuperUsers, cfg.Protocol.Mode)
+		require.NoError(t, evBroker.ConfigureAuth(authzFn, aclFn))
+		require.NoError(t, evBroker.Prepare(ctx))
+		require.NoError(t, evBroker.Start(ctx))
+		defer evBroker.Shutdown()
+		presenceTopic = tioconnector.TopicSimplePresence(thingId)
+	}
+
+	brokerURL := fmt.Sprintf("tcp://127.0.0.1:%d", brokerPort)
+	clientA := mq.NewDeviceClient(brokerURL, obsA+"-obsA",
+		cfg.Connector.MqttBroker.SuperUsers[0].Name, cfg.Connector.MqttBroker.SuperUsers[0].Password)
 	err := clientA.Connect(ctx)
 	require.NoError(t, err)
 	defer clientA.Disconnect()
 
-	clientB := newSuperClient(ctx, obsB+"-obsB")
+	clientB := mq.NewDeviceClient(brokerURL, obsB+"-obsB",
+		cfg.Connector.MqttBroker.SuperUsers[0].Name, cfg.Connector.MqttBroker.SuperUsers[0].Password)
 	err = clientB.Connect(ctx)
 	require.NoError(t, err)
 	defer clientB.Disconnect()
 
-	presenceTopic := tioconnector.TopicPresenceEvent(thingId)
 	var receivedA, receivedB int32
 
 	err = clientA.Subscribe(presenceTopic, 1, func(_ mqtt.Client, m mqtt.Message) {
+		if m.Retained() {
+			return
+		}
 		atomic.AddInt32(&receivedA, 1)
 	})
 	require.NoError(t, err)
 	err = clientB.Subscribe(presenceTopic, 1, func(_ mqtt.Client, m mqtt.Message) {
+		if m.Retained() {
+			return
+		}
 		atomic.AddInt32(&receivedB, 1)
 	})
 	require.NoError(t, err)
 
 	time.Sleep(100 * time.Millisecond)
 
-	device := newThingMqttClient(ctx, thingId, "test-password")
+	device := mq.NewDeviceClient(brokerURL, thingId, thingId, "test-password")
 	err = device.Connect(ctx)
 	require.NoError(t, err)
 
