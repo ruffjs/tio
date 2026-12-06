@@ -1,7 +1,9 @@
 package main
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"log"
 	"log/slog"
@@ -18,6 +20,7 @@ import (
 	natsbridge "ruff.io/tio/bridge/nats"
 	"ruff.io/tio/config"
 	"ruff.io/tio/connector"
+	"ruff.io/tio/connector/cluster"
 	mqtthttp "ruff.io/tio/connector/mqtt"
 	"ruff.io/tio/connector/mqtt/embed"
 	mqttmon "ruff.io/tio/connector/mqtt/monitor"
@@ -84,6 +87,8 @@ func main() {
 		"apiPort", cfg.API.Port,
 		"dbType", cfg.DB.Typ,
 		"natsEnabled", cfg.Nats.Enabled,
+		"clusterEnabled", cfg.Cluster.Enabled,
+		"clusterNodeId", cfg.Cluster.NodeID,
 		"pprofEnabled", cfg.Pprof.Enabled)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -127,7 +132,7 @@ func main() {
 		log.Fatalf("Create NATS bridge error: %v", err)
 	}
 
-	conn := embed.InitBroker(embed.Options{
+	localBroker := embed.InitBroker(embed.Options{
 		TcpPort:           cfg.Connector.MqttBroker.TcpPort,
 		TcpSslPort:        cfg.Connector.MqttBroker.TcpSslPort,
 		WsPort:            cfg.Connector.MqttBroker.WsPort,
@@ -142,8 +147,43 @@ func main() {
 		Bridge:            brg,
 	})
 
+	type managedConnector interface {
+		connector.Connector
+		ConfigureAuth(embed.AuthzFn, embed.AclFn) error
+		Prepare(context.Context) error
+		Shutdown() error
+		CloseAll(string) error
+	}
+	var conn managedConnector = localBroker
+	var clusterConn *cluster.Connector
+	if cfg.Cluster.Enabled {
+		replicas := cfg.Cluster.PresenceReplicas
+		if replicas <= 0 {
+			replicas = max(cfg.Nats.JetStream.Replicas, 1)
+		}
+		nodeID := strings.TrimSpace(cfg.Cluster.NodeID)
+		if cfg.Nats.Mode != "external" {
+			nodeID = cmp.Or(nodeID, strings.TrimSpace(cfg.Nats.Server.ServerName))
+		}
+		clusterConn, err = cluster.New(localBroker, brg, cluster.Options{
+			NodeID:            nodeID,
+			PresenceReplicas:  replicas,
+			KickTimeout:       cfg.Cluster.KickTimeout.Duration(),
+			MethodRespTTL:     cfg.Cluster.MethodRespTTL.Duration(),
+			BroadcastDownlink: cfg.Cluster.BroadcastDownlink,
+			InitTimeout:       cfg.Nats.JetStream.InitTimeout.Duration(),
+		})
+		if err != nil {
+			log.Fatalf("Create cluster connector error: %v", err)
+		}
+		conn = clusterConn
+	}
+
 	shadowSvc := shadowWire.InitSvc(dbConn, conn, cfg.Shadow)
 	thingSvc := thingWire.InitSvc(ctx, dbConn, shadowSvc, conn)
+	if clusterConn != nil {
+		wireClusterServices(ctx, clusterConn, shadowSvc, thingSvc)
+	}
 
 	provisionSvc := thing.NewProvision(thingSvc, cfg.ProvisionSecret)
 	if cfg.ProvisionSecret == "" {
@@ -222,7 +262,7 @@ func main() {
 		defer bridgeMon.Close()
 	}
 
-	mqttMon := mqttmon.New(conn.StatsInfo, hist.Options{
+	mqttMon := mqttmon.New(localBroker.StatsInfo, hist.Options{
 		History:     24 * time.Hour,
 		HistoryFile: "data/monitor/mqtt.jsonl",
 	})
@@ -294,7 +334,7 @@ func main() {
 
 	httpCon.Add(thingWs)
 	httpCon.Add(api.MQTTBrokerService(conn.CloseAll, thingSvc, brokerMonitor).Filter(api.LoggingMiddleware).Filter(azf))
-	httpCon.Add(mqtthttp.Service(ctx, conn, mqttMon).Filter(api.LoggingMiddleware).Filter(azf))
+	httpCon.Add(mqtthttp.Service(ctx, localBroker, mqttMon).Filter(api.LoggingMiddleware).Filter(azf))
 	httpCon.Add(api.NATSService(natsMon, bridgeMon).Filter(api.LoggingMiddleware).Filter(azf))
 	httpCon.Add(cfgWs)
 	httpCon.Add(ruleWs)
@@ -305,6 +345,45 @@ func main() {
 	}
 	httpCon.Filter(api.BodyLimitMiddleware())
 	startHttpSvr(ctx, cfg, httpCon)
+}
+
+func wireClusterServices(ctx context.Context, cc *cluster.Connector, shadowSvc shadow.Service, thingSvc thing.Service) {
+	if s, ok := shadowSvc.(interface{ SetCacheInvalidator(func(string)) }); ok {
+		s.SetCacheInvalidator(func(thingID string) {
+			cc.PublishCacheInvalidate("shadow", thingID, "")
+		})
+	}
+	if t, ok := thingSvc.(interface{ SetCacheInvalidator(func(string, string)) }); ok {
+		t.SetCacheInvalidator(func(thingID, gatewayThingID string) {
+			cc.PublishCacheInvalidate("thing", thingID, gatewayThingID)
+		})
+	}
+	cc.OnCacheInvalidate(func(scope, thingID, gatewayThingID string) {
+		switch scope {
+		case "shadow":
+			if s, ok := shadowSvc.(interface{ InvalidateLocalCache(string) }); ok {
+				s.InvalidateLocalCache(thingID)
+			}
+		case "thing":
+			if t, ok := thingSvc.(interface{ InvalidateLocalCache(string, string) }); ok {
+				t.InvalidateLocalCache(thingID, gatewayThingID)
+			}
+		case "all":
+			if s, ok := shadowSvc.(interface{ InvalidateLocalCache(string) }); ok {
+				s.InvalidateLocalCache(thingID)
+			}
+			if t, ok := thingSvc.(interface{ InvalidateLocalCache(string, string) }); ok {
+				t.InvalidateLocalCache(thingID, gatewayThingID)
+			}
+		}
+	})
+	cc.SetGatewayLookup(func(thingID string) string {
+		th, err := thingSvc.Get(ctx, thingID)
+		if err != nil || th == nil {
+			return ""
+		}
+		return th.GatewayThingId
+	})
 }
 
 func startHttpSvr(ctx context.Context, cfg config.Config, container *restful.Container) {
@@ -337,12 +416,72 @@ func startHttpSvr(ctx context.Context, cfg config.Config, container *restful.Con
 	}
 }
 
+const mysqlMigrateLockTimeoutSeconds = 30
+
+// mysqlMigrateLockName returns a deterministic, schema-scoped MySQL advisory
+// lock name that always satisfies MySQL's 64-character GET_LOCK name limit.
+func mysqlMigrateLockName(schema string) string {
+	sum := sha256.Sum256([]byte(schema))
+	return fmt.Sprintf("tio_auto_migrate_%x", sum[:16])
+}
+
+// runWithMySQLMigrateLock serializes fn across nodes sharing the same MySQL
+// schema while allowing independent schemas on the same MySQL server to run
+// concurrently. DATABASE(), GET_LOCK, fn, and RELEASE_LOCK all execute on a
+// single pinned SQL connection.
+func runWithMySQLMigrateLock(conn *gorm.DB, timeoutSec int, fn func(*gorm.DB) error) error {
+	return conn.Connection(func(tx *gorm.DB) (retErr error) {
+		var schema string
+		if sErr := tx.Raw("SELECT COALESCE(DATABASE(), '')").Scan(&schema).Error; sErr != nil {
+			return fmt.Errorf("resolve current mysql schema for migrate lock: %w", sErr)
+		}
+		lockName := mysqlMigrateLockName(schema)
+		var got *int
+		if lErr := tx.Raw("SELECT GET_LOCK(?, ?)", lockName, timeoutSec).Scan(&got).Error; lErr != nil {
+			return fmt.Errorf("acquire mysql migrate lock %q (schema %q): %w", lockName, schema, lErr)
+		}
+		if got == nil || *got != 1 {
+			return fmt.Errorf("timeout acquiring mysql migrate lock %q (schema %q)", lockName, schema)
+		}
+		defer func() {
+			var released *int
+			relErr := tx.Raw("SELECT RELEASE_LOCK(?)", lockName).Scan(&released).Error
+			if relErr != nil {
+				slog.Warn("release mysql migrate lock failed", "schema", schema, "lock", lockName, "error", relErr)
+				if retErr == nil {
+					retErr = fmt.Errorf("release mysql migrate lock %q (schema %q): %w", lockName, schema, relErr)
+				}
+				return
+			}
+			if released == nil || *released != 1 {
+				slog.Warn("release mysql migrate lock did not release owned lock",
+					"schema", schema, "lock", lockName, "released", released)
+				if retErr == nil {
+					retErr = fmt.Errorf("mysql migrate lock %q (schema %q) was not held at release", lockName, schema)
+				}
+			}
+		}()
+		return fn(tx)
+	})
+}
+
 func autoMigrate(conn *gorm.DB) {
-	err := conn.AutoMigrate(
-		&thing.Entity{},
-		&shadow.Entity{},
-		&shadow.ConnStatusEntity{},
-	)
+	migrate := func(db *gorm.DB) error {
+		return db.AutoMigrate(
+			&thing.Entity{},
+			&shadow.Entity{},
+			&shadow.ConnStatusEntity{},
+		)
+	}
+
+	var err error
+	if conn.Dialector.Name() == "mysql" {
+		// Serialize concurrent cold-start DDL across cluster nodes sharing the
+		// same MySQL schema so GORM AutoMigrate does not race CREATE TABLE.
+		err = runWithMySQLMigrateLock(conn, mysqlMigrateLockTimeoutSeconds, migrate)
+	} else {
+		err = migrate(conn)
+	}
 	if err != nil {
 		log.Fatalf("auto migrate db error: %v", err)
 	}

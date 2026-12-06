@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/tls"
 	"log/slog"
+	"time"
 
 	"ruff.io/tio/connector"
 
@@ -18,6 +19,7 @@ const principalExtKey = "tio.principal"
 // authHook authenticates connections and enforces the strict topic ACL.
 type authHook struct {
 	mqtt.HookBase
+	b       *Broker
 	authzFn AuthzFn
 	aclFn   AclFn
 }
@@ -62,6 +64,37 @@ func (a *authHook) OnConnectAuthenticate(cl *mqtt.Client, pk packets.Packet) boo
 	// and forwarding, regardless of the CONNECT username.
 	cl.Properties.Username = []byte(result.Principal)
 	cl.Ext[principalExtKey] = result.Principal
+
+	// Cluster ownership arbitration runs here — after auth/ACL pass and BEFORE
+	// comqtt's inheritClientSession replaces any existing same-clientId session.
+	// Holding the per-clientId admission lock across [OnPreConnect ..
+	// OnSessionEstablished] ensures an older candidate paused after OnPreConnect
+	// cannot be overtaken on this broker and later close a newer same-clientId
+	// winner inside comqtt's inheritClientSession.
+	if a.b != nil {
+		if coord := a.b.sessionCoordinator(); coord != nil {
+			a.b.acquireClientAdmission(cl)
+			info := a.b.registerCandidate(cl, result.Principal)
+			if !coord.OnPreConnect(info) {
+				a.b.cancelCandidate(cl)
+				if svr := a.b.server(); svr != nil {
+					_ = svr.SendConnack(cl, packets.ErrServerUnavailable, false, nil)
+				}
+				cl.Stop(packets.ErrServerUnavailable)
+				a.b.releaseClientAdmission(cl)
+				return false
+			}
+			if hook := a.b.getPostPreConnectHook(); hook != nil {
+				hook(info)
+			}
+			// Bound handshake write stalls (SendConnack / ResendInflightMessages)
+			// while the per-clientId admission lock is held; cleared in
+			// OnSessionEstablished.
+			if cl.Net.Conn != nil {
+				_ = cl.Net.Conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			}
+		}
+	}
 	return true
 }
 

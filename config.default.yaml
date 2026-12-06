@@ -98,3 +98,18 @@ auth:
   # Off by default: set authValue when creating things, or turn this on for one
   # upgrade window only.
   allowPasswordBootstrap: false
+
+# Multi-node HA cluster coordination (disabled by default; single-node mode uses
+# the embedded comqtt broker directly).
+cluster:
+  enabled: false
+  # Unique node identifier in the cluster; defaults to nats.server.serverName or hostname.
+  nodeId: ""
+  # Replicas for TIO_PRESENCE and TIO_RETAINED NATS KV buckets (0 inherits nats.jetStream.replicas).
+  presenceReplicas: 0
+  # Timeout for cross-node kick / control request-reply RPCs.
+  kickTimeout: 2s
+  # TTL for cross-node Direct Method response routing entries.
+  methodRespTTL: 330s
+  # Broadcast non-thingId downlinks (e.g. custom rule-sink topics) across cluster nodes.
+  broadcastDownlink: true

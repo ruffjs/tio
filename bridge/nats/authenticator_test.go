@@ -28,7 +28,10 @@ func TestNatsAuthenticator_AppClientAuth(t *testing.T) {
 	defer nc.Close()
 
 	require.NoError(t, nc.Publish("tio.dev1.data", []byte("up")))
+	require.NoError(t, nc.Publish("$JS.FC.KV_TIO_PRESENCE.c1.n1", nil))
+	require.NoError(t, nc.Publish("$JS.ACK.KV_TIO_PRESENCE.c1.1.1.1.0", nil))
 	require.NoError(t, nc.Flush())
+	require.NoError(t, nc.LastError())
 }
 
 func TestNatsAuthenticator_SysClientAuth(t *testing.T) {

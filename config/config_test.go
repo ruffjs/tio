@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/require"
@@ -26,6 +27,10 @@ func TestLoadConfigDefaults(t *testing.T) {
 	require.Equal(t, "./data/nats", cfg.Nats.JetStream.StoreDir)
 	require.Equal(t, 1, cfg.Nats.JetStream.Replicas)
 	require.Equal(t, 80000, cfg.Nats.JetStream.DefaultMaxConsumers)
+	require.False(t, cfg.Cluster.Enabled)
+	require.Equal(t, 2*time.Second, cfg.Cluster.KickTimeout.Duration())
+	require.Equal(t, 330*time.Second, cfg.Cluster.MethodRespTTL.Duration())
+	require.True(t, cfg.Cluster.BroadcastDownlink)
 }
 
 func TestLoadConfigFile(t *testing.T) {
@@ -372,4 +377,44 @@ func TestValidateNatsConfigRejectsEmptyPasswords(t *testing.T) {
 	n3 := n
 	n3.SystemClient.Password = ""
 	require.Error(t, ValidateNatsConfig(n3, DBMySQL))
+}
+
+func TestValidateClusterConfig(t *testing.T) {
+	require.NoError(t, ValidateClusterConfig(ClusterConfig{Enabled: false}, NatsConfig{}))
+
+	natsOK := validSingleNatsConfig()
+	require.NoError(t, ValidateClusterConfig(ClusterConfig{
+		Enabled:          true,
+		NodeID:           "tio-node-a",
+		PresenceReplicas: 1,
+		KickTimeout:      Duration(2 * time.Second),
+		MethodRespTTL:    Duration(time.Minute),
+	}, natsOK))
+
+	err := ValidateClusterConfig(ClusterConfig{Enabled: true}, NatsConfig{Enabled: false})
+	require.ErrorContains(t, err, "nats.enabled")
+
+	noJS := natsOK
+	noJS.JetStream.Enabled = false
+	err = ValidateClusterConfig(ClusterConfig{Enabled: true}, noJS)
+	require.ErrorContains(t, err, "nats.jetStream.enabled")
+
+	err = ValidateClusterConfig(ClusterConfig{Enabled: true, NodeID: "bad.node"}, natsOK)
+	require.ErrorContains(t, err, "cluster.nodeId")
+
+	err = ValidateClusterConfig(ClusterConfig{Enabled: true, PresenceReplicas: 3}, natsOK)
+	require.ErrorContains(t, err, "presenceReplicas")
+
+	extNats := natsOK
+	extNats.Mode = "external"
+	// External multi-node cluster requires explicit cluster.nodeId so nodes do not
+	// silently inherit the default nats.server.serverName ("tio-node-1").
+	err = ValidateClusterConfig(ClusterConfig{Enabled: true, PresenceReplicas: 3}, extNats)
+	require.ErrorContains(t, err, "cluster.nodeId")
+
+	require.NoError(t, ValidateClusterConfig(ClusterConfig{
+		Enabled:          true,
+		NodeID:           "tio-ext-1",
+		PresenceReplicas: 3,
+	}, extNats))
 }

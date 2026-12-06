@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
+	"unicode"
 
 	"ruff.io/tio"
 
@@ -129,7 +132,34 @@ type Config struct {
 	} `json:"pprof"`
 	// Nats is decoded separately from config-nats.default.yaml and the main
 	// config's nats block; see loadNats.
-	Nats NatsConfig `json:"nats" mapstructure:"-"`
+	Nats    NatsConfig    `json:"nats" mapstructure:"-"`
+	Cluster ClusterConfig `json:"cluster" mapstructure:"cluster"`
+}
+
+type Duration time.Duration
+
+func (d Duration) Duration() time.Duration { return time.Duration(d) }
+
+func (d Duration) MarshalText() ([]byte, error) {
+	return []byte(time.Duration(d).String()), nil
+}
+
+func (d *Duration) UnmarshalText(text []byte) error {
+	v, err := time.ParseDuration(strings.TrimSpace(string(text)))
+	if err != nil {
+		return err
+	}
+	*d = Duration(v)
+	return nil
+}
+
+type ClusterConfig struct {
+	Enabled           bool     `json:"enabled" mapstructure:"enabled"`
+	NodeID            string   `json:"nodeId" mapstructure:"nodeId"`
+	PresenceReplicas  int      `json:"presenceReplicas" mapstructure:"presenceReplicas"`
+	KickTimeout       Duration `json:"kickTimeout" mapstructure:"kickTimeout"`
+	MethodRespTTL     Duration `json:"methodRespTTL" mapstructure:"methodRespTTL"`
+	BroadcastDownlink bool     `json:"broadcastDownlink" mapstructure:"broadcastDownlink"`
 }
 
 func ReadConfig() Config {
@@ -175,7 +205,7 @@ func loadConfig(main *viper.Viper) (Config, error) {
 		return Config{}, fmt.Errorf("merge main config: %w", err)
 	}
 	var cfg Config
-	if err := v.Unmarshal(&cfg); err != nil {
+	if err := v.Unmarshal(&cfg, natsDecodeHook); err != nil {
 		return Config{}, fmt.Errorf("decode main config: %w", err)
 	}
 
@@ -186,6 +216,9 @@ func loadConfig(main *viper.Viper) (Config, error) {
 		return Config{}, err
 	}
 	if err := validateMqttBrokerSuperUsers(cfg.Connector.MqttBroker.SuperUsers); err != nil {
+		return Config{}, err
+	}
+	if err := ValidateClusterConfig(cfg.Cluster, cfg.Nats); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
@@ -306,8 +339,9 @@ type NatsJetStreamConfig struct {
 	MaxAgeSeconds       int64  `json:"maxAgeSeconds" mapstructure:"maxAgeSeconds"`
 	MaxMsgs             int64  `json:"maxMsgs" mapstructure:"maxMsgs"`
 	MaxBytes            int64  `json:"maxBytes" mapstructure:"maxBytes"`
-	Replicas            int    `json:"replicas" mapstructure:"replicas"`
-	DefaultMaxConsumers int    `json:"defaultMaxConsumers" mapstructure:"defaultMaxConsumers"`
+	Replicas            int      `json:"replicas" mapstructure:"replicas"`
+	DefaultMaxConsumers int      `json:"defaultMaxConsumers" mapstructure:"defaultMaxConsumers"`
+	InitTimeout         Duration `json:"initTimeout,omitzero" mapstructure:"initTimeout"`
 }
 
 type NatsServerConfig struct {
@@ -407,6 +441,9 @@ func ValidateNatsConfig(cfg NatsConfig, dbType string) error {
 	if cfg.JetStream.DefaultMaxConsumers < -1 {
 		return fmt.Errorf("nats jetStream.defaultMaxConsumers must be -1, 0, or positive")
 	}
+	if cfg.JetStream.InitTimeout < 0 {
+		return fmt.Errorf("nats jetStream.initTimeout must be >= 0")
+	}
 
 	if !natsTLSEmpty(s.RouteTLS) {
 		if s.RouteTLS.CAFile == "" || s.RouteTLS.CertFile == "" || s.RouteTLS.KeyFile == "" {
@@ -465,6 +502,57 @@ func validateMqttBrokerSuperUsers(users []UserPassword) error {
 		}
 	}
 	return nil
+}
+
+func ValidateClusterConfig(cfg ClusterConfig, natsCfg NatsConfig) error {
+	if !cfg.Enabled {
+		return nil
+	}
+	if !natsCfg.Enabled {
+		return fmt.Errorf("cluster.enabled requires nats.enabled=true")
+	}
+	if !natsCfg.JetStream.Enabled {
+		return fmt.Errorf("cluster.enabled requires nats.jetStream.enabled=true")
+	}
+	explicitNodeID := strings.TrimSpace(cfg.NodeID)
+	if natsCfg.Mode == "external" {
+		if explicitNodeID == "" {
+			return fmt.Errorf("cluster.nodeId must be explicitly set when cluster.enabled=true and nats.mode=external")
+		}
+		if !validClusterNodeID(explicitNodeID) {
+			return fmt.Errorf("cluster.nodeId %q must be a single NATS subject token without '.', '*', '>', '/', or whitespace", explicitNodeID)
+		}
+	} else {
+		nodeID := cmp.Or(explicitNodeID, strings.TrimSpace(natsCfg.Server.ServerName))
+		if nodeID != "" && !validClusterNodeID(nodeID) {
+			return fmt.Errorf("cluster.nodeId %q must be a single NATS subject token without '.', '*', '>', '/', or whitespace", nodeID)
+		}
+	}
+	if cfg.PresenceReplicas < 0 {
+		return fmt.Errorf("cluster.presenceReplicas must be >= 0")
+	}
+	if cfg.PresenceReplicas > 1 && natsCfg.Mode != "external" && len(natsCfg.Server.Routes) == 0 {
+		return fmt.Errorf("cluster.presenceReplicas (%d) must be <= 1 for single-node embedded NATS", cfg.PresenceReplicas)
+	}
+	if cfg.KickTimeout < 0 {
+		return fmt.Errorf("cluster.kickTimeout must be >= 0")
+	}
+	if cfg.MethodRespTTL < 0 {
+		return fmt.Errorf("cluster.methodRespTTL must be >= 0")
+	}
+	return nil
+}
+
+func validClusterNodeID(id string) bool {
+	if id == "" || strings.ContainsAny(id, ".*>/") {
+		return false
+	}
+	for _, r := range id {
+		if unicode.IsSpace(r) {
+			return false
+		}
+	}
+	return true
 }
 
 var GlobalCtxCancel context.CancelFunc

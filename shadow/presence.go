@@ -22,6 +22,7 @@ const (
 type presenceBatcher struct {
 	repo      Repo
 	cache     Cache
+	onFlush   func(thingId string)
 	interval  time.Duration
 	batchSize int
 	ctx       context.Context
@@ -154,6 +155,9 @@ func (b *presenceBatcher) flush(final bool, parentCtx context.Context) {
 	}
 	for _, ci := range batch {
 		b.cache.Del(ci.ClientId)
+		if b.onFlush != nil {
+			b.onFlush(ci.ClientId)
+		}
 	}
 	if remaining >= b.batchSize {
 		b.signal()

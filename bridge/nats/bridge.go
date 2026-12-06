@@ -26,6 +26,7 @@ type JetStreamOptions struct {
 	MaxBytes      int64
 	Replicas      int
 	MaxAgeSeconds int64
+	InitTimeout   time.Duration
 }
 
 // QueueOptions bounds the in-memory reliable-egress queue and async inflight window.
@@ -53,6 +54,7 @@ const (
 	defaultQueueMaxBytes        = 64 << 20
 	defaultQueueMaxInflight     = 256
 	defaultShutdownDrainTimeout = 10 * time.Second
+	defaultJetStreamInitTimeout = 20 * time.Second
 )
 
 // Bridge is the optional outbound NATS bridge. It implements the
@@ -189,7 +191,7 @@ func (b *Bridge) Start(ctx context.Context) error {
 			return fmt.Errorf("jetstream context: %w", err)
 		}
 		b.js = js
-		if err := b.ensureStream(); err != nil {
+		if err := b.ensureStream(ctx); err != nil {
 			b.cleanup()
 			return err
 		}
@@ -256,7 +258,7 @@ func (b *Bridge) cleanup() {
 	}
 }
 
-func (b *Bridge) ensureStream() error {
+func (b *Bridge) ensureStream(ctx context.Context) error {
 	cfg := b.cfg.JetStream
 	if cfg.MaxBytes == 0 && cfg.MaxAgeSeconds == 0 && cfg.MaxMsgs == 0 {
 		slog.Warn("nats JetStream stream has no retention limit (maxBytes/maxAgeSeconds/maxMsgs all 0); configure limits in production to avoid filling maxStore",
@@ -275,17 +277,118 @@ func (b *Bridge) ensureStream() error {
 		sc.MaxAge = time.Duration(cfg.MaxAgeSeconds) * time.Second
 	}
 
-	_, err := b.js.AddStream(sc)
+	initTimeout := cfg.InitTimeout
+	if initTimeout <= 0 {
+		initTimeout = defaultJetStreamInitTimeout
+	}
+	initCtx, cancel := context.WithTimeout(ctx, initTimeout)
+	defer cancel()
+
+	start := time.Now()
+	backoff := 150 * time.Millisecond
+	var lastErr error
+	for attempt := 0; ; attempt++ {
+		if err := b.tryEnsureStream(initCtx, sc); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+
+		// Non-clustered single-replica local NATS does not need to wait for peers.
+		isClustered := b.cfg.Server.ClusterPort != 0 || len(b.cfg.Server.Routes) > 0 || sc.Replicas > 1 || b.cfg.Mode == "external"
+		if !isClustered {
+			return fmt.Errorf("ensure stream %s (replicas=%d): %w", streamName, max(sc.Replicas, 1), lastErr)
+		}
+
+		if attempt == 0 || attempt%10 == 0 {
+			slog.Warn("waiting for NATS JetStream cluster readiness to initialize stream",
+				"stream", streamName,
+				"replicas", max(sc.Replicas, 1),
+				"routes", b.connectedRoutes(),
+				"configuredRoutes", len(b.cfg.Server.Routes),
+				"elapsed", time.Since(start).Round(time.Millisecond),
+				"error", lastErr)
+		}
+
+		select {
+		case <-initCtx.Done():
+			return fmt.Errorf("ensure stream %s timed out (replicas=%d, routes=%d/%d, elapsed=%s): %w",
+				streamName, max(sc.Replicas, 1), b.connectedRoutes(), len(b.cfg.Server.Routes),
+				time.Since(start).Round(time.Millisecond), lastErr)
+		case <-time.After(backoff):
+			backoff = min(backoff*2, 500*time.Millisecond)
+		}
+	}
+}
+
+func (b *Bridge) connectedRoutes() int {
+	if b.srv == nil || b.srv.Server() == nil {
+		return 0
+	}
+	return b.srv.Server().NumRoutes()
+}
+
+func (b *Bridge) tryEnsureStream(parent context.Context, sc *nats.StreamConfig) error {
+	attemptCtx, cancel := context.WithTimeout(parent, 2*time.Second)
+	defer cancel()
+
+	if _, err := b.js.AccountInfo(nats.Context(attemptCtx)); err != nil {
+		return fmt.Errorf("jetstream account info: %w", err)
+	}
+	if info, err := b.js.StreamInfo(streamName, nats.Context(attemptCtx)); err == nil {
+		if streamConfigMatches(info.Config, *sc) {
+			return nil
+		}
+		if _, err := b.js.UpdateStream(sc, nats.Context(attemptCtx)); err != nil {
+			return fmt.Errorf("update stream %s: %w", streamName, err)
+		}
+		return nil
+	} else if !errors.Is(err, nats.ErrStreamNotFound) {
+		return fmt.Errorf("stream info %s: %w", streamName, err)
+	}
+
+	_, err := b.js.AddStream(sc, nats.Context(attemptCtx))
 	if err == nil {
 		return nil
 	}
-	if !errors.Is(err, nats.ErrStreamNameAlreadyInUse) {
-		return fmt.Errorf("add stream %s: %w", streamName, err)
+	if errors.Is(err, nats.ErrStreamNameAlreadyInUse) {
+		if info, infoErr := b.js.StreamInfo(streamName, nats.Context(attemptCtx)); infoErr == nil {
+			if streamConfigMatches(info.Config, *sc) {
+				return nil
+			}
+		}
+		if _, updErr := b.js.UpdateStream(sc, nats.Context(attemptCtx)); updErr != nil {
+			return fmt.Errorf("update stream %s: %w", streamName, updErr)
+		}
+		return nil
 	}
-	if _, err := b.js.UpdateStream(sc); err != nil {
-		return fmt.Errorf("update stream %s: %w", streamName, err)
+	return fmt.Errorf("add stream %s: %w", streamName, err)
+}
+
+func normalizeStreamLimit(v int64) int64 {
+	if v <= 0 {
+		return -1
 	}
-	return nil
+	return v
+}
+
+func streamConfigMatches(cur, want nats.StreamConfig) bool {
+	wantReplicas := max(want.Replicas, 1)
+	if cur.Replicas != wantReplicas ||
+		normalizeStreamLimit(cur.MaxMsgs) != normalizeStreamLimit(want.MaxMsgs) ||
+		normalizeStreamLimit(cur.MaxBytes) != normalizeStreamLimit(want.MaxBytes) ||
+		cur.MaxAge != want.MaxAge {
+		return false
+	}
+	if len(cur.Subjects) != len(want.Subjects) {
+		return false
+	}
+	for i := range want.Subjects {
+		if cur.Subjects[i] != want.Subjects[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // Shutdown drains the workers for up to shutdownDrainTimeout (10s by default),

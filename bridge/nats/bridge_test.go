@@ -299,3 +299,112 @@ func testBridgeConfig(t *testing.T) Config {
 		SystemClient: config.NatsClientConfig{User: "sys-user", Password: "sys-pass"},
 	}
 }
+
+func TestParseRoutes_InjectsClusterCredentials(t *testing.T) {
+	urls, err := parseRoutes([]string{
+		"nats://127.0.0.1:6222",
+		"nats://explicit:override@127.0.0.1:6223",
+	}, "$tio-route", "secret")
+	require.NoError(t, err)
+	require.Len(t, urls, 2)
+
+	require.NotNil(t, urls[0].User)
+	require.Equal(t, "$tio-route", urls[0].User.Username())
+	pw0, ok := urls[0].User.Password()
+	require.True(t, ok)
+	require.Equal(t, "secret", pw0)
+
+	require.NotNil(t, urls[1].User)
+	require.Equal(t, "explicit", urls[1].User.Username())
+	pw1, ok := urls[1].User.Password()
+	require.True(t, ok)
+	require.Equal(t, "override", pw1)
+}
+
+func TestStreamConfigMatchesAndEnsureStreamLimits(t *testing.T) {
+	const streamName = "TIO_MQTT"
+	base := nats.StreamConfig{
+		Name:     streamName,
+		Subjects: []string{"tio.>", "biz.>"},
+		Replicas: 1,
+		MaxMsgs:  -1,
+		MaxBytes: -1,
+		MaxAge:   0,
+	}
+
+	// Default unlimited config (0) matches server-normalized (-1).
+	require.True(t, streamConfigMatches(base, nats.StreamConfig{
+		Name:     streamName,
+		Subjects: []string{"tio.>", "biz.>"},
+		Replicas: 0,
+		MaxMsgs:  0,
+		MaxBytes: 0,
+		MaxAge:   0,
+	}))
+	// Explicit -1 also matches -1.
+	require.True(t, streamConfigMatches(base, base))
+	// Setting an actual limit or changing it must NOT match (triggers UpdateStream).
+	require.False(t, streamConfigMatches(base, nats.StreamConfig{
+		Name:     streamName,
+		Subjects: []string{"tio.>", "biz.>"},
+		Replicas: 1,
+		MaxMsgs:  500,
+		MaxBytes: 0,
+	}))
+	require.False(t, streamConfigMatches(nats.StreamConfig{
+		Name:     streamName,
+		Subjects: []string{"tio.>", "biz.>"},
+		Replicas: 1,
+		MaxMsgs:  500,
+		MaxBytes: -1,
+	}, nats.StreamConfig{
+		Name:     streamName,
+		Subjects: []string{"tio.>", "biz.>"},
+		Replicas: 1,
+		MaxMsgs:  0,
+		MaxBytes: 0,
+	}))
+
+	// End-to-end check against embedded JetStream.
+	cfg := testBridgeConfig(t)
+	cfg.JetStream = JetStreamOptions{
+		Enabled:  true,
+		StoreDir: t.TempDir(),
+	}
+	b, err := New(cfg, nil)
+	require.NoError(t, err)
+	require.NoError(t, b.Start(context.Background()))
+	defer b.Shutdown()
+
+	info1, err := b.js.StreamInfo(streamName)
+	require.NoError(t, err)
+	require.Equal(t, int64(-1), info1.Config.MaxMsgs)
+	require.Equal(t, int64(-1), info1.Config.MaxBytes)
+
+	// Re-running tryEnsureStream with identical default config must skip UpdateStream.
+	wantDefault := &nats.StreamConfig{
+		Name:     streamName,
+		Subjects: info1.Config.Subjects,
+		Storage:  nats.FileStorage,
+		Replicas: 1,
+	}
+	require.True(t, streamConfigMatches(info1.Config, *wantDefault))
+	require.NoError(t, b.tryEnsureStream(context.Background(), wantDefault))
+
+	// Real limit change must update the stream config.
+	wantLimited := &nats.StreamConfig{
+		Name:     streamName,
+		Subjects: info1.Config.Subjects,
+		Storage:  nats.FileStorage,
+		Replicas: 1,
+		MaxMsgs:  500,
+		MaxBytes: 1024 * 1024,
+	}
+	require.False(t, streamConfigMatches(info1.Config, *wantLimited))
+	require.NoError(t, b.tryEnsureStream(context.Background(), wantLimited))
+
+	info2, err := b.js.StreamInfo(streamName)
+	require.NoError(t, err)
+	require.Equal(t, int64(500), info2.Config.MaxMsgs)
+	require.Equal(t, int64(1024*1024), info2.Config.MaxBytes)
+}

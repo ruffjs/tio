@@ -120,6 +120,37 @@ type shadowSvc struct {
 
 	presenceOnce sync.Once
 	presence     atomic.Pointer[presenceBatcher]
+
+	cacheInvalidatorMu sync.RWMutex
+	cacheInvalidator   func(thingId string)
+}
+
+// SetCacheInvalidator registers a callback invoked after local shadow cache
+// mutations so peer cluster nodes can drop stale entries.
+func (s *shadowSvc) SetCacheInvalidator(fn func(thingId string)) {
+	s.cacheInvalidatorMu.Lock()
+	s.cacheInvalidator = fn
+	s.cacheInvalidatorMu.Unlock()
+}
+
+// InvalidateLocalCache deletes thingId from the local in-memory shadow cache
+// without broadcasting back to peers.
+func (s *shadowSvc) InvalidateLocalCache(thingId string) {
+	if thingId != "" {
+		s.cache.Del(thingId)
+	}
+}
+
+func (s *shadowSvc) notifyCacheInvalidated(thingId string) {
+	if thingId == "" {
+		return
+	}
+	s.cacheInvalidatorMu.RLock()
+	fn := s.cacheInvalidator
+	s.cacheInvalidatorMu.RUnlock()
+	if fn != nil {
+		fn(thingId)
+	}
 }
 
 func NewSvc(r Repo, a connector.ConnectChecker, cfg Config) Service {
@@ -145,7 +176,9 @@ func NewTestSvc(r Repo, a connector.ConnectChecker, cfg Config) Service {
 
 func (s *shadowSvc) Init(ctx context.Context) {
 	s.presenceOnce.Do(func() {
-		s.presence.Store(newPresenceBatcher(ctx, s.repo, s.cache, 0, 0))
+		b := newPresenceBatcher(ctx, s.repo, s.cache, 0, 0)
+		b.onFlush = s.notifyCacheInvalidated
+		s.presence.Store(b)
 	})
 	if err := s.doFirstSyncStatus(ctx); err != nil {
 		slog.Error("sync conn status on init", "error", err)
@@ -199,6 +232,7 @@ func (s *shadowSvc) HandleLocalPresence(ctx context.Context, ci connector.Client
 		slog.Error("update conn error", "clientId", ci.ClientId, "error", err)
 	} else {
 		s.cache.Del(ci.ClientId)
+		s.notifyCacheInvalidated(ci.ClientId)
 	}
 }
 
@@ -221,6 +255,9 @@ func (s *shadowSvc) ShutdownPresence(ctx context.Context) error {
 }
 
 func (s *shadowSvc) doFirstSyncStatus(ctx context.Context) error {
+	if checker, ok := s.connectorChecker.(interface{ SkipStartupDisconnectSync() bool }); ok && checker.SkipStartupDisconnectSync() {
+		return nil
+	}
 	now := time.Now()
 	clients, err := s.connectorChecker.AllClientInfo()
 	if err != nil {
@@ -398,6 +435,7 @@ func (s *shadowSvc) setState(
 		// Delete after the write: a reader must not repopulate the cache with
 		// the old row between the write and this invalidation.
 		s.cache.Del(thingId)
+		s.notifyCacheInvalidated(thingId)
 
 		typ := StateTypeReported
 		if isDesired {
@@ -596,6 +634,7 @@ func (s *shadowSvc) SetTag(ctx context.Context, thingId string, t TagsReq) error
 	// Cache the merged tags, not the patch: replacing them with the patch would
 	// drop tags the rules engine already reads from the cache.
 	s.cache.UpdateTags(thingId, mergedTags)
+	s.notifyCacheInvalidated(thingId)
 
 	return nil
 }
@@ -616,9 +655,11 @@ func (s *shadowSvc) NotifyCreated(thingId string, sd ShadowWithEnable) {
 }
 func (s *shadowSvc) NotifyDeleted(thingId string) {
 	s.cache.Del(thingId)
+	s.notifyCacheInvalidated(thingId)
 }
 func (s *shadowSvc) NotifyUpdate(thingId string, enable bool) {
 	s.cache.updateThing(thingId, enable)
+	s.notifyCacheInvalidated(thingId)
 }
 
 // ========= CacheService interface end =========

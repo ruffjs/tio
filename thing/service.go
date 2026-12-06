@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"regexp"
 	"slices"
+	"sync"
 	"time"
 
 	"ruff.io/tio/connector"
@@ -62,6 +63,44 @@ type thingSvc struct {
 	thingCache       *cache.Cache
 	boundThingsCache *cache.Cache
 	gatewayBindCache *cache.Cache
+
+	cacheInvalidatorMu sync.RWMutex
+	cacheInvalidator   func(thingId, gatewayThingId string)
+}
+
+// SetCacheInvalidator registers a callback invoked after local thing/binding
+// mutations so peer cluster nodes can drop stale caches.
+func (t *thingSvc) SetCacheInvalidator(fn func(thingId, gatewayThingId string)) {
+	t.cacheInvalidatorMu.Lock()
+	t.cacheInvalidator = fn
+	t.cacheInvalidatorMu.Unlock()
+}
+
+// InvalidateLocalCache removes thing and/or gateway binding entries from local
+// caches without re-broadcasting to peers.
+func (t *thingSvc) InvalidateLocalCache(thingId, gatewayThingId string) {
+	if thingId != "" {
+		invalidateDeviceProfile(thingId)
+		t.invalidateThingCache(thingId)
+		t.delBoundCache(thingId)
+		if ss, ok := t.shadowSvc.(interface{ InvalidateLocalCache(string) }); ok {
+			ss.InvalidateLocalCache(thingId)
+		}
+	}
+	if gatewayThingId == "*" {
+		t.flushGatewayBoundCache()
+	} else if gatewayThingId != "" {
+		t.invalidateGatewayBoundCache(gatewayThingId)
+	}
+}
+
+func (t *thingSvc) notifyCacheInvalidated(thingId, gatewayThingId string) {
+	t.cacheInvalidatorMu.RLock()
+	fn := t.cacheInvalidator
+	t.cacheInvalidatorMu.RUnlock()
+	if fn != nil {
+		fn(thingId, gatewayThingId)
+	}
 }
 
 var _ Service = (*thingSvc)(nil)
@@ -134,14 +173,25 @@ func (t *thingSvc) Create(ctx context.Context, th Thing, tags shadow.TagsValue, 
 		}
 		invalidateDeviceProfile(th.Id)
 		t.invalidateThingCache(th.Id)
+		var invGw string
 		if old != nil && old.GatewayThingId != "" {
 			t.delBoundCache(th.Id)
 			t.invalidateGatewayBoundCache(old.GatewayThingId)
+			invGw = old.GatewayThingId
 		}
 		if th.GatewayThingId != "" {
 			t.delBoundCache(th.Id)
 			t.invalidateGatewayBoundCache(th.GatewayThingId)
+			if invGw != "" && invGw != th.GatewayThingId {
+				invGw = "*"
+			} else {
+				invGw = th.GatewayThingId
+			}
 		}
+		if ss, ok := t.shadowSvc.(interface{ InvalidateLocalCache(string) }); ok {
+			ss.InvalidateLocalCache(th.Id)
+		}
+		t.notifyCacheInvalidated(th.Id, invGw)
 		if tags != nil {
 			if err := t.shadowSvc.SetTag(ctx, th.Id, shadow.TagsReq{Tags: tags}); err != nil {
 				return Thing{}, err
@@ -204,6 +254,12 @@ func (t *thingSvc) Update(ctx context.Context, id string, tu ThingPatch) error {
 	}
 	invalidateDeviceProfile(id)
 	t.invalidateThingCache(id)
+	if tu.Enabled != nil {
+		if ss, ok := t.shadowSvc.(interface{ InvalidateLocalCache(string) }); ok {
+			ss.InvalidateLocalCache(id)
+		}
+	}
+	t.notifyCacheInvalidated(id, "")
 	return nil
 }
 
@@ -216,13 +272,14 @@ func (t *thingSvc) Delete(ctx context.Context, id string) error {
 	t.invalidateThingCache(id)
 	t.delBoundCache(id)
 	t.flushGatewayBoundCache()
-	err = t.connector.Remove(id)
-	if err != nil {
-		slog.Error("Failed to close thing connector client", "id", id, "error", err)
+	t.notifyCacheInvalidated(id, "*")
+	removeErr := t.connector.Remove(id)
+	if removeErr != nil {
+		slog.Error("Failed to close thing connector client", "id", id, "error", removeErr)
 	}
 	// notify shadow service
 	t.shadowSvc.NotifyDeleted(id)
-	return nil
+	return removeErr
 }
 
 func (t *thingSvc) Query(ctx context.Context, pq PageQuery) (Page, error) {
@@ -298,6 +355,12 @@ func (t *thingSvc) BindToGateway(ctx context.Context, thingIds []string, gateway
 	for _, id := range thingIds {
 		t.delBoundCache(id)
 		t.invalidateThingCache(id)
+		t.notifyCacheInvalidated(id, gatewayThingId)
+	}
+	for _, th := range ths {
+		if th.GatewayThingId != "" && th.GatewayThingId != gatewayThingId {
+			t.notifyCacheInvalidated("", th.GatewayThingId)
+		}
 	}
 	return err
 }
@@ -332,6 +395,7 @@ func (t *thingSvc) UnbindFromGateway(ctx context.Context, thingIds []string, gat
 	for _, id := range ids {
 		t.delBoundCache(id)
 		t.invalidateThingCache(id)
+		t.notifyCacheInvalidated(id, gatewayThingId)
 	}
 	return err
 }
@@ -466,6 +530,7 @@ func (t *thingSvc) UpdateAuthValue(ctx context.Context, id string, authValue str
 		return err
 	}
 	t.invalidateThingCache(id)
+	t.notifyCacheInvalidated(id, "")
 	return nil
 }
 

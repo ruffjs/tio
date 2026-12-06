@@ -26,6 +26,7 @@ func FromConfig(cfg config.NatsConfig) Config {
 			MaxBytes:      cfg.JetStream.MaxBytes,
 			Replicas:      cfg.JetStream.Replicas,
 			MaxAgeSeconds: cfg.JetStream.MaxAgeSeconds,
+			InitTimeout:   cfg.JetStream.InitTimeout.Duration(),
 		},
 	}
 }

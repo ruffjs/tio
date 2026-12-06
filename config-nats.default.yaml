@@ -35,6 +35,8 @@ nats:
     # Default consumer limit per JetStream stream. 0 uses the NATS default,
     # -1 disables the default limit.
     defaultMaxConsumers: 80000
+    # Bounded timeout waiting for JetStream cluster quorum and stream init.
+    initTimeout: 20s
   # Limits apply to each in-memory egress queue. Core carries QoS 0 and presence.
   # When enabled, JetStream has a separate queue for QoS >= 1 uplinks. Otherwise,
   # these uplinks use Core too. Each queue drops its oldest messages at either limit.

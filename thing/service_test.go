@@ -647,3 +647,22 @@ func TestThingSvc_GetAndBoundThingIdsCache(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, idsGw2)
 }
+
+func TestThingSvc_DeletePropagatesConnectorRemoveError(t *testing.T) {
+	svc, _ := NewTestSvc()
+	id := "delete-remove-err-1"
+
+	_, err := svc.Create(ctxTest, thing.Thing{Id: id, Enabled: true}, nil, false)
+	require.NoError(t, err)
+
+	wantErr := errors.New("kick unconfirmed while session still online")
+	connector.On("Close", id).Return(nil).Twice()
+	connector.On("Remove", id).Return(wantErr).Once()
+	err = svc.Delete(ctxTest, id)
+	require.ErrorIs(t, err, wantErr)
+
+	// Retry once control channel recovers: repo delete is idempotent and Remove succeeds.
+	connector.On("Remove", id).Return(nil).Once()
+	require.NoError(t, svc.Delete(ctxTest, id))
+	connector.AssertExpectations(t)
+}

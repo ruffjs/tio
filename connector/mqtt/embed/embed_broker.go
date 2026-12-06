@@ -3,6 +3,7 @@ package embed
 // embedded comqtt broker adapter
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -51,9 +52,24 @@ type Broker struct {
 	// liveByClient/liveByUser index live sessions by authenticated principal.
 	// It keeps IsConnected/ClientInfo O(1) and AllClientInfo O(n) instead of
 	// scanning every broker client per lookup.
-	liveMu       sync.Mutex
-	liveByClient map[string]string
-	liveByUser   map[string]map[string]struct{}
+	liveMu             sync.Mutex
+	sessionSeq         atomic.Uint64
+	pendingCandidates  map[*mqtt.Client]SessionInfo
+	pendingByConn      map[net.Conn]SessionInfo
+	liveSessions       map[uint64]*mqtt.Client
+	sessionSeqByClient map[*mqtt.Client]uint64
+	liveClientSeq      map[string]uint64
+	liveByClient       map[string]string
+	liveByUser         map[string]map[string]struct{}
+
+	coordinator         SessionCoordinator
+	retainedInterceptor RetainedInterceptor
+	postPreConnectHook  func(SessionInfo)
+
+	admissionMu       sync.Mutex
+	admissionLocks    map[string]*clientAdmissionEntry
+	admissionByClient map[*mqtt.Client]string
+	admissionByConn   map[net.Conn]*mqtt.Client
 
 	clientsSnapMu  sync.Mutex
 	clientsSnapAt  time.Time
@@ -83,6 +99,122 @@ func (b *Broker) ConfigureAuth(authzFn AuthzFn, aclFn AclFn) error {
 	return nil
 }
 
+// SetSessionCoordinator registers a cluster coordinator to arbitrate session
+// ownership before presence is emitted. Passing nil restores single-node mode.
+func (b *Broker) SetSessionCoordinator(c SessionCoordinator) {
+	b.subMu.Lock()
+	b.coordinator = c
+	b.subMu.Unlock()
+}
+
+func (b *Broker) sessionCoordinator() SessionCoordinator {
+	b.subMu.RLock()
+	defer b.subMu.RUnlock()
+	return b.coordinator
+}
+
+// SetRetainedInterceptor registers a synchronous interceptor for non-inline
+// retained MQTT publishes. Passing nil restores single-node local retain.
+func (b *Broker) SetRetainedInterceptor(fn RetainedInterceptor) {
+	b.subMu.Lock()
+	b.retainedInterceptor = fn
+	b.subMu.Unlock()
+}
+
+func (b *Broker) getRetainedInterceptor() RetainedInterceptor {
+	b.subMu.RLock()
+	defer b.subMu.RUnlock()
+	return b.retainedInterceptor
+}
+
+// SetPostPreConnectHookForTest installs an optional hook invoked immediately
+// after SessionCoordinator.OnPreConnect returns true and before comqtt enters
+// inheritClientSession.
+func (b *Broker) SetPostPreConnectHookForTest(fn func(SessionInfo)) {
+	b.subMu.Lock()
+	b.postPreConnectHook = fn
+	b.subMu.Unlock()
+}
+
+func (b *Broker) getPostPreConnectHook() func(SessionInfo) {
+	b.subMu.RLock()
+	defer b.subMu.RUnlock()
+	return b.postPreConnectHook
+}
+
+type clientAdmissionEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+func (b *Broker) acquireClientAdmission(cl *mqtt.Client) {
+	if cl == nil {
+		return
+	}
+	b.admissionMu.Lock()
+	if b.admissionLocks == nil {
+		b.admissionLocks = make(map[string]*clientAdmissionEntry)
+		b.admissionByClient = make(map[*mqtt.Client]string)
+		b.admissionByConn = make(map[net.Conn]*mqtt.Client)
+	}
+	entry := b.admissionLocks[cl.ID]
+	if entry == nil {
+		entry = &clientAdmissionEntry{}
+		b.admissionLocks[cl.ID] = entry
+	}
+	entry.refs++
+	b.admissionMu.Unlock()
+
+	entry.mu.Lock()
+
+	b.admissionMu.Lock()
+	b.admissionByClient[cl] = cl.ID
+	if cl.Net.Conn != nil {
+		b.admissionByConn[cl.Net.Conn] = cl
+	}
+	b.admissionMu.Unlock()
+}
+
+func (b *Broker) releaseClientAdmission(cl *mqtt.Client) {
+	if cl == nil {
+		return
+	}
+	b.admissionMu.Lock()
+	clientID, ok := b.admissionByClient[cl]
+	if !ok {
+		b.admissionMu.Unlock()
+		return
+	}
+	delete(b.admissionByClient, cl)
+	if cl.Net.Conn != nil && b.admissionByConn[cl.Net.Conn] == cl {
+		delete(b.admissionByConn, cl.Net.Conn)
+	}
+	entry := b.admissionLocks[clientID]
+	if entry != nil {
+		entry.refs--
+		if entry.refs <= 0 {
+			delete(b.admissionLocks, clientID)
+		}
+	}
+	b.admissionMu.Unlock()
+
+	if entry != nil {
+		entry.mu.Unlock()
+	}
+}
+
+func (b *Broker) releaseClientAdmissionByConn(conn net.Conn) {
+	if conn == nil {
+		return
+	}
+	b.admissionMu.Lock()
+	cl := b.admissionByConn[conn]
+	b.admissionMu.Unlock()
+	if cl != nil {
+		b.releaseClientAdmission(cl)
+	}
+}
+
 // Prepare restores the broker state so inline subscriptions can replay retained
 // messages before Start opens the network listeners.
 func (b *Broker) Prepare(_ context.Context) error {
@@ -109,7 +241,7 @@ func (b *Broker) Prepare(_ context.Context) error {
 	b.conns = make(map[net.Conn]struct{})
 	b.subMu.Unlock()
 
-	if err := svr.AddHook(&authHook{authzFn: b.authzFn, aclFn: b.aclFn}, nil); err != nil {
+	if err := svr.AddHook(&authHook{b: b, authzFn: b.authzFn, aclFn: b.aclFn}, nil); err != nil {
 		_ = b.Shutdown()
 		return fmt.Errorf("add auth hook: %w", err)
 	}
@@ -157,6 +289,12 @@ func (b *Broker) Start(ctx context.Context) error {
 		b.subMu.Unlock()
 
 		defer func() {
+			b.releaseClientAdmissionByConn(conn)
+			if aborted, ok := b.consumeAbortedCandidate(conn); ok {
+				if coord := b.sessionCoordinator(); coord != nil {
+					coord.OnCandidateAborted(aborted)
+				}
+			}
 			b.subMu.Lock()
 			delete(b.conns, conn)
 			b.subMu.Unlock()
@@ -302,12 +440,142 @@ func (b *Broker) PublishReliable(topic string, payload []byte) error {
 	return svr.Publish(topic, payload, false, 1)
 }
 
+func (m RetainedMeta) toPacketProperties(now int64) packets.Properties {
+	props := packets.Properties{
+		PayloadFormatFlag: m.PayloadFormatFlag,
+		PayloadFormat:     m.PayloadFormat,
+		ContentType:       m.ContentType,
+		ResponseTopic:     m.ResponseTopic,
+	}
+	if len(m.CorrelationData) > 0 {
+		props.CorrelationData = bytes.Clone(m.CorrelationData)
+	}
+	if len(m.UserProperties) > 0 {
+		props.User = make([]packets.UserProperty, len(m.UserProperties))
+		for i, u := range m.UserProperties {
+			props.User[i] = packets.UserProperty{Key: u.Key, Val: u.Val}
+		}
+	}
+	if m.ExpiresAtUnix > now {
+		props.MessageExpiryInterval = uint32(m.ExpiresAtUnix - now)
+	}
+	return props
+}
+
+func (m RetainedMeta) hasMQTT5Metadata() bool {
+	return m.PayloadFormatFlag ||
+		m.ContentType != "" ||
+		m.ResponseTopic != "" ||
+		len(m.CorrelationData) > 0 ||
+		len(m.UserProperties) > 0 ||
+		m.ExpiresAtUnix > 0
+}
+
 func (b *Broker) PublishRetained(topic string, payload []byte) error {
+	return b.PublishRetainedWithQoS(topic, payload, 1)
+}
+
+// PublishRetainedWithQoS publishes a retained message locally with an explicit
+// MQTT QoS level (0, 1, or 2), updating both the retained index and storage
+// hooks and delivering once to current subscribers.
+func (b *Broker) PublishRetainedWithQoS(topic string, payload []byte, qos byte) error {
 	svr := b.server()
 	if svr == nil {
 		return errors.New("broker not started")
 	}
-	return svr.Publish(topic, payload, true, 1)
+	return svr.Publish(topic, payload, true, qos)
+}
+
+// PublishRetainedWithMeta stores a retained packet with full transferable
+// MQTT 5 metadata/expiry in the local index and dispatches a live publish once
+// to current subscribers with remaining MessageExpiryInterval, MQTT 5 RAP, and
+// subscriber QoS capping. Expired messages are deleted instead of stored/sent.
+func (b *Broker) PublishRetainedWithMeta(topic string, payload []byte, meta RetainedMeta) error {
+	svr := b.server()
+	if svr == nil {
+		return errors.New("broker not started")
+	}
+	if !meta.hasMQTT5Metadata() && b.getRetainedInterceptor() == nil {
+		return svr.Publish(topic, payload, true, meta.Qos)
+	}
+	now := time.Now().Unix()
+	if meta.ExpiresAtUnix > 0 && meta.ExpiresAtUnix <= now {
+		return b.SetLocalRetainedOnlyWithMeta(topic, nil, RetainedMeta{})
+	}
+	created := meta.CreatedUnix
+	if created <= 0 {
+		created = now
+	}
+	props := meta.toPacketProperties(now)
+	retainPk := packets.Packet{
+		FixedHeader: packets.FixedHeader{
+			Type:   packets.Publish,
+			Qos:    meta.Qos,
+			Retain: true,
+		},
+		TopicName:  topic,
+		Payload:    bytes.Clone(payload),
+		Properties: props,
+		Created:    created,
+		Expiry:     meta.ExpiresAtUnix,
+	}
+	svr.Topics.RetainMessage(retainPk.Copy(false))
+	atomic.StoreInt64(&svr.Info.Retained, int64(svr.Topics.Retained.Len()))
+
+	// Dispatch live publish to current subscribers.
+	// Set Created=now so comqtt's PublishToSubscribers (which computes
+	// pk.Expiry = pk.Created + pk.Properties.MessageExpiryInterval) lands on
+	// the exact absolute ExpiresAtUnix without double-subtracting elapsed time.
+	livePk := retainPk
+	livePk.Created = now
+	svr.PublishToSubscribers(livePk, true)
+	return nil
+}
+
+// SetLocalRetainedOnly updates or deletes the local comqtt retained index
+// (default QoS 1) without re-publishing a live message to existing subscribers.
+func (b *Broker) SetLocalRetainedOnly(topic string, payload []byte) error {
+	return b.SetLocalRetainedOnlyWithMeta(topic, payload, RetainedMeta{Qos: 1})
+}
+
+// SetLocalRetainedOnlyWithQoS updates or deletes the local comqtt retained
+// index with an explicit MQTT QoS level without re-publishing a live message.
+func (b *Broker) SetLocalRetainedOnlyWithQoS(topic string, payload []byte, qos byte) error {
+	return b.SetLocalRetainedOnlyWithMeta(topic, payload, RetainedMeta{Qos: qos})
+}
+
+// SetLocalRetainedOnlyWithMeta updates or deletes the local comqtt retained
+// index preserving transferable MQTT 5 properties and absolute expiry without
+// re-publishing a live message. Expired messages delete any stale entry.
+func (b *Broker) SetLocalRetainedOnlyWithMeta(topic string, payload []byte, meta RetainedMeta) error {
+	svr := b.server()
+	if svr == nil {
+		return errors.New("broker not started")
+	}
+	now := time.Now().Unix()
+	if len(payload) > 0 && meta.ExpiresAtUnix > 0 && meta.ExpiresAtUnix <= now {
+		payload = nil
+		meta = RetainedMeta{}
+	}
+	created := meta.CreatedUnix
+	if created <= 0 {
+		created = now
+	}
+	pk := packets.Packet{
+		FixedHeader: packets.FixedHeader{
+			Type:   packets.Publish,
+			Qos:    meta.Qos,
+			Retain: true,
+		},
+		TopicName:  topic,
+		Payload:    bytes.Clone(payload),
+		Properties: meta.toPacketProperties(now),
+		Created:    created,
+		Expiry:     meta.ExpiresAtUnix,
+	}
+	svr.Topics.RetainMessage(pk)
+	atomic.StoreInt64(&svr.Info.Retained, int64(svr.Topics.Retained.Len()))
+	return nil
 }
 
 type msg struct {
@@ -390,6 +658,148 @@ func (b *Broker) anyTrackedClient(thingId string) bool {
 	b.liveMu.Lock()
 	defer b.liveMu.Unlock()
 	return len(b.liveByUser[thingId]) > 0
+}
+
+func (b *Broker) registerCandidate(cl *mqtt.Client, username string) SessionInfo {
+	info := SessionInfo{
+		Seq:        b.sessionSeq.Add(1),
+		ClientID:   cl.ID,
+		Username:   username,
+		RemoteAddr: cl.Net.Remote,
+		EventTime:  time.Now(),
+	}
+	b.liveMu.Lock()
+	if b.pendingCandidates == nil {
+		b.pendingCandidates = make(map[*mqtt.Client]SessionInfo)
+		b.pendingByConn = make(map[net.Conn]SessionInfo)
+	}
+	b.pendingCandidates[cl] = info
+	if cl.Net.Conn != nil {
+		b.pendingByConn[cl.Net.Conn] = info
+	}
+	b.liveMu.Unlock()
+	return info
+}
+
+func (b *Broker) cancelCandidate(cl *mqtt.Client) {
+	b.liveMu.Lock()
+	delete(b.pendingCandidates, cl)
+	if cl.Net.Conn != nil {
+		delete(b.pendingByConn, cl.Net.Conn)
+	}
+	b.liveMu.Unlock()
+}
+
+func (b *Broker) consumeAbortedCandidate(conn net.Conn) (SessionInfo, bool) {
+	if conn == nil {
+		return SessionInfo{}, false
+	}
+	b.liveMu.Lock()
+	defer b.liveMu.Unlock()
+	info, ok := b.pendingByConn[conn]
+	if !ok {
+		return SessionInfo{}, false
+	}
+	delete(b.pendingByConn, conn)
+	for cl, cInfo := range b.pendingCandidates {
+		if cInfo.Seq == info.Seq {
+			delete(b.pendingCandidates, cl)
+			break
+		}
+	}
+	return info, true
+}
+
+func (b *Broker) registerLiveSession(cl *mqtt.Client, username string) SessionInfo {
+	b.liveMu.Lock()
+	defer b.liveMu.Unlock()
+	info, hasCand := b.pendingCandidates[cl]
+	if hasCand {
+		delete(b.pendingCandidates, cl)
+		if cl.Net.Conn != nil {
+			delete(b.pendingByConn, cl.Net.Conn)
+		}
+		info.EventTime = time.Now()
+	} else {
+		info = SessionInfo{
+			Seq:        b.sessionSeq.Add(1),
+			ClientID:   cl.ID,
+			Username:   username,
+			RemoteAddr: cl.Net.Remote,
+			EventTime:  time.Now(),
+		}
+	}
+	seq := info.Seq
+	if b.liveByClient == nil {
+		b.liveByClient = make(map[string]string)
+		b.liveByUser = make(map[string]map[string]struct{})
+	}
+	if b.liveSessions == nil {
+		b.liveSessions = make(map[uint64]*mqtt.Client)
+		b.sessionSeqByClient = make(map[*mqtt.Client]uint64)
+		b.liveClientSeq = make(map[string]uint64)
+	}
+	b.liveSessions[seq] = cl
+	b.sessionSeqByClient[cl] = seq
+	b.liveClientSeq[cl.ID] = seq
+	if old, ok := b.liveByClient[cl.ID]; ok && old != username {
+		b.removeLiveLocked(cl.ID, old)
+	}
+	b.liveByClient[cl.ID] = username
+	if b.liveByUser[username] == nil {
+		b.liveByUser[username] = make(map[string]struct{})
+	}
+	b.liveByUser[username][cl.ID] = struct{}{}
+	return info
+}
+
+func (b *Broker) unregisterLiveSession(cl *mqtt.Client) uint64 {
+	b.liveMu.Lock()
+	defer b.liveMu.Unlock()
+	seq, ok := b.sessionSeqByClient[cl]
+	if ok {
+		delete(b.sessionSeqByClient, cl)
+		delete(b.liveSessions, seq)
+	}
+	if curSeq, exists := b.liveClientSeq[cl.ID]; !exists || curSeq == seq {
+		delete(b.liveClientSeq, cl.ID)
+		if username, ok := b.liveByClient[cl.ID]; ok {
+			b.removeLiveLocked(cl.ID, username)
+		}
+	}
+	return seq
+}
+
+// HasLiveSession reports whether the exact physical session seq is still open.
+func (b *Broker) HasLiveSession(seq uint64) bool {
+	if seq == 0 {
+		return false
+	}
+	b.liveMu.Lock()
+	cl := b.liveSessions[seq]
+	b.liveMu.Unlock()
+	return cl != nil && !cl.Closed()
+}
+
+// CloseSessionWithTakeover stops the exact physical session seq with
+// packets.ErrSessionTakenOver so it will not emit a disconnect event.
+func (b *Broker) CloseSessionWithTakeover(seq uint64) bool {
+	return b.CloseSession(seq, packets.ErrSessionTakenOver)
+}
+
+// CloseSession stops the exact physical session seq with the given cause.
+func (b *Broker) CloseSession(seq uint64, reason error) bool {
+	if seq == 0 {
+		return false
+	}
+	b.liveMu.Lock()
+	cl := b.liveSessions[seq]
+	b.liveMu.Unlock()
+	if cl == nil || cl.Closed() {
+		return false
+	}
+	cl.Stop(reason)
+	return true
 }
 
 func (b *Broker) markLive(clientID, username string) {
@@ -560,14 +970,32 @@ func (b *Broker) OnLocalPresence(h connector.PresenceHandler) {
 	b.presenceHandlers = append(b.presenceHandlers, h)
 }
 
+// EmitPresence publishes a presence update (MQTT retained snapshot + event,
+// local presence handlers, and NATS bridge).
+func (b *Broker) EmitPresence(ci connector.ClientInfo) (string, []byte, bool) {
+	return b.publishPresence(ci, true)
+}
+
+// EmitPresenceEventOnly publishes the presence event stream, local presence
+// handlers (DB), and NATS bridge WITHOUT publishing retained locally; cluster
+// mode uses this so TIO_RETAINED watcher applies retained presence serially by
+// KV revision.
+func (b *Broker) EmitPresenceEventOnly(ci connector.ClientInfo) (string, []byte, bool) {
+	return b.publishPresence(ci, false)
+}
+
 // publishPresence records the client's presence in the local cache and emits
 // the presence event to MQTT, local handlers and (if enabled) the bridge.
-func (b *Broker) publishPresence(ci connector.ClientInfo) {
+func (b *Broker) publishPresence(ci connector.ClientInfo, publishRetained bool) (string, []byte, bool) {
 	if !isPublishPresent(ci.Username) {
-		return
+		return "", nil, false
 	}
-	ci.PresenceEpoch = b.presenceEpoch
-	ci.PresenceRevision = b.presenceRevision.Add(1)
+	if ci.PresenceEpoch == 0 {
+		ci.PresenceEpoch = b.presenceEpoch
+	}
+	if ci.PresenceRevision == 0 {
+		ci.PresenceRevision = b.presenceRevision.Add(1)
+	}
 	b.clients.Store(ci.Username, ci)
 
 	evt := connector.PresenceEvent{
@@ -595,13 +1023,16 @@ func (b *Broker) publishPresence(ci connector.ClientInfo) {
 		payload, err = b.codec.Marshal(evt)
 		if err != nil {
 			slog.Error("marshal presence event", "thingId", ci.Username, "error", err)
-			return
+			return "", nil, false
 		}
 	}
 
+	retainedTopic := connector.TopicPresence(ci.Username)
 	if svr := b.server(); svr != nil {
-		if err := svr.Publish(connector.TopicPresence(ci.Username), payload, true, 1); err != nil {
-			slog.Error("publish retained presence", "thingId", ci.Username, "error", err)
+		if publishRetained {
+			if err := svr.Publish(retainedTopic, payload, true, 1); err != nil {
+				slog.Error("publish retained presence", "thingId", ci.Username, "error", err)
+			}
 		}
 		if err := svr.Publish(connector.TopicPresenceEvent(ci.Username), payload, false, 1); err != nil {
 			slog.Error("publish presence event", "thingId", ci.Username, "error", err)
@@ -622,6 +1053,7 @@ func (b *Broker) publishPresence(ci connector.ClientInfo) {
 	if b.bridge != nil {
 		b.bridge.ForwardPresence(evt, payload)
 	}
+	return retainedTopic, payload, true
 }
 
 func (b *Broker) StatsInfo() *system.Info {
