@@ -165,7 +165,15 @@ sequenceDiagram
 3. **跨节点 Retained 消息（`PublishRetained`）与 Presence 通道分离**：
    - 避开 `comqtt` 文档指出的“不能多进程共享 Redis `keyPrefix`”限制：将需要跨节点生效的业务/规则 Retained 消息（通过 `PublishRetained` 或客户端 `RETAIN=1` 写入）同步写入 NATS KV Bucket **`TIO_RETAINED`**（Key 为 base64url(topic)，Value 包含 payload、原 QoS、可传递 MQTT 5 属性及绝对过期时间；空 payload 删除）。
    - 各节点通过 `WatchAll()` 将 `TIO_RETAINED` 增量同步到本机 `comqtt` 内存 Retained 索引中，设备重连到任意节点均可毫秒级从本机内存读取最新业务 Retained 消息。
-   - **Presence 不再写入 `TIO_RETAINED`**：集群模式下彻底关闭旧 MQTT retained presence（`$iothub/things/{id}/presence`），北向在线快照统一走 HTTP API / NATS KV `TIO_PRESENCE`，北向事件流统一走 NATS `tio.{id}.presence`（`TIO_MQTT` Stream）；如需本机服务端/Rule Engine 通过 MQTT 订阅事件，可显式配置 `connector.mqttBroker.presenceTopics: event`，仅在本机发射非 retained `tio/{id}/presence`（仅 `superUsers` 可订阅）。从 Phase 2 切换时的 `TIO_RETAINED` 停机清空与单机本地持久化存量清理步骤见 [Phase 3 设计方案 §2.5](./superpowers/specs/2026-12-06-ha-phase3-lease-presence-design.md#25-从-phase-2-切换与本地存量清理)。
+   - **Presence 不再写入 `TIO_RETAINED`**：集群模式下彻底关闭旧 MQTT retained presence（`$iothub/things/{id}/presence`），北向在线快照统一走 HTTP API / NATS KV `TIO_PRESENCE`，北向事件流统一走 NATS `tio.{id}.presence`（`TIO_MQTT` Stream）；如需本机服务端/Rule Engine 通过 MQTT 订阅事件，可显式配置 `connector.mqttBroker.presenceTopics: event`，仅在本机发射非 retained `tio/{id}/presence`（仅 `superUsers` 可订阅）。升级时按下述步骤清空旧快照。
+
+从 Phase 2 切换时安排停机窗口，确认 `TIO_RETAINED` 中没有需要保留的业务消息。
+
+1. 外置 NATS 先停止所有 Phase 2 节点，再用 JetStream 管理接口删除 `TIO_RETAINED` bucket。
+2. 内嵌 NATS 先关闭写入入口并排空 MQTT 会话，待离线提交完成后，保留 JetStream quorum，通过管理接口清空 `KV_TIO_RETAINED` stream。确认已清空再停止所有 Phase 2 节点。
+3. 启动新版本，由应用确保空 bucket 就绪。开放接入前确认旧 presence 不回放，验证新增业务 retained 能跨节点回放。保留其他 JetStream 资源和存储目录。
+
+单机使用 Badger 或 Redis 持久化时，关闭旧 presence 发布后可用 MQTT superuser 订阅 `$iothub/things/+/presence` 收集旧快照，向对应 topic 发送空 payload 的 retained PUBLISH。重启后确认这些快照没有回放，并验证仍需保留的业务 retained。
 
 ---
 

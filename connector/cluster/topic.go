@@ -16,8 +16,14 @@ import (
 const (
 	BucketPresence     = "TIO_PRESENCE"
 	BucketRetained     = "TIO_RETAINED"
+	BucketNodes        = "TIO_NODES"
+	BucketLocks        = "TIO_LOCKS"
+	LockKeyReconciler  = "reconciler"
+	ConsumerNodeLost   = "tio_node_lost_delivery"
 	StreamPresenceSeq  = "TIO_PRESENCE_SEQ"
 	SubjectPresenceSeq = "$tio.internal.presence.seq"
+
+	DisconnectReasonNodeLost = "node-lost"
 
 	SubjectClusterBroadcastDown   = "$tio.cluster.broadcast.down"
 	SubjectClusterCacheInvalidate = "$tio.cluster.cache.invalidate"

@@ -22,9 +22,13 @@ import (
 )
 
 const (
-	defaultKickTimeout   = 2 * time.Second
-	defaultMethodRespTTL = 330 * time.Second
-	defaultInitTimeout   = 20 * time.Second
+	defaultKickTimeout       = 2 * time.Second
+	defaultMethodRespTTL     = 330 * time.Second
+	defaultInitTimeout       = 20 * time.Second
+	defaultHeartbeatInterval = 2 * time.Second
+	defaultLeaseTTL          = 8 * time.Second
+	defaultReconcileInterval = 1 * time.Second
+	defaultReconcileWorkers  = 32
 )
 
 // ErrResourceConfigMismatch indicates an existing JetStream stream or KV bucket
@@ -48,6 +52,10 @@ type Options struct {
 	BroadcastDownlink bool
 	KVOpTimeout       time.Duration
 	InitTimeout       time.Duration
+	HeartbeatInterval time.Duration
+	LeaseTTL          time.Duration
+	ReconcileInterval time.Duration
+	ReconcileWorkers  int
 }
 
 type downlinkEnvelope struct {
@@ -106,32 +114,71 @@ type CacheInvalidateHandler func(scope, thingID, gatewayThingID string)
 // GatewayLookup resolves an optional parent gateway thingId for a sub-device.
 type GatewayLookup func(thingID string) string
 
+// SyncPresenceWriter synchronously commits a batch of presence updates to the
+// backing database guarded by (PresenceEpoch, PresenceRevision).
+type SyncPresenceWriter func(ctx context.Context, cis []connector.ClientInfo) error
+
 // Connector wraps a single-node *embed.Broker with NATS-backed cluster
-// coordination (TIO_PRESENCE, TIO_RETAINED, Core NATS unicast downlink,
-// takeover, kick, direct method response routing, and cache invalidation).
+// coordination (TIO_PRESENCE, TIO_RETAINED, TIO_NODES, TIO_LOCKS, Core NATS
+// unicast downlink, takeover, kick, direct method response routing, and cache
+// invalidation).
 type Connector struct {
 	local *embed.Broker
 	nats  NATSProvider
 	opt   Options
 
 	nodeID     string
-	instanceID string
+	instanceID string // stable per-process ID for retained origin dedup
 
-	nc *nats.Conn
-	js nats.JetStreamContext
+	nc    *nats.Conn
+	js    nats.JetStreamContext
+	jsAPI jetstream.JetStream
 
-	kvMu       sync.RWMutex
-	presenceKV nats.KeyValue
-	retainedKV nats.KeyValue
+	kvMu        sync.RWMutex
+	presenceKV  nats.KeyValue
+	presenceCAS func(context.Context, string, []byte, uint64) (uint64, error)
+	retainedKV  nats.KeyValue
+	nodesKV     jetstream.KeyValue
+	locksKV     jetstream.KeyValue
+
+	// Node lease & self-fencing state.
+	leaseMu         sync.Mutex
+	leaseGen        uint64
+	leaseInstanceID string
+	leaseRev        uint64
+	leaseActive     bool
+	leaseDeadline   time.Time
+	leaseStartedAt  int64
+	leaseCtx        context.Context
+	leaseCancel     context.CancelFunc
+	fencingDone     chan struct{}
+	leaseWakeCh     chan struct{}
+
+	// Reconciler leader election & scan state.
+	reconcileMu       sync.Mutex
+	leaderHeld        bool
+	leaderRev         uint64
+	leaderDeadline    time.Time
+	leaderLeaseGen    uint64
+	leaderCancel      context.CancelFunc
+	reconcileFullScan atomic.Bool
+	reconcileStopOnce sync.Once
+	reconcileStopCh   chan struct{}
+	reconcileWG       sync.WaitGroup
+
+	// Synchronous DB writer for durable node-lost delivery.
+	syncPresenceMu     sync.RWMutex
+	syncPresenceWriter SyncPresenceWriter
 
 	lastEpoch atomic.Int64
 
 	// Per-thing local session & ownership state.
 	things sync.Map // thingID -> *thingState
 
-	// Local memory cache of TIO_PRESENCE.
-	routeMu sync.RWMutex
-	routes  map[string]RouteEntry
+	// Local memory cache of TIO_PRESENCE (effective routes + raw active/pending entries).
+	routeMu     sync.RWMutex
+	routes      map[string]RouteEntry
+	rawPresence map[string]RouteEntry
 
 	// Local retained tracking: watcher is the sole serial applier to local comqtt.
 	retainedMu           sync.Mutex
@@ -156,15 +203,20 @@ type Connector struct {
 	subs   []*nats.Subscription
 
 	// Test hooks exposed only via export_test.go.
-	dropTakeoverSend   atomic.Bool
-	dropKickRPC        atomic.Bool
-	postPreConnectHook atomic.Pointer[func(embed.SessionInfo)]
+	dropTakeoverSend    atomic.Bool
+	dropKickRPC         atomic.Bool
+	postPreConnectHook  atomic.Pointer[func(embed.SessionInfo)]
+	nodeLostPublishHook atomic.Pointer[func(thingID string, rev uint64) error]
+	reconcileBeforeHook atomic.Pointer[func(thingID string)]
+	pauseLeaseRenew     atomic.Bool
+	pauseLeaderRenew    atomic.Bool
 
-	started  atomic.Bool
-	stopping atomic.Bool
-	stopOnce sync.Once
-	stopCh   chan struct{}
-	bgWG     sync.WaitGroup
+	started      atomic.Bool
+	shuttingDown atomic.Bool
+	stopping     atomic.Bool
+	stopOnce     sync.Once
+	stopCh       chan struct{}
+	bgWG         sync.WaitGroup
 }
 
 var _ connector.Connector = (*Connector)(nil)
@@ -194,8 +246,24 @@ func New(local *embed.Broker, provider NATSProvider, opt Options) (*Connector, e
 	opt.KickTimeout = cmp.Or(opt.KickTimeout, defaultKickTimeout)
 	opt.MethodRespTTL = cmp.Or(opt.MethodRespTTL, defaultMethodRespTTL)
 	opt.KVOpTimeout = cmp.Or(opt.KVOpTimeout, defaultKVOpTimeout)
+	opt.HeartbeatInterval = cmp.Or(opt.HeartbeatInterval, defaultHeartbeatInterval)
+	opt.LeaseTTL = cmp.Or(opt.LeaseTTL, defaultLeaseTTL)
+	opt.ReconcileInterval = cmp.Or(opt.ReconcileInterval, defaultReconcileInterval)
+	opt.ReconcileWorkers = cmp.Or(opt.ReconcileWorkers, defaultReconcileWorkers)
 	if opt.PresenceReplicas <= 0 {
 		opt.PresenceReplicas = 1
+	}
+	if opt.HeartbeatInterval <= 0 {
+		return nil, fmt.Errorf("invalid cluster heartbeatInterval %v: must be positive", opt.HeartbeatInterval)
+	}
+	if opt.LeaseTTL < 2*opt.HeartbeatInterval {
+		return nil, fmt.Errorf("invalid cluster leaseTTL %v: must be >= 2 * heartbeatInterval (%v)", opt.LeaseTTL, 2*opt.HeartbeatInterval)
+	}
+	if opt.ReconcileInterval <= 0 {
+		return nil, fmt.Errorf("invalid cluster reconcileInterval %v: must be positive", opt.ReconcileInterval)
+	}
+	if opt.ReconcileWorkers <= 0 {
+		return nil, fmt.Errorf("invalid cluster reconcileWorkers %d: must be positive", opt.ReconcileWorkers)
 	}
 
 	c := &Connector{
@@ -205,10 +273,13 @@ func New(local *embed.Broker, provider NATSProvider, opt Options) (*Connector, e
 		nodeID:               nodeID,
 		instanceID:           fmt.Sprintf("%s-%d", nodeID, time.Now().UnixNano()),
 		routes:               make(map[string]RouteEntry),
+		rawPresence:          make(map[string]RouteEntry),
 		retainedMeta:         make(map[string]retainedLocalState),
 		retainedNotify:       make(chan struct{}),
 		retainedApplyTimeout: defaultRetainedApplyTimeout,
 		methodRouter:         newMethodRouter(opt.MethodRespTTL),
+		leaseWakeCh:          make(chan struct{}, 1),
+		reconcileStopCh:      make(chan struct{}),
 		stopCh:               make(chan struct{}),
 	}
 	if err := local.SetClusterExtension(c); err != nil {
@@ -228,6 +299,25 @@ func (c *Connector) SetGatewayLookup(fn GatewayLookup) {
 	c.gatewayMu.Lock()
 	c.gatewayLookup = fn
 	c.gatewayMu.Unlock()
+}
+
+// SetSyncPresenceWriter registers the synchronous DB writer used by durable
+// node-lost offline delivery so JetStream messages are only acknowledged after
+// the database batch commits.
+func (c *Connector) SetSyncPresenceWriter(fn SyncPresenceWriter) {
+	c.syncPresenceMu.Lock()
+	c.syncPresenceWriter = fn
+	c.syncPresenceMu.Unlock()
+}
+
+func (c *Connector) syncPresenceWrite(ctx context.Context, cis []connector.ClientInfo) error {
+	c.syncPresenceMu.RLock()
+	fn := c.syncPresenceWriter
+	c.syncPresenceMu.RUnlock()
+	if fn == nil {
+		return nil
+	}
+	return fn(ctx, cis)
 }
 
 func (c *Connector) lookupGateway(thingID string) string {
@@ -254,6 +344,18 @@ func (c *Connector) getRetainedKV() nats.KeyValue {
 	c.kvMu.RLock()
 	defer c.kvMu.RUnlock()
 	return c.retainedKV
+}
+
+func (c *Connector) getNodesKV() jetstream.KeyValue {
+	c.kvMu.RLock()
+	defer c.kvMu.RUnlock()
+	return c.nodesKV
+}
+
+func (c *Connector) getLocksKV() jetstream.KeyValue {
+	c.kvMu.RLock()
+	defer c.kvMu.RUnlock()
+	return c.locksKV
 }
 
 // ConfigureAuth delegates auth configuration to the wrapped embed.Broker.
@@ -286,10 +388,20 @@ func (c *Connector) initCluster(ctx context.Context) error {
 	}
 	c.nc = nc
 	c.js = js
+	jsAPI, err := jetstream.New(nc)
+	if err != nil {
+		return fmt.Errorf("create JetStream API client: %w", err)
+	}
+	c.jsAPI = jsAPI
+	// Startup remains cancelable. Active leases are owned by Shutdown through MQTT drain.
+	leaseRunCtx := context.WithoutCancel(ctx)
 
-	// Single shared initialization budget spanning stream/KV ensure, watcher
-	// initial snapshot sync, and cluster subscription flush.
-	initTimeout := cmp.Or(c.opt.InitTimeout, defaultInitTimeout)
+	// Single shared initialization budget spanning stream/KV ensure, node lease
+	// registration, watcher initial snapshot sync, and cluster subscription flush.
+	initTimeout := c.opt.InitTimeout
+	if initTimeout <= 0 {
+		initTimeout = max(defaultInitTimeout, c.opt.LeaseTTL+10*time.Second)
+	}
 	initCtx, cancel := context.WithTimeout(ctx, initTimeout)
 	defer cancel()
 
@@ -314,14 +426,47 @@ func (c *Connector) initCluster(ctx context.Context) error {
 	}); err != nil {
 		return fmt.Errorf("ensure %s bucket: %w", BucketRetained, err)
 	}
+	var nodesKV jetstream.KeyValue
+	if err := retryJetStreamInit(initCtx, BucketNodes, c.opt.PresenceReplicas, func(attemptCtx context.Context) error {
+		var err error
+		nodesKV, err = ensureTTLKVBucket(attemptCtx, nc, jsAPI, BucketNodes, c.opt.PresenceReplicas, c.opt.LeaseTTL)
+		return err
+	}); err != nil {
+		return fmt.Errorf("ensure %s bucket: %w", BucketNodes, err)
+	}
+	var locksKV jetstream.KeyValue
+	if err := retryJetStreamInit(initCtx, BucketLocks, c.opt.PresenceReplicas, func(attemptCtx context.Context) error {
+		var err error
+		locksKV, err = ensureTTLKVBucket(attemptCtx, nc, jsAPI, BucketLocks, c.opt.PresenceReplicas, c.opt.LeaseTTL)
+		return err
+	}); err != nil {
+		return fmt.Errorf("ensure %s bucket: %w", BucketLocks, err)
+	}
 	c.kvMu.Lock()
 	c.presenceKV = presenceKV
 	c.retainedKV = retainedKV
+	c.nodesKV = nodesKV
+	c.locksKV = locksKV
 	c.kvMu.Unlock()
 
 	if err := initCtx.Err(); err != nil {
 		return err
 	}
+	// Claim exclusive node lease BEFORE opening MQTT admission or starting
+	// cluster watchers/reconciler. If a previous instance with the same nodeId
+	// still holds an unexpired lease, block here until it releases or expires.
+	if err := c.registerInitialNodeLease(leaseRunCtx, initCtx); err != nil {
+		return fmt.Errorf("register node lease %s: %w", c.nodeID, err)
+	}
+	// Start lease heartbeat and independent self-fence timer immediately after
+	// registration so the lease stays renewed during initial snapshot sync.
+	c.bgWG.Go(func() {
+		c.runLeaseHeartbeatLoop(leaseRunCtx)
+	})
+	c.bgWG.Go(func() {
+		c.runSelfFenceTimer(leaseRunCtx)
+	})
+
 	if err := c.subscribeClusterSubjects(); err != nil {
 		return err
 	}
@@ -331,17 +476,39 @@ func (c *Connector) initCluster(ctx context.Context) error {
 	if err := c.startRetainedWatcher(ctx, initCtx); err != nil {
 		return err
 	}
+	nodeLostIter, err := c.startNodeLostDelivery(ctx, initCtx)
+	if err != nil {
+		return err
+	}
 	c.bgWG.Go(func() {
 		c.methodRouter.runGC(ctx, c.stopCh)
 	})
 	if err := nc.FlushWithContext(initCtx); err != nil {
+		if nodeLostIter != nil {
+			nodeLostIter.Stop()
+		}
 		return fmt.Errorf("flush cluster subscriptions: %w", err)
 	}
 	if err := initCtx.Err(); err != nil {
+		if nodeLostIter != nil {
+			nodeLostIter.Stop()
+		}
 		return err
 	}
+	// Start reconciler leader election & durable node-lost delivery after
+	// initial TIO_PRESENCE snapshot sync is complete.
+	c.reconcileWG.Go(func() {
+		c.runReconcilerLoop(leaseRunCtx)
+	})
+	c.reconcileWG.Go(func() {
+		c.runNodeLostDeliveryLoop(leaseRunCtx, nodeLostIter)
+	})
 	c.started.Store(true)
-	slog.Info("Cluster connector ready", "nodeId", c.nodeID, "presenceReplicas", c.opt.PresenceReplicas)
+	_, instID, _ := c.currentLease()
+	slog.Info("Cluster connector ready",
+		"nodeId", c.nodeID, "instanceId", instID,
+		"presenceReplicas", c.opt.PresenceReplicas,
+		"leaseTTL", c.opt.LeaseTTL, "heartbeatInterval", c.opt.HeartbeatInterval)
 	return nil
 }
 
@@ -594,12 +761,28 @@ func (c *Connector) Start(ctx context.Context) error {
 	return c.local.Start(ctx)
 }
 
-// Shutdown disconnects local MQTT clients first (while NATS/KV is still active
-// so OnDisconnect commits offline presence), then stops cluster subscriptions
-// and watchers.
+// Shutdown follows the Phase 3 graceful shutdown order:
+//  1. Stop new admissions and stop reconciler + durable node-lost delivery.
+//  2. Close local MQTT listeners and disconnect local clients while the node
+//     lease remains alive so OnDisconnect commits offline presence cleanly.
+//  3. Serially stop heartbeat, self-fence timer, watchers, and subscriptions.
+//  4. Release TIO_LOCKS/reconciler and TIO_NODES/{nodeId} by last confirmed revision.
 func (c *Connector) Shutdown() error {
+	c.shuttingDown.Store(true)
+
+	// 1. Stop reconciler scans & durable node-lost delivery first, letting any
+	// in-flight leader lock renewal finish so leaderRev stays exact.
+	c.reconcileStopOnce.Do(func() {
+		close(c.reconcileStopCh)
+	})
+	c.reconcileWG.Wait()
+
+	// 2. Disconnect local MQTT clients while TIO_NODES/{nodeId} is still alive.
 	err := c.local.Shutdown()
 
+	// 3. Serially stop heartbeat, self-fence timer, watchers, and Core NATS
+	// subscriptions, letting any in-flight lease renewal finish so leaseRev
+	// stays exact for CAS release.
 	c.stopOnce.Do(func() {
 		c.stopping.Store(true)
 		close(c.stopCh)
@@ -614,6 +797,11 @@ func (c *Connector) Shutdown() error {
 	}
 
 	c.bgWG.Wait()
+	c.cancelLeaseContextOnly()
+	c.cancelReconcilerLeaderOnly()
+
+	// 4. Release reconciler lock and node lease by last confirmed revision.
+	c.releaseLeaseAndLockOnShutdown()
 	return err
 }
 
@@ -1104,6 +1292,7 @@ func (c *Connector) Remove(thingID string) error {
 // cleanupRemovedThing removes TIO_PRESENCE only when:
 //   - the KV record is already offline (!Connected && !Pending), OR
 //   - kickedRev > 0 and the KV record is still at that exact kicked revision.
+//
 // Any online/pending record at a different/newer revision is left untouched.
 func (c *Connector) cleanupRemovedThing(thingID string, cutoffEpoch int64, kickedRev uint64) {
 	kv := c.getPresenceKV()

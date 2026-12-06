@@ -1,11 +1,13 @@
 package cluster_test
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/v2"
 	"fmt"
 	"net"
 	"net/url"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,6 +23,7 @@ import (
 	"ruff.io/tio/connector"
 	"ruff.io/tio/connector/cluster"
 	"ruff.io/tio/connector/mqtt/embed"
+	"ruff.io/tio/db/mysql"
 	"ruff.io/tio/db/sqlite"
 	"ruff.io/tio/pkg/codec"
 	"ruff.io/tio/shadow"
@@ -83,6 +86,32 @@ func startSharedNATS(t *testing.T) (*natsbridge.Bridge, string) {
 
 func openTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
+	if host := os.Getenv("TIO_TEST_MYSQL_HOST"); host != "" {
+		db, err := mysql.Connect(mysql.Config{
+			Host:            host,
+			Port:            cmp.Or(os.Getenv("TIO_TEST_MYSQL_PORT"), "3306"),
+			User:            cmp.Or(os.Getenv("TIO_TEST_MYSQL_USER"), "tio"),
+			Password:        cmp.Or(os.Getenv("TIO_TEST_MYSQL_PASSWORD"), "public"),
+			DB:              cmp.Or(os.Getenv("TIO_TEST_MYSQL_DB"), "tio"),
+			Charset:         "utf8mb4",
+			Timezone:        "UTC",
+			MaxIdleConns:    4,
+			MaxOpenConns:    20,
+			ConnMaxLifetime: 60,
+			ShowSql:         false,
+		})
+		require.NoError(t, err)
+		require.NoError(t, db.AutoMigrate(&thing.Entity{}, &shadow.Entity{}, &shadow.ConnStatusEntity{}))
+		require.NoError(t, db.Exec("DELETE FROM conn_status").Error)
+		require.NoError(t, db.Exec("DELETE FROM shadow").Error)
+		require.NoError(t, db.Exec("DELETE FROM thing").Error)
+		t.Cleanup(func() {
+			if sqlDB, sErr := db.DB(); sErr == nil {
+				_ = sqlDB.Close()
+			}
+		})
+		return db
+	}
 	db, err := sqlite.Connect(sqlite.Config{FilePath: ":memory:"})
 	require.NoError(t, err)
 	require.NoError(t, db.AutoMigrate(&thing.Entity{}, &shadow.Entity{}, &shadow.ConnStatusEntity{}))
@@ -158,6 +187,11 @@ func startClusterNode(t *testing.T, natsURL string, db *gorm.DB, nodeID string, 
 		cc.OnLocalPresence(func(ci connector.ClientInfo) {
 			sSvc.HandleLocalPresence(context.Background(), ci)
 		})
+		if sw, ok := sSvc.(interface {
+			UpdateConnStatusBatchSync(context.Context, []connector.ClientInfo) error
+		}); ok {
+			cc.SetSyncPresenceWriter(sw.UpdateConnStatusBatchSync)
+		}
 	}
 
 	require.NoError(t, cc.Prepare(t.Context()))

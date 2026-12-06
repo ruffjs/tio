@@ -243,6 +243,14 @@ func (rt *clusterRuntime) closeSession(seq uint64, reason error) bool {
 	}
 	rt.mu.Lock()
 	cl := rt.liveSessions[seq]
+	if cl == nil {
+		for cand, info := range rt.pendingCandidates {
+			if info.Seq == seq {
+				cl = cand
+				break
+			}
+		}
+	}
 	rt.mu.Unlock()
 	if cl == nil || cl.Closed() {
 		return false

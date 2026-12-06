@@ -33,6 +33,7 @@ var ErrSupersededClaim = errors.New("presence claim superseded by newer session"
 // internal to TIO_PRESENCE KV and never exposed in external presence payloads.
 type OwnerSnapshot struct {
 	NodeID        string `json:"nodeId"`
+	InstanceID    string `json:"instanceId,omitempty"`
 	ClientID      string `json:"clientId,omitempty"`
 	ClaimVersion  uint64 `json:"claimVersion,omitzero"`
 	Epoch         int64  `json:"epoch,omitzero"`
@@ -40,25 +41,45 @@ type OwnerSnapshot struct {
 	ConnectedAtUs int64  `json:"connectedAtUs,omitzero"`
 }
 
+// nodeLostSnapshot survives provisional reconnects until the handshake commits.
+type nodeLostSnapshot struct {
+	ClientID         string `json:"clientId,omitempty"`
+	RemoteAddr       string `json:"remoteAddr,omitempty"`
+	ConnectedAtUs    int64  `json:"connectedAtUs,omitzero"`
+	DisconnectedAtUs int64  `json:"disconnectedAtUs"`
+	Revision         uint64 `json:"revision"`
+}
+
 // PresenceRecord is the authoritative internal ownership and connectivity
 // record stored in the TIO_PRESENCE NATS KV bucket (keyed by thingId).
-// ClaimVersion, Epoch, Pending, Restored, and PrevOwner are tio-internal only
-// and never exposed in external MQTT/NATS presence payloads.
+// InstanceID, ClaimVersion, Epoch, Pending, Restored, and PrevOwner are
+// tio-internal only and never exposed in external MQTT/NATS presence payloads.
 type PresenceRecord struct {
-	ThingID          string         `json:"thingId"`
-	NodeID           string         `json:"nodeId"`
-	ClientID         string         `json:"clientId,omitempty"`
-	Connected        bool           `json:"connected"`
-	Pending          bool           `json:"pending,omitzero"`
-	Restored         bool           `json:"restored,omitzero"`
-	PrevOwner        *OwnerSnapshot `json:"prevOwner,omitzero"`
-	ClaimVersion     uint64         `json:"claimVersion,omitzero"`
-	Epoch            int64          `json:"epoch"`
-	RemoteAddr       string         `json:"remoteAddr,omitempty"`
-	ConnectedAtUs    int64          `json:"connectedAtUs,omitzero"`
-	DisconnectedAtUs int64          `json:"disconnectedAtUs,omitzero"`
-	DisconnectReason string         `json:"disconnectReason,omitempty"`
-	UpdatedAtUs      int64          `json:"updatedAtUs"`
+	ThingID          string            `json:"thingId"`
+	NodeID           string            `json:"nodeId"`
+	InstanceID       string            `json:"instanceId,omitempty"`
+	ClientID         string            `json:"clientId,omitempty"`
+	Connected        bool              `json:"connected"`
+	Pending          bool              `json:"pending,omitzero"`
+	Restored         bool              `json:"restored,omitzero"`
+	PrevOwner        *OwnerSnapshot    `json:"prevOwner,omitzero"`
+	NodeLost         *nodeLostSnapshot `json:"nodeLost,omitempty"`
+	ClaimVersion     uint64            `json:"claimVersion,omitzero"`
+	Epoch            int64             `json:"epoch"`
+	RemoteAddr       string            `json:"remoteAddr,omitempty"`
+	ConnectedAtUs    int64             `json:"connectedAtUs,omitzero"`
+	DisconnectedAtUs int64             `json:"disconnectedAtUs,omitzero"`
+	DisconnectReason string            `json:"disconnectReason,omitempty"`
+	UpdatedAtUs      int64             `json:"updatedAtUs"`
+}
+
+func (r *PresenceRecord) restoreNodeLost(snapshot *nodeLostSnapshot) {
+	r.NodeLost = snapshot
+	r.ClientID = snapshot.ClientID
+	r.RemoteAddr = snapshot.RemoteAddr
+	r.ConnectedAtUs = snapshot.ConnectedAtUs
+	r.DisconnectedAtUs = snapshot.DisconnectedAtUs
+	r.DisconnectReason = DisconnectReasonNodeLost
 }
 
 // EffectiveOwner returns the currently committed owner for downlink routing
@@ -80,6 +101,7 @@ func (r PresenceRecord) EffectiveOwner() PresenceRecord {
 	return PresenceRecord{
 		ThingID:       r.ThingID,
 		NodeID:        r.PrevOwner.NodeID,
+		InstanceID:    r.PrevOwner.InstanceID,
 		ClientID:      r.PrevOwner.ClientID,
 		Connected:     true,
 		ClaimVersion:  r.ClaimVersion,
@@ -129,27 +151,32 @@ type localSession struct {
 	remoteAddr  string
 	connectedAt time.Time
 
-	owned         bool
-	suppressed    bool
-	ownerEpoch    int64
-	ownerRev      uint64
-	ownerClaimVer uint64
+	owned           bool
+	suppressed      bool
+	ownerEpoch      int64
+	ownerRev        uint64
+	ownerClaimVer   uint64
+	leaseGen        uint64
+	leaseInstanceID string
 }
 
 // pendingClaim holds a KV ownership claim won during OnPreConnect (before
 // comqtt replaces any existing same-clientId session) while the MQTT handshake
 // (SendConnack) completes.
 type pendingClaim struct {
-	seq           uint64
-	clientID      string
-	remoteAddr    string
-	connectedAt   time.Time
-	claimVersion  uint64
-	rec           PresenceRecord
-	rev           uint64
-	prevOwner     *OwnerSnapshot
-	prevConnected bool
-	superseded    bool
+	seq             uint64
+	clientID        string
+	remoteAddr      string
+	connectedAt     time.Time
+	claimVersion    uint64
+	leaseGen        uint64
+	leaseInstanceID string
+	rec             PresenceRecord
+	rev             uint64
+	prevOwner       *OwnerSnapshot
+	prevConnected   bool
+	superseded      bool
+	fenced          bool
 }
 
 type thingState struct {
@@ -198,11 +225,11 @@ func (c *Connector) nextEpoch(floor int64) int64 {
 // allocateClaimVersion allocates a single immutable, globally monotonic version
 // from the shared JetStream sequence stream (TIO_PRESENCE_SEQ), avoiding any
 // reliance on cross-host wall clocks.
-func (c *Connector) allocateClaimVersion() (uint64, error) {
+func (c *Connector) allocateClaimVersion(ctx context.Context) (uint64, error) {
 	if c.js == nil {
 		return 0, errors.New("cluster JetStream unavailable")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), c.kvOpTimeout())
+	ctx, cancel := context.WithTimeout(ctx, c.kvOpTimeout())
 	defer cancel()
 	ack, err := c.js.Publish(SubjectPresenceSeq, nil, nats.Context(ctx))
 	if err != nil {
@@ -243,6 +270,48 @@ func (c *Connector) deleteRouteCache(thingID string, rev uint64) {
 	delete(c.routes, thingID)
 }
 
+func (c *Connector) updateRawPresence(thingID string, rec PresenceRecord, rev uint64, syncGen uint64) {
+	c.routeMu.Lock()
+	defer c.routeMu.Unlock()
+	if existing, ok := c.rawPresence[thingID]; ok {
+		if rev < existing.KVRev {
+			if syncGen > existing.syncGen {
+				existing.syncGen = syncGen
+				c.rawPresence[thingID] = existing
+			}
+			return
+		}
+	}
+	if rec.Connected || rec.Pending {
+		c.rawPresence[thingID] = RouteEntry{
+			Record:  rec,
+			KVRev:   rev,
+			syncGen: syncGen,
+		}
+	} else {
+		delete(c.rawPresence, thingID)
+	}
+}
+
+func (c *Connector) deleteRawPresence(thingID string, rev uint64) {
+	c.routeMu.Lock()
+	defer c.routeMu.Unlock()
+	if existing, ok := c.rawPresence[thingID]; ok && rev > 0 && rev < existing.KVRev {
+		return
+	}
+	delete(c.rawPresence, thingID)
+}
+
+func (c *Connector) snapshotRawPresence() []RouteEntry {
+	c.routeMu.RLock()
+	defer c.routeMu.RUnlock()
+	out := make([]RouteEntry, 0, len(c.rawPresence))
+	for _, e := range c.rawPresence {
+		out = append(out, e)
+	}
+	return out
+}
+
 func (c *Connector) getRoute(thingID string) (RouteEntry, bool) {
 	c.routeMu.RLock()
 	defer c.routeMu.RUnlock()
@@ -278,6 +347,11 @@ func (c *Connector) isLogicalOwner(thingID string) (uint64, int64, uint64, bool)
 		st.mu.Unlock()
 		return 0, 0, 0, false
 	}
+	curLeaseGen, _, leaseActive := c.currentLease()
+	if !leaseActive || ls.leaseGen != curLeaseGen {
+		st.mu.Unlock()
+		return 0, 0, 0, false
+	}
 	epoch, rev := ls.ownerEpoch, ls.ownerRev
 	st.mu.Unlock()
 
@@ -307,19 +381,20 @@ func isNewerVersion(revA uint64, epochA int64, revB uint64, epochB int64) bool {
 // existing valid session (same or different clientId), KV, and DB intact.
 func (c *Connector) OnPreConnect(s embed.SessionInfo) bool {
 	thingID := s.Username
-	if strings.HasPrefix(thingID, "$") {
-		return true
-	}
-	if !validKVKey(thingID) {
-		return false
-	}
-	if c.getPresenceKV() == nil {
-		slog.Warn("rejecting connect: TIO_PRESENCE KV unavailable",
+	leaseGen, leaseInstID, leaseOK, leaseCtx := c.currentLeaseWithCtx()
+	if !leaseOK {
+		slog.Warn("rejecting connect: node lease inactive or self-fenced",
 			"nodeId", c.nodeID, "thingId", thingID, "clientId", s.ClientID, "seq", s.Seq)
 		return false
 	}
+	if strings.HasPrefix(thingID, "$") {
+		return true
+	}
+	if !validKVKey(thingID) || c.getPresenceKV() == nil {
+		return false
+	}
 
-	claimVer, err := c.allocateClaimVersion()
+	claimVer, err := c.allocateClaimVersion(leaseCtx)
 	if err != nil {
 		slog.Warn("rejecting connect: allocate claim version failed",
 			"nodeId", c.nodeID, "thingId", thingID, "clientId", s.ClientID, "seq", s.Seq, "error", err)
@@ -327,7 +402,7 @@ func (c *Connector) OnPreConnect(s embed.SessionInfo) bool {
 	}
 
 	st := c.getThingState(thingID)
-	claimRes, err := c.claimPresenceKV(thingID, s, claimVer)
+	claimRes, err := c.claimPresenceKV(leaseCtx, leaseGen, thingID, s, claimVer, leaseInstID)
 	if err != nil {
 		slog.Warn("rejecting connect: cluster presence claim failed",
 			"nodeId", c.nodeID, "thingId", thingID, "clientId", s.ClientID, "seq", s.Seq,
@@ -336,37 +411,50 @@ func (c *Connector) OnPreConnect(s embed.SessionInfo) bool {
 			// If the KV write actually landed on the server before an ACK
 			// timeout, asynchronously verify by ClaimVersion and roll back.
 			c.reconcileAbortedClaimAsync(thingID, &pendingClaim{
-				seq:           s.Seq,
-				clientID:      s.ClientID,
-				remoteAddr:    s.RemoteAddr,
-				connectedAt:   s.EventTime,
-				claimVersion:  claimVer,
-				rec:           claimRes.rec,
-				prevOwner:     claimRes.prevOwner,
-				prevConnected: claimRes.prevConnected,
+				seq:             s.Seq,
+				clientID:        s.ClientID,
+				remoteAddr:      s.RemoteAddr,
+				connectedAt:     s.EventTime,
+				claimVersion:    claimVer,
+				leaseGen:        leaseGen,
+				leaseInstanceID: leaseInstID,
+				rec:             claimRes.rec,
+				prevOwner:       claimRes.prevOwner,
+				prevConnected:   claimRes.prevConnected,
 			})
 		}
 		return false
 	}
 
+	pc := &pendingClaim{
+		seq:             s.Seq,
+		clientID:        s.ClientID,
+		remoteAddr:      s.RemoteAddr,
+		connectedAt:     s.EventTime,
+		claimVersion:    claimVer,
+		leaseGen:        leaseGen,
+		leaseInstanceID: leaseInstID,
+		rec:             claimRes.rec,
+		rev:             claimRes.rev,
+		prevOwner:       claimRes.prevOwner,
+		prevConnected:   claimRes.prevConnected,
+	}
+
+	// Re-verify lease generation under st.mu so selfFence (which flips
+	// leaseActive=false before scanning c.things) strictly linearizes with
+	// pending registration.
 	st.mu.Lock()
+	if curGen, _, active := c.currentLease(); !active || curGen != leaseGen {
+		st.mu.Unlock()
+		pc.fenced = true
+		c.reconcileAbortedClaimAsync(thingID, pc)
+		return false
+	}
 	if isNewerVersion(st.maxSeenRev, st.maxSeenEpoch, claimRes.rev, claimRes.rec.Epoch) ||
 		st.maxSeenClaimVer > claimVer {
 		// Already overtaken by a strictly newer session while our CAS returned.
 		st.mu.Unlock()
 		return false
-	}
-
-	pc := &pendingClaim{
-		seq:           s.Seq,
-		clientID:      s.ClientID,
-		remoteAddr:    s.RemoteAddr,
-		connectedAt:   s.EventTime,
-		claimVersion:  claimVer,
-		rec:           claimRes.rec,
-		rev:           claimRes.rev,
-		prevOwner:     claimRes.prevOwner,
-		prevConnected: claimRes.prevConnected,
 	}
 	for _, oldPending := range st.pending {
 		if oldPending.rev < claimRes.rev || oldPending.claimVersion < claimVer {
@@ -395,13 +483,18 @@ func (c *Connector) OnSessionEstablished(s embed.SessionInfo) {
 	var pc *pendingClaim
 	var alreadySuperseded bool
 	var abortedBeforeLive bool
+	var fencedOut bool
 
 	st.mu.Lock()
-	pc = st.pending[s.Seq]
-	delete(st.pending, s.Seq)
+	candidate := st.pending[s.Seq]
+	if candidate != nil {
+		pc = new(*candidate)
+	}
 	switch {
 	case pc == nil:
 		alreadySuperseded = true
+	case pc.fenced:
+		fencedOut = true
 	case pc.superseded ||
 		isNewerVersion(st.maxSeenRev, st.maxSeenEpoch, pc.rev, pc.rec.Epoch) ||
 		st.maxSeenClaimVer > pc.claimVersion:
@@ -410,9 +503,23 @@ func (c *Connector) OnSessionEstablished(s embed.SessionInfo) {
 		abortedBeforeLive = true
 	}
 	st.mu.Unlock()
+	defer func() {
+		st.mu.Lock()
+		if st.pending[s.Seq] == candidate {
+			delete(st.pending, s.Seq)
+		}
+		st.mu.Unlock()
+	}()
 
 	if alreadySuperseded {
 		c.local.CloseSessionWithTakeover(s.Seq)
+		return
+	}
+	curGen, _, active, leaseCtx := c.currentLeaseWithCtx()
+	if fencedOut || !active || curGen != pc.leaseGen {
+		pc.fenced = true
+		c.local.CloseSessionWithTakeover(s.Seq)
+		c.cleanupAbortedClaim(thingID, pc)
 		return
 	}
 	if abortedBeforeLive {
@@ -427,10 +534,11 @@ func (c *Connector) OnSessionEstablished(s embed.SessionInfo) {
 		// ClaimVersion read-back to detect ACK-lost commits).
 		var superseded bool
 		var err error
-		committedRec, committedRev, superseded, err = c.commitEstablishedKV(thingID, pc)
+		committedRec, committedRev, superseded, err = c.commitEstablishedKV(leaseCtx, thingID, pc)
 		if err != nil {
 			c.local.CloseSessionWithTakeover(s.Seq)
 			if !superseded {
+				pc.fenced = leaseCtx.Err() != nil || !c.isCurrentLease(pc.leaseGen)
 				slog.Warn("cluster presence stage-2 commit failed; reconciling pending claim",
 					"nodeId", c.nodeID, "thingId", thingID, "seq", s.Seq, "claimVersion", pc.claimVersion, "error", err)
 				c.cleanupAbortedClaim(thingID, pc)
@@ -447,9 +555,14 @@ func (c *Connector) OnSessionEstablished(s embed.SessionInfo) {
 	var supersededLocal []uint64
 	var lostAfterCommit bool
 	var diedAfterCommit bool
+	var fencedAfterCommit bool
 
 	st.mu.Lock()
+	if curGen, _, active := c.currentLease(); !active || curGen != pc.leaseGen {
+		fencedAfterCommit = true
+	}
 	switch {
+	case fencedAfterCommit:
 	case isNewerVersion(st.maxSeenRev, st.maxSeenEpoch, committedRev, committedRec.Epoch) ||
 		st.maxSeenClaimVer > pc.claimVersion:
 		lostAfterCommit = true
@@ -457,14 +570,16 @@ func (c *Connector) OnSessionEstablished(s embed.SessionInfo) {
 		diedAfterCommit = true
 	default:
 		ls := &localSession{
-			seq:           s.Seq,
-			clientID:      s.ClientID,
-			remoteAddr:    s.RemoteAddr,
-			connectedAt:   s.EventTime,
-			owned:         true,
-			ownerEpoch:    committedRec.Epoch,
-			ownerRev:      committedRev,
-			ownerClaimVer: pc.claimVersion,
+			seq:             s.Seq,
+			clientID:        s.ClientID,
+			remoteAddr:      s.RemoteAddr,
+			connectedAt:     s.EventTime,
+			owned:           true,
+			ownerEpoch:      committedRec.Epoch,
+			ownerRev:        committedRev,
+			ownerClaimVer:   pc.claimVersion,
+			leaseGen:        pc.leaseGen,
+			leaseInstanceID: pc.leaseInstanceID,
 		}
 		for oldSeq, old := range st.sessions {
 			if oldSeq == s.Seq {
@@ -475,6 +590,7 @@ func (c *Connector) OnSessionEstablished(s embed.SessionInfo) {
 			supersededLocal = append(supersededLocal, oldSeq)
 		}
 		st.sessions[s.Seq] = ls
+		delete(st.pending, s.Seq)
 		st.activeSeq = s.Seq
 		st.maxSeenRev = committedRev
 		st.maxSeenEpoch = committedRec.Epoch
@@ -483,12 +599,18 @@ func (c *Connector) OnSessionEstablished(s embed.SessionInfo) {
 	}
 	st.mu.Unlock()
 
+	if fencedAfterCommit {
+		c.local.CloseSessionWithTakeover(s.Seq)
+		pc.fenced = true
+		c.cleanupAbortedClaim(thingID, pc)
+		return
+	}
 	if lostAfterCommit {
 		c.local.CloseSessionWithTakeover(s.Seq)
 		return
 	}
 	if diedAfterCommit {
-		c.commitDisconnect(thingID, s, pc.connectedAt, committedRec.Epoch, committedRev, pc.claimVersion, "closed during establish", true)
+		c.commitDisconnect(thingID, s, pc.connectedAt, committedRec.Epoch, committedRev, pc.claimVersion, pc.leaseInstanceID, "closed during establish", true)
 		return
 	}
 
@@ -515,15 +637,12 @@ func (c *Connector) OnSessionEstablished(s embed.SessionInfo) {
 	c.emitPresenceIfCurrent(thingID, st, ci, true)
 }
 
-func (c *Connector) commitEstablishedKV(thingID string, pc *pendingClaim) (PresenceRecord, uint64, bool, error) {
-	kv := c.getPresenceKV()
-	if kv == nil {
-		return PresenceRecord{}, 0, false, errors.New("TIO_PRESENCE KV unavailable")
-	}
+func (c *Connector) commitEstablishedKV(ctx context.Context, thingID string, pc *pendingClaim) (PresenceRecord, uint64, bool, error) {
 	committedEpoch := c.nextEpoch(pc.rec.Epoch)
 	rec := PresenceRecord{
 		ThingID:       thingID,
 		NodeID:        c.nodeID,
+		InstanceID:    pc.leaseInstanceID,
 		ClientID:      pc.clientID,
 		Connected:     true,
 		Pending:       false,
@@ -537,7 +656,10 @@ func (c *Connector) commitEstablishedKV(thingID string, pc *pendingClaim) (Prese
 	if err != nil {
 		return PresenceRecord{}, 0, false, fmt.Errorf("marshal committed presence: %w", err)
 	}
-	rev, err := kv.Update(thingID, data, pc.rev)
+	if !c.isCurrentLease(pc.leaseGen) {
+		return PresenceRecord{}, 0, false, context.Canceled
+	}
+	rev, err := c.updatePresenceCAS(ctx, thingID, data, pc.rev)
 	if err == nil {
 		return rec, rev, false, nil
 	}
@@ -546,15 +668,15 @@ func (c *Connector) commitEstablishedKV(thingID string, pc *pendingClaim) (Prese
 	// (a) commit actually landed on server but ACK was lost/timed out,
 	// (b) a strictly newer owner superseded this candidate, or
 	// (c) commit genuinely failed and our Pending record still sits in KV.
-	if entry, gErr := kv.Get(thingID); gErr == nil {
+	if entry, gErr := c.readKVLeader(ctx, BucketPresence, thingID); gErr == nil && entry != nil {
 		var cur PresenceRecord
-		if json.Unmarshal(entry.Value(), &cur) == nil {
+		if json.Unmarshal(entry.Data, &cur) == nil {
 			if cur.ClaimVersion == pc.claimVersion &&
 				cur.NodeID == c.nodeID &&
 				cur.ClientID == pc.clientID &&
 				cur.Connected &&
 				!cur.Pending {
-				return cur, entry.Revision(), false, nil
+				return cur, entry.Sequence, false, nil
 			}
 			if cur.ClaimVersion > pc.claimVersion {
 				return PresenceRecord{}, 0, true, ErrSupersededClaim
@@ -648,11 +770,13 @@ func (c *Connector) reconcileAbortedClaimOnce(thingID string, pc *pendingClaim) 
 		st.mu.Unlock()
 		return true
 	}
-	if oldSeq := st.activeSeq; oldSeq != 0 && oldSeq != pc.seq {
-		if old := st.sessions[oldSeq]; old != nil && old.owned && !old.suppressed && c.local.HasLiveSession(oldSeq) {
-			cp := *old
-			restoreLS = &cp
-			restoreSeq = oldSeq
+	if !pc.fenced && c.isCurrentLease(pc.leaseGen) {
+		if oldSeq := st.activeSeq; oldSeq != 0 && oldSeq != pc.seq {
+			if old := st.sessions[oldSeq]; old != nil && old.owned && !old.suppressed && old.leaseGen == pc.leaseGen && c.local.HasLiveSession(oldSeq) {
+				cp := *old
+				restoreLS = &cp
+				restoreSeq = oldSeq
+			}
 		}
 	}
 	st.mu.Unlock()
@@ -675,8 +799,10 @@ func (c *Connector) reconcileAbortedClaimOnce(thingID string, pc *pendingClaim) 
 	}
 	curRev := entry.Revision()
 
-	// Strict ClaimVersion guard: never modify state owned by another candidate/owner.
-	if cur.ClaimVersion != pc.claimVersion || cur.NodeID != c.nodeID || !cur.Connected || cur.Restored {
+	// Strict ClaimVersion + InstanceID guard: never modify state owned by another candidate/owner.
+	if cur.ClaimVersion != pc.claimVersion || cur.NodeID != c.nodeID ||
+		(pc.leaseInstanceID != "" && cur.InstanceID != pc.leaseInstanceID) ||
+		!cur.Connected || cur.Restored {
 		return true
 	}
 
@@ -687,6 +813,7 @@ func (c *Connector) reconcileAbortedClaimOnce(thingID string, pc *pendingClaim) 
 		restoredRec := PresenceRecord{
 			ThingID:       thingID,
 			NodeID:        c.nodeID,
+			InstanceID:    restoreLS.leaseInstanceID,
 			ClientID:      restoreLS.clientID,
 			Connected:     true,
 			Pending:       false,
@@ -733,11 +860,12 @@ func (c *Connector) reconcileAbortedClaimOnce(thingID string, pc *pendingClaim) 
 	if prevOwner == nil {
 		prevOwner = cur.PrevOwner
 	}
-	if prevOwner != nil && prevOwner.NodeID != "" && prevOwner.NodeID != c.nodeID {
+	if prevOwner != nil && prevOwner.NodeID != "" && (prevOwner.NodeID != c.nodeID || (prevOwner.InstanceID != "" && prevOwner.InstanceID != pc.leaseInstanceID)) {
 		restoredEpoch := c.nextEpoch(max(cur.Epoch, pc.rec.Epoch))
 		restoredRec := PresenceRecord{
 			ThingID:       thingID,
 			NodeID:        prevOwner.NodeID,
+			InstanceID:    prevOwner.InstanceID,
 			ClientID:      prevOwner.ClientID,
 			Connected:     true,
 			Pending:       false,
@@ -774,9 +902,18 @@ func (c *Connector) reconcileAbortedClaimOnce(thingID string, pc *pendingClaim) 
 	// offline via CAS on curRev.
 	now := time.Now()
 	offEpoch := c.nextEpoch(max(cur.Epoch, pc.rec.Epoch))
+	reason := "handshake aborted"
+	emitEvents := pc.prevConnected
+	if pc.fenced {
+		emitEvents = false
+		if pc.prevConnected {
+			reason = DisconnectReasonNodeLost
+		}
+	}
 	offRec := PresenceRecord{
 		ThingID:          thingID,
 		NodeID:           c.nodeID,
+		InstanceID:       pc.leaseInstanceID,
 		ClientID:         pc.clientID,
 		Connected:        false,
 		ClaimVersion:     pc.claimVersion,
@@ -784,8 +921,12 @@ func (c *Connector) reconcileAbortedClaimOnce(thingID string, pc *pendingClaim) 
 		RemoteAddr:       pc.remoteAddr,
 		ConnectedAtUs:    pc.connectedAt.UnixMicro(),
 		DisconnectedAtUs: now.UnixMicro(),
-		DisconnectReason: "handshake aborted",
+		DisconnectReason: reason,
 		UpdatedAtUs:      now.UnixMicro(),
+	}
+	if cur.NodeLost != nil {
+		offRec.restoreNodeLost(cur.NodeLost)
+		emitEvents = false
 	}
 	data, mErr := json.Marshal(offRec)
 	if mErr != nil {
@@ -802,7 +943,7 @@ func (c *Connector) reconcileAbortedClaimOnce(thingID string, pc *pendingClaim) 
 		RemoteAddr: pc.remoteAddr,
 		EventTime:  now,
 	}
-	c.finalizeDisconnect(thingID, s, pc.connectedAt, offRec, newRev, pc.prevConnected)
+	c.finalizeDisconnect(thingID, s, pc.connectedAt, offRec, newRev, emitEvents)
 	return true
 }
 
@@ -814,58 +955,27 @@ type claimResult struct {
 	wroteAttempted bool
 }
 
-func (c *Connector) claimPresenceKV(thingID string, s embed.SessionInfo, claimVer uint64) (claimResult, error) {
-	kv := c.getPresenceKV()
-	if kv == nil {
-		return claimResult{}, errors.New("TIO_PRESENCE KV unavailable")
-	}
-
-	deadline := time.Now().Add(c.kvOpTimeout())
+func (c *Connector) claimPresenceKV(ctx context.Context, leaseGen uint64, thingID string, s embed.SessionInfo, claimVer uint64, leaseInstID string) (claimResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.kvOpTimeout())
+	defer cancel()
 	for attempt := range defaultCASMaxRetries {
-		if time.Now().After(deadline) {
-			return claimResult{}, context.DeadlineExceeded
+		if err := ctx.Err(); err != nil {
+			return claimResult{}, err
 		}
-
-		entry, err := kv.Get(thingID)
+		entry, err := c.readKVLeader(ctx, BucketPresence, thingID)
 		if err != nil {
-			if errors.Is(err, nats.ErrKeyNotFound) {
-				// Offline / brand-new connect: commit Pending=false directly in
-				// OnPreConnect so no fallible Stage 2 KV write occurs after CONNACK.
-				epoch := c.nextEpoch(0)
-				rec := PresenceRecord{
-					ThingID:       thingID,
-					NodeID:        c.nodeID,
-					ClientID:      s.ClientID,
-					Connected:     true,
-					Pending:       false,
-					ClaimVersion:  claimVer,
-					Epoch:         epoch,
-					RemoteAddr:    s.RemoteAddr,
-					ConnectedAtUs: s.EventTime.UnixMicro(),
-					UpdatedAtUs:   time.Now().UnixMicro(),
-				}
-				data, mErr := json.Marshal(rec)
-				if mErr != nil {
-					return claimResult{}, fmt.Errorf("marshal presence: %w", mErr)
-				}
-				rev, cErr := kv.Create(thingID, data)
-				if cErr == nil {
-					return claimResult{rec: rec, rev: rev}, nil
-				}
-				if isKVConflict(cErr) {
-					sleepJitter(attempt)
-					continue
-				}
-				return claimResult{rec: rec, wroteAttempted: true}, fmt.Errorf("kv create presence: %w", cErr)
-			}
 			return claimResult{}, fmt.Errorf("kv get presence: %w", err)
 		}
-
 		var oldRec PresenceRecord
-		if uErr := json.Unmarshal(entry.Value(), &oldRec); uErr != nil {
-			slog.Warn("corrupt TIO_PRESENCE value; overwriting via CAS", "thingId", thingID, "error", uErr)
+		var revision uint64
+		if entry != nil {
+			revision = entry.Sequence
+			if !isKVDelete(entry.Header) {
+				if err := json.Unmarshal(entry.Data, &oldRec); err != nil {
+					slog.Warn("corrupt TIO_PRESENCE value; overwriting via CAS", "thingId", thingID, "error", err)
+				}
+			}
 		}
-		// Never allow an older candidate's CAS retry to overtake a newer session.
 		if oldRec.ClaimVersion >= claimVer {
 			return claimResult{}, fmt.Errorf("%w: existing=%d candidate=%d", ErrSupersededClaim, oldRec.ClaimVersion, claimVer)
 		}
@@ -875,6 +985,7 @@ func (c *Connector) claimPresenceKV(thingID string, s embed.SessionInfo, claimVe
 		case oldRec.Connected && !oldRec.Pending && oldRec.NodeID != "":
 			prevOwner = &OwnerSnapshot{
 				NodeID:        oldRec.NodeID,
+				InstanceID:    oldRec.InstanceID,
 				ClientID:      oldRec.ClientID,
 				ClaimVersion:  oldRec.ClaimVersion,
 				Epoch:         oldRec.Epoch,
@@ -886,19 +997,25 @@ func (c *Connector) claimPresenceKV(thingID string, s embed.SessionInfo, claimVe
 			prevOwner = &cp
 		}
 
-		// Use 2-stage Pending ONLY when displacing a live REMOTE owner so that
-		// the remote node's watcher never closes the remote session before this
-		// candidate finishes CONNACK. For same-node or offline connects, commit
-		// Pending=false atomically here BEFORE comqtt's inheritClientSession
-		// replaces any local same-clientId socket.
-		isCrossNodeTakeover := prevOwner != nil && prevOwner.NodeID != "" && prevOwner.NodeID != c.nodeID
+		nodeLost := oldRec.NodeLost
+		if nodeLost == nil && !oldRec.Connected && !oldRec.Pending && oldRec.DisconnectReason == DisconnectReasonNodeLost {
+			nodeLost = &nodeLostSnapshot{
+				ClientID: oldRec.ClientID, RemoteAddr: oldRec.RemoteAddr,
+				ConnectedAtUs: oldRec.ConnectedAtUs, DisconnectedAtUs: oldRec.DisconnectedAtUs,
+				Revision: revision,
+			}
+		}
+		// A remote owner or an outstanding offline result remains provisional until CONNACK.
+		isCrossNodeTakeover := prevOwner != nil && prevOwner.NodeID != c.nodeID
 		epoch := c.nextEpoch(oldRec.Epoch)
 		rec := PresenceRecord{
 			ThingID:       thingID,
 			NodeID:        c.nodeID,
+			InstanceID:    leaseInstID,
 			ClientID:      s.ClientID,
 			Connected:     true,
-			Pending:       isCrossNodeTakeover,
+			Pending:       isCrossNodeTakeover || nodeLost != nil,
+			NodeLost:      nodeLost,
 			ClaimVersion:  claimVer,
 			Epoch:         epoch,
 			RemoteAddr:    s.RemoteAddr,
@@ -912,7 +1029,10 @@ func (c *Connector) claimPresenceKV(thingID string, s embed.SessionInfo, claimVe
 		if mErr != nil {
 			return claimResult{}, fmt.Errorf("marshal presence: %w", mErr)
 		}
-		rev, uErr := kv.Update(thingID, data, entry.Revision())
+		if !c.isCurrentLease(leaseGen) {
+			return claimResult{}, context.Canceled
+		}
+		rev, uErr := c.updatePresenceCAS(ctx, thingID, data, revision)
 		if uErr == nil {
 			return claimResult{
 				rec:           rec,
@@ -976,6 +1096,7 @@ func (c *Connector) OnSessionDisconnected(s embed.SessionInfo, discErr error, ta
 	ownerEpoch := ls.ownerEpoch
 	ownerRev := ls.ownerRev
 	ownerClaimVer := ls.ownerClaimVer
+	ownerInstID := ls.leaseInstanceID
 	connectedAt := ls.connectedAt
 	if st.activeSeq == s.Seq {
 		st.activeSeq = 0
@@ -995,7 +1116,7 @@ func (c *Connector) OnSessionDisconnected(s embed.SessionInfo, discErr error, ta
 		}
 	}
 
-	c.commitDisconnect(thingID, s, connectedAt, ownerEpoch, ownerRev, ownerClaimVer, discReason, true)
+	c.commitDisconnect(thingID, s, connectedAt, ownerEpoch, ownerRev, ownerClaimVer, ownerInstID, discReason, true)
 }
 
 func isSameDisconnectRecord(cur, want PresenceRecord) bool {
@@ -1057,6 +1178,7 @@ func (c *Connector) commitDisconnect(
 	ownerEpoch int64,
 	ownerRev uint64,
 	ownerClaimVer uint64,
+	ownerInstID string,
 	discReason string,
 	emit bool,
 ) {
@@ -1064,6 +1186,7 @@ func (c *Connector) commitDisconnect(
 	offRec := PresenceRecord{
 		ThingID:          thingID,
 		NodeID:           c.nodeID,
+		InstanceID:       ownerInstID,
 		ClientID:         s.ClientID,
 		Connected:        false,
 		ClaimVersion:     ownerClaimVer,
@@ -1369,6 +1492,7 @@ func (c *Connector) consumePresenceWatcher(ctx context.Context, watcher nats.Key
 					inSnapshot = false
 					if syncGen > 1 {
 						c.pruneStaleRoutes(syncGen)
+						c.markReconcilerFullScanNeeded()
 					}
 					onInitialSync()
 				}
@@ -1387,6 +1511,11 @@ func (c *Connector) pruneStaleRoutes(syncGen uint64) {
 			delete(c.routes, k)
 		}
 	}
+	for k, e := range c.rawPresence {
+		if e.syncGen < syncGen {
+			delete(c.rawPresence, k)
+		}
+	}
 }
 
 func (c *Connector) applyPresenceWatchEntry(entry nats.KeyValueEntry, syncGen uint64) {
@@ -1394,6 +1523,7 @@ func (c *Connector) applyPresenceWatchEntry(entry nats.KeyValueEntry, syncGen ui
 	switch entry.Operation() {
 	case nats.KeyValueDelete, nats.KeyValuePurge:
 		c.deleteRouteCache(thingID, entry.Revision())
+		c.deleteRawPresence(thingID, entry.Revision())
 		return
 	}
 
@@ -1406,6 +1536,7 @@ func (c *Connector) applyPresenceWatchEntry(entry nats.KeyValueEntry, syncGen ui
 		rec.ThingID = thingID
 	}
 	rev := entry.Revision()
+	c.updateRawPresence(thingID, rec, rev, syncGen)
 
 	// Never trigger takeover or disturb the existing owner while a candidate
 	// handshake is still Pending (CONNACK has not succeeded yet).
@@ -1429,23 +1560,27 @@ func (c *Connector) applyPresenceWatchEntry(entry nats.KeyValueEntry, syncGen ui
 	var releaseRestored bool
 	st.mu.Lock()
 	if rec.Restored && rec.Connected && rec.NodeID == c.nodeID {
-		var matchedLive bool
-		if seq := st.activeSeq; seq != 0 {
-			if ls := st.sessions[seq]; ls != nil && ls.owned && !ls.suppressed &&
-				(rec.ClientID == "" || ls.clientID == rec.ClientID) &&
-				c.local.HasLiveSession(seq) {
-				matchedLive = true
-				if rev > ls.ownerRev {
-					ls.ownerRev = rev
-					ls.ownerEpoch = rec.Epoch
-					if rec.ClaimVersion > ls.ownerClaimVer {
-						ls.ownerClaimVer = rec.ClaimVersion
+		_, curInstID, leaseActive := c.currentLease()
+		if leaseActive && (rec.InstanceID == "" || rec.InstanceID == curInstID) {
+			var matchedLive bool
+			if seq := st.activeSeq; seq != 0 {
+				if ls := st.sessions[seq]; ls != nil && ls.owned && !ls.suppressed &&
+					(rec.ClientID == "" || ls.clientID == rec.ClientID) &&
+					(rec.InstanceID == "" || ls.leaseInstanceID == rec.InstanceID) &&
+					c.local.HasLiveSession(seq) {
+					matchedLive = true
+					if rev > ls.ownerRev {
+						ls.ownerRev = rev
+						ls.ownerEpoch = rec.Epoch
+						if rec.ClaimVersion > ls.ownerClaimVer {
+							ls.ownerClaimVer = rec.ClaimVersion
+						}
 					}
 				}
 			}
-		}
-		if !matchedLive && len(st.pending) == 0 {
-			releaseRestored = true
+			if !matchedLive && len(st.pending) == 0 {
+				releaseRestored = true
+			}
 		}
 	}
 	if isNewerVersion(rev, rec.Epoch, st.maxSeenRev, st.maxSeenEpoch) {
@@ -1473,7 +1608,7 @@ func (c *Connector) applyPresenceWatchEntry(entry nats.KeyValueEntry, syncGen ui
 			EventTime:  time.Now(),
 		}
 		c.bgWG.Go(func() {
-			c.commitDisconnect(thingID, s, connectedAt, rec.Epoch, rev, rec.ClaimVersion, "disconnected during aborted takeover", true)
+			c.commitDisconnect(thingID, s, connectedAt, rec.Epoch, rev, rec.ClaimVersion, rec.InstanceID, "disconnected during aborted takeover", true)
 		})
 	}
 }

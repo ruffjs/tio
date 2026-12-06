@@ -196,6 +196,10 @@ type ClusterConfig struct {
 	KickTimeout       Duration `json:"kickTimeout" mapstructure:"kickTimeout"`
 	MethodRespTTL     Duration `json:"methodRespTTL" mapstructure:"methodRespTTL"`
 	BroadcastDownlink bool     `json:"broadcastDownlink" mapstructure:"broadcastDownlink"`
+	HeartbeatInterval Duration `json:"heartbeatInterval" mapstructure:"heartbeatInterval"`
+	LeaseTTL          Duration `json:"leaseTTL" mapstructure:"leaseTTL"`
+	ReconcileInterval Duration `json:"reconcileInterval" mapstructure:"reconcileInterval"`
+	ReconcileWorkers  int      `json:"reconcileWorkers" mapstructure:"reconcileWorkers"`
 }
 
 func ReadConfig() Config {
@@ -578,6 +582,29 @@ func ValidateClusterConfig(cfg ClusterConfig, natsCfg NatsConfig) error {
 	}
 	if cfg.MethodRespTTL < 0 {
 		return fmt.Errorf("cluster.methodRespTTL must be >= 0")
+	}
+	if cfg.HeartbeatInterval < 0 {
+		return fmt.Errorf("cluster.heartbeatInterval must be >= 0")
+	}
+	if cfg.LeaseTTL < 0 {
+		return fmt.Errorf("cluster.leaseTTL must be >= 0")
+	}
+	if cfg.ReconcileInterval < 0 {
+		return fmt.Errorf("cluster.reconcileInterval must be >= 0")
+	}
+	if cfg.ReconcileWorkers < 0 {
+		return fmt.Errorf("cluster.reconcileWorkers must be >= 0")
+	}
+	hb := cfg.HeartbeatInterval.Duration()
+	if hb == 0 {
+		hb = 2 * time.Second
+	}
+	ttl := cfg.LeaseTTL.Duration()
+	if ttl == 0 {
+		ttl = 8 * time.Second
+	}
+	if ttl < 2*hb {
+		return fmt.Errorf("cluster.leaseTTL (%s) must be >= 2 * cluster.heartbeatInterval (%s)", ttl, hb)
 	}
 	return nil
 }

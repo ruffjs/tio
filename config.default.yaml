@@ -120,3 +120,11 @@ cluster:
   methodRespTTL: 330s
   # Broadcast non-thingId downlinks (e.g. custom rule-sink topics) across cluster nodes.
   broadcastDownlink: true
+  # Node lease heartbeat interval (default 2s).
+  heartbeatInterval: 2s
+  # Node lease and reconciler leader lock TTL (default 8s; must be >= 2 * heartbeatInterval).
+  leaseTTL: 8s
+  # Reconciler leader scan interval for dead-node zombie sessions (default 1s).
+  reconcileInterval: 1s
+  # Bounded concurrency for dead-node zombie cleanup workers (default 32).
+  reconcileWorkers: 32

@@ -413,10 +413,29 @@ func TestValidateClusterConfig(t *testing.T) {
 	require.ErrorContains(t, err, "cluster.nodeId")
 
 	require.NoError(t, ValidateClusterConfig(ClusterConfig{
+		Enabled:           true,
+		NodeID:            "tio-ext-1",
+		PresenceReplicas:  3,
+		HeartbeatInterval: Duration(2 * time.Second),
+		LeaseTTL:          Duration(8 * time.Second),
+		ReconcileInterval: Duration(time.Second),
+		ReconcileWorkers:  32,
+	}, extNats))
+
+	err = ValidateClusterConfig(ClusterConfig{
+		Enabled:           true,
+		NodeID:            "tio-ext-1",
+		HeartbeatInterval: Duration(5 * time.Second),
+		LeaseTTL:          Duration(8 * time.Second),
+	}, extNats)
+	require.ErrorContains(t, err, "cluster.leaseTTL")
+
+	err = ValidateClusterConfig(ClusterConfig{
 		Enabled:          true,
 		NodeID:           "tio-ext-1",
-		PresenceReplicas: 3,
-	}, extNats))
+		ReconcileWorkers: -1,
+	}, extNats)
+	require.ErrorContains(t, err, "cluster.reconcileWorkers")
 }
 
 func TestResolvePresenceTopicsAndLoadConfig(t *testing.T) {

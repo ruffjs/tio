@@ -1,9 +1,11 @@
 package cluster
 
 import (
+	"context"
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 
 	"ruff.io/tio/connector/mqtt/embed"
 )
@@ -13,6 +15,15 @@ import (
 func (c *Connector) SetPresenceKVForTest(kv nats.KeyValue) {
 	c.kvMu.Lock()
 	c.presenceKV = kv
+	c.presenceCAS = nil
+	if kv != nil {
+		c.presenceCAS = func(_ context.Context, key string, data []byte, revision uint64) (uint64, error) {
+			if revision == 0 {
+				return kv.Create(key, data)
+			}
+			return kv.Update(key, data, revision)
+		}
+	}
 	c.kvMu.Unlock()
 }
 
@@ -87,7 +98,7 @@ func (c *Connector) SeedRouteCacheForTest(thingID string, rec PresenceRecord, re
 // AllocateClaimVersionForTest exposes claim version allocation for failover
 // monotonicity tests.
 func (c *Connector) AllocateClaimVersionForTest() (uint64, error) {
-	return c.allocateClaimVersion()
+	return c.allocateClaimVersion(context.Background())
 }
 
 // SetPostPreConnectHookForTest installs an optional hook invoked immediately
@@ -99,4 +110,74 @@ func (c *Connector) SetPostPreConnectHookForTest(fn func(embed.SessionInfo)) {
 		return
 	}
 	c.postPreConnectHook.Store(&fn)
+}
+
+// SetNodesKVForTest overrides the TIO_NODES KV handle for partition/outage tests.
+func (c *Connector) SetNodesKVForTest(kv jetstream.KeyValue) {
+	c.kvMu.Lock()
+	c.nodesKV = kv
+	c.kvMu.Unlock()
+}
+
+// NodesKVForTest returns the current TIO_NODES KV handle.
+func (c *Connector) NodesKVForTest() jetstream.KeyValue {
+	return c.getNodesKV()
+}
+
+// LocksKVForTest returns the current TIO_LOCKS KV handle.
+func (c *Connector) LocksKVForTest() jetstream.KeyValue {
+	return c.getLocksKV()
+}
+
+// LeaseStateForTest returns the current lease generation, instanceId, revision,
+// and active status.
+func (c *Connector) LeaseStateForTest() (gen uint64, instID string, rev uint64, active bool) {
+	c.leaseMu.Lock()
+	defer c.leaseMu.Unlock()
+	return c.leaseGen, c.leaseInstanceID, c.leaseRev, c.leaseActive
+}
+
+// IsReconcilerLeaderForTest reports whether this node currently holds the
+// reconciler leader lock.
+func (c *Connector) IsReconcilerLeaderForTest() bool {
+	c.reconcileMu.Lock()
+	defer c.reconcileMu.Unlock()
+	return c.leaderHeld
+}
+
+// SetPauseLeaseRenewForTest pauses or resumes node lease heartbeat renewals and
+// post-fence recovery (for deterministic self-fence & partition tests).
+func (c *Connector) SetPauseLeaseRenewForTest(pause bool) {
+	c.pauseLeaseRenew.Store(pause)
+}
+
+// SetPauseLeaderRenewForTest pauses or resumes reconciler leader lock renewals.
+func (c *Connector) SetPauseLeaderRenewForTest(pause bool) {
+	c.pauseLeaderRenew.Store(pause)
+}
+
+// SetNodeLostPublishHookForTest installs an optional hook invoked right before
+// durable node-lost delivery publishes to TIO_MQTT (returning an error simulates
+// a lost PubAck / transient NATS failure).
+func (c *Connector) SetNodeLostPublishHookForTest(fn func(thingID string, rev uint64) error) {
+	if fn == nil {
+		c.nodeLostPublishHook.Store(nil)
+		return
+	}
+	c.nodeLostPublishHook.Store(&fn)
+}
+
+// SetReconcileBeforeHookForTest installs an optional hook invoked before each
+// worker reconciles thingID (for deterministic concurrent reconnect race tests).
+func (c *Connector) SetReconcileBeforeHookForTest(fn func(thingID string)) {
+	if fn == nil {
+		c.reconcileBeforeHook.Store(nil)
+		return
+	}
+	c.reconcileBeforeHook.Store(&fn)
+}
+
+// TriggerReconcileOnceForTest runs one synchronous reconciliation pass.
+func (c *Connector) TriggerReconcileOnceForTest(ctx context.Context) {
+	c.reconcileOnce(ctx)
 }

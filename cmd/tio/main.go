@@ -173,6 +173,10 @@ func main() {
 			MethodRespTTL:     cfg.Cluster.MethodRespTTL.Duration(),
 			BroadcastDownlink: cfg.Cluster.BroadcastDownlink,
 			InitTimeout:       cfg.Nats.JetStream.InitTimeout.Duration(),
+			HeartbeatInterval: cfg.Cluster.HeartbeatInterval.Duration(),
+			LeaseTTL:          cfg.Cluster.LeaseTTL.Duration(),
+			ReconcileInterval: cfg.Cluster.ReconcileInterval.Duration(),
+			ReconcileWorkers:  cfg.Cluster.ReconcileWorkers,
 		})
 		if err != nil {
 			log.Fatalf("Create cluster connector error: %v", err)
@@ -349,6 +353,11 @@ func main() {
 }
 
 func wireClusterServices(ctx context.Context, cc *cluster.Connector, shadowSvc shadow.Service, thingSvc thing.Service) {
+	if s, ok := shadowSvc.(interface {
+		UpdateConnStatusBatchSync(context.Context, []connector.ClientInfo) error
+	}); ok {
+		cc.SetSyncPresenceWriter(s.UpdateConnStatusBatchSync)
+	}
 	if s, ok := shadowSvc.(interface{ SetCacheInvalidator(func(string)) }); ok {
 		s.SetCacheInvalidator(func(thingID string) {
 			cc.PublishCacheInvalidate("shadow", thingID, "")

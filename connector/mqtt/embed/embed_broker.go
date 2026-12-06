@@ -772,20 +772,10 @@ func (b *Broker) EmitPresenceEventOnly(ci connector.ClientInfo) {
 	b.publishPresence(ci, false)
 }
 
-// publishPresence records the client's presence in the local cache and emits
-// the presence event to MQTT, local handlers and (if enabled) the bridge.
-func (b *Broker) publishPresence(ci connector.ClientInfo, publishRetained bool) {
-	if !isPublishPresent(ci.Username) {
-		return
-	}
-	if ci.PresenceEpoch == 0 {
-		ci.PresenceEpoch = b.presenceEpoch
-	}
-	if ci.PresenceRevision == 0 {
-		ci.PresenceRevision = b.presenceRevision.Add(1)
-	}
-	b.clients.Store(ci.Username, ci)
-
+// MarshalPresenceEvent encodes ci into the external presence payload using the
+// broker's configured codec (JSON or CBOR), preserving the exact external field
+// schema with no cluster-internal metadata.
+func (b *Broker) MarshalPresenceEvent(ci connector.ClientInfo) ([]byte, connector.PresenceEvent, error) {
 	evt := connector.PresenceEvent{
 		ThingId:          ci.Username,
 		ClientId:         ci.ClientId,
@@ -804,15 +794,47 @@ func (b *Broker) publishPresence(ci connector.ClientInfo, publishRetained bool) 
 		evt.Timestamp = ts.UnixMilli()
 		evt.TimestampUs = ts.UnixMicro()
 	}
+	if b.codec == nil {
+		return nil, evt, nil
+	}
+	payload, err := b.codec.Marshal(evt)
+	if err != nil {
+		return nil, evt, err
+	}
+	return payload, evt, nil
+}
 
-	var payload []byte
-	if b.codec != nil {
-		var err error
-		payload, err = b.codec.Marshal(evt)
-		if err != nil {
-			slog.Error("marshal presence event", "thingId", ci.Username, "error", err)
-			return
+// PublishLocalSimplePresence publishes a non-retained presence event on
+// tio/{thingId}/presence locally when presenceTopics is configured as "event".
+func (b *Broker) PublishLocalSimplePresence(thingId string, payload []byte) {
+	if b.PresenceTopicsPolicy() != config.PresenceTopicsEvent {
+		return
+	}
+	if svr := b.server(); svr != nil {
+		if err := svr.Publish(connector.TopicSimplePresence(thingId), payload, false, 1); err != nil {
+			slog.Error("publish simple presence event", "thingId", thingId, "error", err)
 		}
+	}
+}
+
+// publishPresence records the client's presence in the local cache and emits
+// the presence event to MQTT, local handlers and (if enabled) the bridge.
+func (b *Broker) publishPresence(ci connector.ClientInfo, publishRetained bool) {
+	if !isPublishPresent(ci.Username) {
+		return
+	}
+	if ci.PresenceEpoch == 0 {
+		ci.PresenceEpoch = b.presenceEpoch
+	}
+	if ci.PresenceRevision == 0 {
+		ci.PresenceRevision = b.presenceRevision.Add(1)
+	}
+	b.clients.Store(ci.Username, ci)
+
+	payload, evt, err := b.MarshalPresenceEvent(ci)
+	if err != nil {
+		slog.Error("marshal presence event", "thingId", ci.Username, "error", err)
+		return
 	}
 
 	if svr := b.server(); svr != nil {

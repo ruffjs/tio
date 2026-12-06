@@ -236,6 +236,25 @@ func (s *shadowSvc) HandleLocalPresence(ctx context.Context, ci connector.Client
 	}
 }
 
+// UpdateConnStatusBatchSync synchronously commits a batch of presence updates
+// guarded by (PresenceEpoch, PresenceRevision) and invalidates caches on
+// success. Used by durable cluster node-lost delivery so consumers only ack
+// after the database transaction commits.
+func (s *shadowSvc) UpdateConnStatusBatchSync(ctx context.Context, cis []connector.ClientInfo) error {
+	if len(cis) == 0 {
+		return nil
+	}
+	if err := s.repo.UpdateConnStatus(ctx, cis, false); err != nil {
+		metrics.DBErrors.WithLabelValues("presence", "update_conn_status").Inc()
+		return err
+	}
+	for _, ci := range cis {
+		s.cache.Del(ci.ClientId)
+		s.notifyCacheInvalidated(ci.ClientId)
+	}
+	return nil
+}
+
 // SubmitLocalPresence enqueues into the coalescing batch writer. Before Init
 // starts the writer it falls back to the synchronous path.
 func (s *shadowSvc) SubmitLocalPresence(ci connector.ClientInfo) {
