@@ -24,7 +24,7 @@ sources:
     type: embed-mqtt
     enabled: true
     options:
-      topic: $iothub/things/+/presence
+      topic: $iothub/events/things/+/presence
       qos: 1
   - name: src2
     type: embed-mqtt

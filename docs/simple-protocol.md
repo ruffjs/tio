@@ -25,7 +25,7 @@ protocol:
 
 创建时可省略字段；upsert 省略或传空字符串保留已有值；PATCH 省略或传 `null` 保持原值，传空字符串恢复默认值。网关的每个子设备独立配置。
 
-切换协议或编码时，暂停主动下发和设备业务消息，排空在途请求及会话旧消息，再更新配置、验证 Shadow get 和 Method 后恢复业务。配置在各节点缓存 2 秒，本节点写入立即失效；在途操作沿用原配置快照。集群应使用一致的部署配置及同一权威数据库，维护期间串行更新，并等待其他节点缓存过期。必要时使用 clean session，切换协议时清理旧 retained Presence。
+切换协议或编码时，暂停主动下发和设备业务消息，排空在途请求及会话旧消息，再更新配置、验证 Shadow get 和 Method 后恢复业务。配置在各节点缓存 2 秒，本节点写入立即失效；在途操作沿用原配置快照。集群应使用一致的部署配置及同一权威数据库，维护期间串行更新，并等待其他节点缓存过期。必要时使用 clean session，切换协议时清理旧 retained Presence（仅在开启 `connector.presenceRetained` 时需要）。
 
 ## Topic 和权限
 
@@ -61,12 +61,14 @@ subscribe:
 
 ## Presence
 
-三种模式都会为所有 Thing 发布在线状态，供后端服务对接：
+三种模式都会为所有 Thing 发布在线状态事件，供后端服务对接：
 
 | MQTT Topic | retain | 说明 |
 |---|---|---|
-| `$iothub/things/{thingId}/presence` | 是 | 当前在线状态快照 |
-| `$iothub/events/things/{thingId}/presence` | 否 | 上下线事件流 |
+| `$iothub/events/things/{thingId}/presence` | 否 | 上下线事件流（推荐） |
+| `$iothub/things/{thingId}/presence` | 是 | **即将移除（默认禁用）**。历史在线状态快照，仅在主配置设置 `connector.presenceRetained: true` 时发布，用于兼容老项目 MQTT 订阅方；不建议新业务接入，也不再针对其做额外优化。 |
+
+新对接的后端服务应统一订阅 `$iothub/events/things/+/presence` 获取上下线变更，并通过 HTTP API 查询当前在线状态快照。
 
 两个 Topic 的消息都包含 `timestamp`（Unix 毫秒）和 `timestampUs`（Unix 微秒），表示 Tio 观测到状态变更的同一时刻。需要微秒精度的消费者优先读取 `timestampUs`，处理旧消息时读取 `timestamp`。
 

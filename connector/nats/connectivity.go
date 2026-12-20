@@ -223,7 +223,9 @@ func (c *Connector) Remove(thingId string) error {
 		_ = c.kv.Delete(key)
 	}
 
-	_ = c.publishMqttLocked(connector.TopicPresence(thingId), 1, true, nil)
+	if c.presenceRetained {
+		_ = c.publishMqttLocked(connector.TopicPresence(thingId), 1, true, nil)
+	}
 
 	return nil
 }

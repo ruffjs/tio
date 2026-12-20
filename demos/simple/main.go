@@ -251,7 +251,7 @@ func run() (err error) {
 		return err
 	}
 	defer backend.Disconnect(250)
-	presenceTopic := "$iothub/things/" + id + "/presence"
+	presenceTopic := "$iothub/events/things/" + id + "/presence"
 	custom := p.prefix + "/custom/" + runID
 	for _, topic := range []string{presenceTopic, custom, p.prefix + "/data", p.prefix + "/event"} {
 		if err := subscribe(backend, topic, 1); err != nil {

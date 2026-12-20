@@ -83,7 +83,7 @@ func connectTioByMqtt() {
 }
 
 func receiveThingsPresence() {
-	topic := "$iothub/things/+/presence"
+	topic := "$iothub/events/things/+/presence"
 	err := mqttClient.Subscribe(topic, 0, func(c mqtt.Client, m mqtt.Message) {
 		slog.Info("[Receive Things presence]", "payload", m.Payload())
 	})

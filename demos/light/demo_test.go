@@ -192,7 +192,7 @@ func waitThingOnline(t *testing.T) {
 }
 
 func subscribePresence(t *testing.T, client *mqtttest.DeviceClient) {
-	err := client.Subscribe("$iothub/things/+/presence", 0, func(c mqtt.Client, m mqtt.Message) {
+	err := client.Subscribe("$iothub/events/things/+/presence", 0, func(c mqtt.Client, m mqtt.Message) {
 	})
 	require.NoError(t, err)
 }

@@ -96,7 +96,12 @@ func TestMain(m *testing.M) {
 	}
 
 	testCodec = deviceCodec
-	natsConnector, err = natsConn.NewConnector(cfg.Connector.Nats, deviceCodec, cfg.Protocol.Mode)
+	natsConnector, err = natsConn.NewConnector(
+		cfg.Connector.Nats,
+		deviceCodec,
+		cfg.Protocol.Mode,
+		natsConn.WithPresenceRetained(cfg.Connector.PresenceRetained),
+	)
 	if err != nil {
 		log.Fatal(err)
 	}

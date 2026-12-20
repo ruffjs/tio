@@ -206,12 +206,13 @@ func loadConfig(main *viper.Viper) (Config, error) {
 }
 
 type Connector struct {
-	Typ            string            `json:"type" mapstructure:"type"`
-	MqttClient     MqttClientConfig  `json:"mqttClient"`
-	MqttBroker     InnerMqttBroker   `json:"mqttBroker"`
-	Emqx           EmqxAdapterConfig `json:"emqx"`
-	NatsConfigFile string            `json:"natsConfigFile"`
-	Nats           NatsConfig        `json:"nats" mapstructure:"-"`
+	Typ              string            `json:"type" mapstructure:"type"`
+	PresenceRetained bool              `json:"presenceRetained" mapstructure:"presenceRetained"`
+	MqttClient       MqttClientConfig  `json:"mqttClient"`
+	MqttBroker       InnerMqttBroker   `json:"mqttBroker"`
+	Emqx             EmqxAdapterConfig `json:"emqx"`
+	NatsConfigFile   string            `json:"natsConfigFile"`
+	Nats             NatsConfig        `json:"nats" mapstructure:"-"`
 }
 
 type MqttClientConfig struct {

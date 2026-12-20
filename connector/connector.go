@@ -13,8 +13,13 @@ const (
 	TopicEventPresenceTmpl = "$iothub/events/things/{thingId}/presence"
 	TopicEventPresenceAll  = "$iothub/events/things/+/presence"
 
+	// Deprecated: retained presence snapshots on $iothub/things/{thingId}/presence
+	// are disabled by default and scheduled for removal. Use TopicEventPresenceTmpl
+	// / TopicEventPresenceAll for presence events and ConnectChecker / HTTP API for
+	// current online status snapshots.
 	TopicPresenceTmpl = "$iothub/things/{thingId}/presence"
-	TopicPresenceAll  = "$iothub/things/+/presence"
+	// Deprecated: see TopicPresenceTmpl.
+	TopicPresenceAll = "$iothub/things/+/presence"
 )
 
 const (
@@ -87,6 +92,9 @@ type PresenceEvent struct {
 	DisconnectReason string `json:"disconnectReason,omitzero"`
 }
 
+// Deprecated: retained presence snapshots on $iothub/things/{thingId}/presence
+// are disabled by default and scheduled for removal. Use TopicPresenceEvent for
+// presence events and ConnectChecker / HTTP API for current online status snapshots.
 func TopicPresence(thingId string) string {
 	return strings.ReplaceAll(TopicPresenceTmpl, "{thingId}", thingId)
 }

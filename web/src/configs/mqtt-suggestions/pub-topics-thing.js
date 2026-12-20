@@ -27,10 +27,10 @@ export default [
   },
   {
     name: "Custom Message",
-    code: "$iothub/user/things/{thingId}/presence",
+    code: "$iothub/events/things/{thingId}/presence",
     forServer: true,
     topicResolver: (params) => {
-      return `$iothub/things/${params.thingId}/presence`;
+      return `$iothub/events/things/${params.thingId}/presence`;
     },
     payloadType: "JSON",
     payloadResolver: (params) => {

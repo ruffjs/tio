@@ -47,6 +47,11 @@ protocol:
 connector:
   # Connector type: "nats" (embedded NATS server with MQTT gateway)
   type: nats
+  # Deprecated: publish retained presence snapshots to $iothub/things/{thingId}/presence.
+  # Disabled by default and scheduled for removal; enable only when legacy MQTT backends
+  # still subscribe to retained presence. New integrations should subscribe to
+  # $iothub/events/things/{thingId}/presence and query current status via HTTP API.
+  presenceRetained: false
 
 # Shadow (device state) configuration
 shadow:

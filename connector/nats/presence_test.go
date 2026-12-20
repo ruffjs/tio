@@ -23,10 +23,10 @@ func usernameAuthzFn(ctx connector.AuthContext) (connector.AuthResult, bool) {
 	return connector.AuthResult{Principal: ctx.Username, AuthMethod: "test"}, true
 }
 
-func newPresenceTestConnector(t *testing.T) *Connector {
+func newPresenceTestConnector(t *testing.T, opts ...Option) *Connector {
 	t.Helper()
 	cfg := testConnectorConfig(t)
-	c, err := NewConnector(cfg, testDeviceCodec(t), "legacy")
+	c, err := NewConnector(cfg, testDeviceCodec(t), "legacy", opts...)
 	if err != nil {
 		t.Fatalf("NewConnector: %v", err)
 	}
@@ -132,7 +132,7 @@ func TestPresenceDisconnectEvent(t *testing.T) {
 }
 
 func TestPresencePublishPreservesMicroseconds(t *testing.T) {
-	c := newPresenceTestConnector(t)
+	c := newPresenceTestConnector(t, WithPresenceRetained(true))
 	const thingID = "presence-clock"
 	topics := []string{connector.TopicPresenceEvent(thingID), connector.TopicPresence(thingID)}
 	subs := make([]*nats.Subscription, 0, len(topics))
@@ -162,6 +162,153 @@ func TestPresencePublishPreservesMicroseconds(t *testing.T) {
 			require.Equal(t, at.UnixMilli(), payload.Timestamp)
 			require.Equal(t, at.UnixMicro(), payload.TimestampUs)
 		}
+	}
+}
+
+func newPresenceRetainedTestConnector(t *testing.T, opts ...Option) *Connector {
+	t.Helper()
+	cfg := testConnectorConfig(t)
+	cfg.SuperUsers = []config.UserPassword{{Name: "$biz", Password: "password"}}
+	c, err := NewConnector(cfg, testDeviceCodec(t), "legacy", opts...)
+	require.NoError(t, err)
+	authz := func(ctx connector.AuthContext) (connector.AuthResult, bool) {
+		if ctx.Username == "$biz" {
+			return connector.AuthResult{Principal: "$biz", AuthMethod: "superuser-password"}, true
+		}
+		return connector.AuthResult{Principal: ctx.Username, AuthMethod: "test"}, true
+	}
+	require.NoError(t, c.ConfigureAuth(authz, nil))
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	t.Cleanup(cancel)
+	require.NoError(t, c.Start(ctx))
+	t.Cleanup(func() { _ = c.Shutdown() })
+	return c
+}
+
+func connectMqttObserver(t *testing.T, c *Connector, clientID string) mqtt.Client {
+	t.Helper()
+	opts := mqtt.NewClientOptions().
+		AddBroker(fmt.Sprintf("tcp://127.0.0.1:%d", getMqttPort(t, c.natsSvr))).
+		SetClientID(clientID).
+		SetUsername("$biz").
+		SetPassword("password").
+		SetCleanSession(true).
+		SetAutoReconnect(false).
+		SetConnectTimeout(3 * time.Second)
+	client := mqtt.NewClient(opts)
+	token := client.Connect()
+	require.True(t, token.WaitTimeout(5*time.Second))
+	require.NoError(t, token.Error())
+	t.Cleanup(func() { client.Disconnect(100) })
+	return client
+}
+
+func TestPresenceRetainedDisabledByDefault(t *testing.T) {
+	c := newPresenceRetainedTestConnector(t)
+	const thingID = "dev-no-retain"
+
+	eventSubj, err := MqttPublishTopicToNatsSubject(connector.TopicPresenceEvent(thingID))
+	require.NoError(t, err)
+	retainedSubj, err := MqttPublishTopicToNatsSubject(connector.TopicPresence(thingID))
+	require.NoError(t, err)
+
+	eventSub, err := c.AppConn().SubscribeSync(eventSubj)
+	require.NoError(t, err)
+	retainedSub, err := c.AppConn().SubscribeSync(retainedSubj)
+	require.NoError(t, err)
+	require.NoError(t, c.AppConn().Flush())
+
+	dev := connectDevice(t, c, thingID)
+	defer dev.Close()
+	waitForPresence(t, c, thingID, true)
+
+	msg, err := eventSub.NextMsg(2 * time.Second)
+	require.NoError(t, err)
+	var evt connector.PresenceEvent
+	require.NoError(t, c.deviceCodec.Unmarshal(msg.Data, &evt))
+	require.Equal(t, connector.EventConnected, evt.EventType)
+
+	_, err = retainedSub.NextMsg(200 * time.Millisecond)
+	require.ErrorIs(t, err, nats.ErrTimeout)
+
+	observer := connectMqttObserver(t, c, "obs-no-retain")
+	got := make(chan mqtt.Message, 1)
+	tok := observer.Subscribe(connector.TopicPresence(thingID), 1, func(_ mqtt.Client, m mqtt.Message) {
+		select {
+		case got <- m:
+		default:
+		}
+	})
+	require.True(t, tok.WaitTimeout(3*time.Second))
+	require.NoError(t, tok.Error())
+
+	select {
+	case m := <-got:
+		t.Fatalf("unexpected retained presence message: payload=%q retained=%v", string(m.Payload()), m.Retained())
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	require.NoError(t, c.Remove(thingID))
+	_, err = retainedSub.NextMsg(200 * time.Millisecond)
+	require.ErrorIs(t, err, nats.ErrTimeout)
+}
+
+func TestPresenceRetainedEnabled(t *testing.T) {
+	c := newPresenceRetainedTestConnector(t, WithPresenceRetained(true))
+	const thingID = "dev-retain"
+
+	retainedSubj, err := MqttPublishTopicToNatsSubject(connector.TopicPresence(thingID))
+	require.NoError(t, err)
+	retainedSub, err := c.AppConn().SubscribeSync(retainedSubj)
+	require.NoError(t, err)
+	require.NoError(t, c.AppConn().Flush())
+
+	dev := connectDevice(t, c, thingID)
+	waitForPresence(t, c, thingID, true)
+	// Wait until publishMqttPresence has finished publishing the retained message
+	// so the late MQTT observer reliably receives it as a retained snapshot.
+	_, err = retainedSub.NextMsg(2 * time.Second)
+	require.NoError(t, err)
+
+	observer := connectMqttObserver(t, c, "obs-retain-1")
+	got := make(chan mqtt.Message, 1)
+	tok := observer.Subscribe(connector.TopicPresence(thingID), 1, func(_ mqtt.Client, m mqtt.Message) {
+		select {
+		case got <- m:
+		default:
+		}
+	})
+	require.True(t, tok.WaitTimeout(3*time.Second))
+	require.NoError(t, tok.Error())
+
+	select {
+	case m := <-got:
+		require.True(t, m.Retained())
+		var evt connector.PresenceEvent
+		require.NoError(t, c.deviceCodec.Unmarshal(m.Payload(), &evt))
+		require.Equal(t, connector.EventConnected, evt.EventType)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for retained presence snapshot")
+	}
+
+	require.NoError(t, c.Remove(thingID))
+	dev.Close()
+
+	observerAfterRemove := connectMqttObserver(t, c, "obs-retain-2")
+	gotAfterRemove := make(chan mqtt.Message, 1)
+	tok = observerAfterRemove.Subscribe(connector.TopicPresence(thingID), 1, func(_ mqtt.Client, m mqtt.Message) {
+		select {
+		case gotAfterRemove <- m:
+		default:
+		}
+	})
+	require.True(t, tok.WaitTimeout(3*time.Second))
+	require.NoError(t, tok.Error())
+
+	select {
+	case m := <-gotAfterRemove:
+		t.Fatalf("expected cleared retained presence after Remove, got payload=%q retained=%v", string(m.Payload()), m.Retained())
+	case <-time.After(200 * time.Millisecond):
 	}
 }
 

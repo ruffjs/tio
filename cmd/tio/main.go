@@ -120,9 +120,17 @@ func main() {
 		log.Fatalf("Create codec error: %v", err)
 	}
 
-	natsConnector, err := natsConn.NewConnector(cfg.Connector.Nats, deviceCodec, cfg.Protocol.Mode)
+	natsConnector, err := natsConn.NewConnector(
+		cfg.Connector.Nats,
+		deviceCodec,
+		cfg.Protocol.Mode,
+		natsConn.WithPresenceRetained(cfg.Connector.PresenceRetained),
+	)
 	if err != nil {
 		log.Fatalf("Create NATS connector error: %v", err)
+	}
+	if cfg.Connector.PresenceRetained {
+		slog.Warn("connector.presenceRetained is deprecated and scheduled for removal; migrate subscribers to $iothub/events/things/{thingId}/presence and HTTP API")
 	}
 	var conn connector.Connector = natsConnector
 

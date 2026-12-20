@@ -39,8 +39,9 @@ type Connector struct {
 	presenceReconnect chan struct{}
 	pendingPresence   map[string]string
 
-	deviceCodec  codec.Codec
-	protocolMode string
+	deviceCodec      codec.Codec
+	protocolMode     string
+	presenceRetained bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -50,19 +51,36 @@ type Connector struct {
 	mu         sync.Mutex
 }
 
-func NewConnector(cfg config.NatsConfig, deviceCodec codec.Codec, protocolMode string) (*Connector, error) {
+// Option configures optional Connector behavior.
+type Option func(*Connector)
+
+// WithPresenceRetained enables publishing deprecated retained presence snapshots
+// to $iothub/things/{thingId}/presence for legacy MQTT subscribers.
+func WithPresenceRetained(enabled bool) Option {
+	return func(c *Connector) {
+		c.presenceRetained = enabled
+	}
+}
+
+func NewConnector(cfg config.NatsConfig, deviceCodec codec.Codec, protocolMode string, opts ...Option) (*Connector, error) {
 	if deviceCodec == nil {
 		return nil, errors.New("device codec is required")
 	}
 	if protocolMode != "legacy" && protocolMode != "simple" && protocolMode != "dual" {
 		return nil, fmt.Errorf("invalid protocol mode: %q", protocolMode)
 	}
-	return &Connector{
+	c := &Connector{
 		cfg:               cfg,
 		deviceCodec:       deviceCodec,
 		protocolMode:      protocolMode,
 		presenceReconnect: make(chan struct{}, 1),
-	}, nil
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c, nil
 }
 
 func (c *Connector) ConfigureAuth(authzFn connector.AuthzFn, bg connector.BindingGetter) error {
