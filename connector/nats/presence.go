@@ -248,7 +248,11 @@ func (c *Connector) trySyncLocalPresence(thingId, reason string) error {
 }
 
 func (c *Connector) presenceStreamEpoch() (int64, error) {
-	stream, err := c.js.StreamInfo("KV_" + presenceKVBucket)
+	return presenceStreamEpoch(c.js)
+}
+
+func presenceStreamEpoch(js nats.JetStreamContext) (int64, error) {
+	stream, err := js.StreamInfo("KV_" + presenceKVBucket)
 	if err != nil {
 		return 0, fmt.Errorf("get presence stream: %w", err)
 	}
@@ -283,13 +287,20 @@ func (c *Connector) writePresence(key string, data []byte, revision uint64, epoc
 }
 
 func (c *Connector) localConnections(user string) ([]*server.ConnInfo, error) {
+	return localConnections(c.ctx, c.natsSvr, user)
+}
+
+func localConnections(ctx context.Context, srv *NatsServer, user string) ([]*server.ConnInfo, error) {
+	if srv == nil {
+		return nil, fmt.Errorf("nats server is not running")
+	}
 	opts := server.ConnzOptions{Username: true, Account: AppAccountName, User: user, Limit: server.DefaultConnListSize}
 	var result []*server.ConnInfo
 	for {
-		if err := c.ctx.Err(); err != nil {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		page, err := c.natsSvr.Server().Connz(&opts)
+		page, err := srv.Server().Connz(&opts)
 		if err != nil {
 			return nil, err
 		}
@@ -377,25 +388,91 @@ func (c *Connector) startReconciliation(ctx context.Context) {
 	}
 }
 
+type presenceSnapshotEntry struct {
+	key      string
+	rec      PresenceRecord
+	revision uint64
+}
+
 func (c *Connector) reconcile() {
 	c.presenceMu.Lock()
-	defer c.presenceMu.Unlock()
 	if c.ctx.Err() != nil {
+		c.presenceMu.Unlock()
 		return
 	}
 	if c.natsSvr == nil || c.kv == nil {
+		c.presenceMu.Unlock()
 		return
 	}
-
 	for thingId, reason := range c.pendingPresence {
 		c.syncLocalPresence(thingId, reason)
 	}
+	ctx := c.ctx
+	srv := c.natsSvr
+	sysConn := c.sysConn
+	js := c.js
+	kv := c.kv
+	c.presenceMu.Unlock()
 
-	aliveServers := c.queryAliveServers()
-
-	conns, err := c.localConnections("")
+	// Read KV state without presenceMu so connect/disconnect events are not
+	// blocked behind scanning a large presence bucket. Shutdown can nil the
+	// connector fields after we release the lock, so only use the snapshots.
+	epoch, err := presenceStreamEpoch(js)
 	if err != nil {
-		slog.Error("reconcile: get connz", "error", err)
+		if ctx.Err() == nil {
+			slog.Error("reconcile: get presence stream", "error", err)
+		}
+		return
+	}
+	keys, err := kv.Keys(nats.Context(ctx))
+	if err != nil && err != nats.ErrNoKeysFound {
+		if ctx.Err() != nil {
+			return
+		}
+		slog.Error("reconcile: get KV keys", "error", err)
+		return
+	}
+	entries := make([]presenceSnapshotEntry, 0, len(keys))
+	for _, key := range keys {
+		if ctx.Err() != nil {
+			return
+		}
+		if _, ok := strings.CutPrefix(key, presenceKeyPrefix); !ok {
+			continue
+		}
+		entry, err := kv.Get(key)
+		if err != nil {
+			continue
+		}
+		var rec PresenceRecord
+		if json.Unmarshal(entry.Value(), &rec) != nil {
+			continue
+		}
+		entries = append(entries, presenceSnapshotEntry{key: key, rec: rec, revision: entry.Revision()})
+	}
+	if ctx.Err() != nil {
+		return
+	}
+
+	// Sample liveness and local connections after the KV snapshot so decisions
+	// are not based on state older than the records being checked.
+	needAlive := false
+	for _, e := range entries {
+		if e.rec.Connected && e.rec.ServerId != c.cfg.Server.ServerName {
+			needAlive = true
+			break
+		}
+	}
+	aliveServers := make(map[string]bool)
+	if needAlive {
+		aliveServers = c.queryAliveServersWith(ctx, srv, sysConn)
+	}
+
+	conns, err := localConnections(ctx, srv, "")
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Error("reconcile: get connz", "error", err)
+		}
 		return
 	}
 
@@ -408,30 +485,15 @@ func (c *Connector) reconcile() {
 		activeUsers[user] = true
 	}
 
-	epoch, err := c.presenceStreamEpoch()
-	if err != nil {
-		slog.Error("reconcile: get presence stream", "error", err)
-		return
-	}
-	keys, err := c.kv.Keys()
-	if err != nil && err != nats.ErrNoKeysFound {
-		slog.Error("reconcile: get KV keys", "error", err)
+	c.presenceMu.Lock()
+	defer c.presenceMu.Unlock()
+	if c.ctx.Err() != nil || c.natsSvr == nil || c.kv == nil {
 		return
 	}
 
-	for _, key := range keys {
-		user, ok := strings.CutPrefix(key, presenceKeyPrefix)
-		if !ok {
-			continue
-		}
-		entry, err := c.kv.Get(key)
-		if err != nil {
-			continue
-		}
-		var rec PresenceRecord
-		if json.Unmarshal(entry.Value(), &rec) != nil {
-			continue
-		}
+	for _, e := range entries {
+		user := strings.TrimPrefix(e.key, presenceKeyPrefix)
+		rec := e.rec
 		active := activeUsers[user]
 		delete(activeUsers, user)
 
@@ -452,12 +514,12 @@ func (c *Connector) reconcile() {
 			rec.Connected = false
 			rec.TimestampUs = now.UnixMicro()
 			data, _ := json.Marshal(rec, json.Deterministic(true), json.FormatNilMapAsNull(true), json.FormatNilSliceAsNull(true))
-			revision, epoch, err := c.writePresence(key, data, entry.Revision(), epoch)
+			revision, epoch, err := c.writePresence(e.key, data, e.revision, epoch)
 			if errors.Is(err, nats.ErrKeyExists) {
 				continue
 			}
 			if err != nil {
-				slog.Error("reconcile: put stale presence", "key", key, "error", err)
+				slog.Error("reconcile: put stale presence", "key", e.key, "error", err)
 				continue
 			}
 
@@ -483,24 +545,28 @@ func (c *Connector) isSingleNode() bool {
 }
 
 func (c *Connector) queryAliveServers() map[string]bool {
+	return c.queryAliveServersWith(c.ctx, c.natsSvr, c.sysConn)
+}
+
+func (c *Connector) queryAliveServersWith(ctx context.Context, srv *NatsServer, sysConn *nats.Conn) map[string]bool {
 	result := make(map[string]bool)
 
-	if c.natsSvr != nil {
-		v, err := c.natsSvr.Server().Varz(nil)
+	if srv != nil {
+		v, err := srv.Server().Varz(nil)
 		if err == nil && v != nil {
 			result[v.Name] = true
 		}
 	}
 
 	// A single node only knows itself: asking $SYS only adds latency.
-	if c.sysConn != nil && !c.isSingleNode() {
-		for name := range c.requestAliveServers("$SYS.REQ.SERVER.PING", systemRequestTimeout) {
+	if ctx.Err() == nil && sysConn != nil && !c.isSingleNode() {
+		for name := range requestAliveServersFrom(sysConn, "$SYS.REQ.SERVER.PING", systemRequestTimeout) {
 			result[name] = true
 		}
 	}
 
-	if len(result) == 0 && c.natsSvr != nil {
-		v, _ := c.natsSvr.Server().Varz(nil)
+	if len(result) == 0 && srv != nil {
+		v, _ := srv.Server().Varz(nil)
 		if v != nil {
 			result[v.Name] = true
 		}
@@ -510,18 +576,25 @@ func (c *Connector) queryAliveServers() map[string]bool {
 }
 
 func (c *Connector) requestAliveServers(subject string, timeout time.Duration) map[string]bool {
+	return requestAliveServersFrom(c.sysConn, subject, timeout)
+}
+
+func requestAliveServersFrom(sysConn *nats.Conn, subject string, timeout time.Duration) map[string]bool {
 	result := make(map[string]bool)
+	if sysConn == nil {
+		return result
+	}
 	inbox := nats.NewInbox()
-	sub, err := c.sysConn.SubscribeSync(inbox)
+	sub, err := sysConn.SubscribeSync(inbox)
 	if err != nil {
 		return result
 	}
 	defer sub.Unsubscribe()
 
-	if err := c.sysConn.PublishRequest(subject, inbox, nil); err != nil {
+	if err := sysConn.PublishRequest(subject, inbox, nil); err != nil {
 		return result
 	}
-	if err := c.sysConn.Flush(); err != nil {
+	if err := sysConn.Flush(); err != nil {
 		return result
 	}
 

@@ -83,7 +83,7 @@ func (a *NatsAuthenticator) registerInternalAppUser(c server.ClientAuthenticatio
 		Account:  a.appAcc,
 		Permissions: &server.Permissions{
 			Publish: &server.SubjectPermission{
-				Allow: []string{"$iothub.>", "$tio.>", "$JS.API.>", "$KV.>", "_INBOX.>", "tio.>"},
+				Allow: []string{"$iothub.>", "$tio.>", "$JS.API.>", "$JS.FC.>", "$KV.>", "_INBOX.>", "tio.>"},
 			},
 			Subscribe: &server.SubjectPermission{
 				Allow: []string{"$iothub.>", "$tio.>", "$JS.API.>", "_INBOX.>", "$KV.>", "tio.>"},

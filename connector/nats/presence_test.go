@@ -535,6 +535,111 @@ func TestPresenceScanAllConnections(t *testing.T) {
 	require.Len(t, filtered, 1)
 }
 
+func TestReconcileDoesNotHoldPresenceLockWhileScanningKV(t *testing.T) {
+	c := newPresenceTestConnector(t)
+	first := connectDevice(t, c, "first-device")
+	defer first.Close()
+	waitForPresence(t, c, "first-device", true)
+
+	blocked := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	base := c.kv
+	c.presenceMu.Lock()
+	c.kv = &blockingGetKV{
+		KeyValue: base,
+		key:      presenceKeyPrefix + "first-device",
+		block: func() {
+			once.Do(func() { close(blocked) })
+			<-release
+		},
+	}
+	c.presenceMu.Unlock()
+	defer func() {
+		c.presenceMu.Lock()
+		c.kv = base
+		c.presenceMu.Unlock()
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		c.reconcile()
+		close(done)
+	}()
+	<-blocked
+
+	second := connectDevice(t, c, "second-device")
+	defer second.Close()
+	deadline := time.After(3 * time.Second)
+	for {
+		connected, err := c.IsConnected("second-device")
+		if err == nil && connected {
+			break
+		}
+		select {
+		case <-deadline:
+			close(release)
+			t.Fatal("presence connect blocked while reconcile scanned KV")
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("reconcile did not finish after releasing KV get")
+	}
+}
+
+func TestReconcileShutdownWhileScanningKV(t *testing.T) {
+	c := newPresenceTestConnector(t)
+	first := connectDevice(t, c, "shutdown-device")
+	waitForPresence(t, c, "shutdown-device", true)
+
+	blocked := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	base := c.kv
+	c.presenceMu.Lock()
+	c.kv = &blockingGetKV{
+		KeyValue: base,
+		key:      presenceKeyPrefix + "shutdown-device",
+		block: func() {
+			once.Do(func() { close(blocked) })
+			<-release
+		},
+	}
+	c.presenceMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		c.reconcile()
+		close(done)
+	}()
+	<-blocked
+	require.NoError(t, c.Shutdown())
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("reconcile did not stop after shutdown and KV release")
+	}
+	first.Close()
+}
+
+type blockingGetKV struct {
+	nats.KeyValue
+	key   string
+	block func()
+}
+
+func (kv *blockingGetKV) Get(key string) (nats.KeyValueEntry, error) {
+	if key == kv.key {
+		kv.block()
+	}
+	return kv.KeyValue.Get(key)
+}
+
 // Interleave a competing node's write with the real JetStream CAS operation.
 type interleavedPresenceKV struct {
 	nats.KeyValue

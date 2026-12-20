@@ -27,12 +27,27 @@ func TestNatsAuthenticator_InternalAppClientAuth(t *testing.T) {
 	sysAcc, _ := s.Server().LookupAccount(SysAccountName)
 	authn.SetAccounts(appAcc, sysAcc)
 
-	nc, err := nats.Connect(s.ClientURL(), nats.UserInfo(appClient.User, appClient.Password), nats.Name("app-client"), nats.Timeout(2*time.Second))
+	asyncErr := make(chan error, 1)
+	nc, err := nats.Connect(s.ClientURL(), nats.UserInfo(appClient.User, appClient.Password), nats.Name("app-client"), nats.Timeout(2*time.Second),
+		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+			select {
+			case asyncErr <- err:
+			default:
+			}
+		}))
 	require.NoError(t, err)
 	defer nc.Close()
 
 	err = nc.Publish("$iothub.things.test-device/shadows/name/default/update", []byte("test"))
 	require.NoError(t, err)
+	err = nc.Publish("$JS.FC.KV_TIO_PRESENCE.test-stream.consumer", []byte("test"))
+	require.NoError(t, err)
+	require.NoError(t, nc.FlushTimeout(time.Second))
+	select {
+	case err := <-asyncErr:
+		t.Fatalf("unexpected NATS error: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
 }
 
 func TestNatsAuthenticator_InternalSysClientAuth(t *testing.T) {
