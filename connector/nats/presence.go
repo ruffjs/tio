@@ -623,6 +623,9 @@ func (c *Connector) syncLocalPresenceHeld(thingId, reason string, allowConnzFall
 		}
 		if !errors.Is(err, nats.ErrKeyExists) {
 			slog.Error("update local presence", "thingId", thingId, "error", err)
+			if errors.Is(err, nats.ErrTimeout) || errors.Is(err, context.DeadlineExceeded) {
+				c.recordPendingPresence(thingId, reason)
+			}
 			return
 		}
 	}
@@ -903,6 +906,56 @@ type presenceSnapshotEntry struct {
 	revision uint64
 }
 
+func snapshotPresenceEntries(ctx context.Context, kv nats.KeyValue) ([]presenceSnapshotEntry, error) {
+	watcher, err := kv.WatchAll(nats.Context(ctx), nats.IgnoreDeletes())
+	if err != nil {
+		return nil, err
+	}
+	defer watcher.Stop()
+
+	byKey := make(map[string]presenceSnapshotEntry)
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case entry, ok := <-watcher.Updates():
+			if !ok {
+				select {
+				case err := <-watcher.Error():
+					if err != nil {
+						return nil, err
+					}
+				default:
+				}
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				return nil, errors.New("presence KV snapshot interrupted before completion")
+			}
+			if entry == nil {
+				entries := make([]presenceSnapshotEntry, 0, len(byKey))
+				for _, e := range byKey {
+					entries = append(entries, e)
+				}
+				return entries, nil
+			}
+			key := entry.Key()
+			if _, ok := strings.CutPrefix(key, presenceKeyPrefix); !ok {
+				continue
+			}
+			var rec PresenceRecord
+			if json.Unmarshal(entry.Value(), &rec) != nil {
+				continue
+			}
+			byKey[key] = presenceSnapshotEntry{
+				key:      key,
+				rec:      rec,
+				revision: entry.Revision(),
+			}
+		}
+	}
+}
+
 func (c *Connector) reconcile() {
 	c.presenceMu.RLock()
 	if c.ctx == nil || c.ctx.Err() != nil || c.natsSvr == nil || c.kv == nil {
@@ -930,31 +983,12 @@ func (c *Connector) reconcile() {
 		}
 		return
 	}
-	keys, err := kv.Keys(nats.Context(ctx))
-	if err != nil && !errors.Is(err, nats.ErrNoKeysFound) {
-		if ctx.Err() != nil {
-			return
+	entries, err := snapshotPresenceEntries(ctx, kv)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Error("reconcile: snapshot presence KV", "error", err)
 		}
-		slog.Error("reconcile: get KV keys", "error", err)
 		return
-	}
-	entries := make([]presenceSnapshotEntry, 0, len(keys))
-	for _, key := range keys {
-		if ctx.Err() != nil {
-			return
-		}
-		if _, ok := strings.CutPrefix(key, presenceKeyPrefix); !ok {
-			continue
-		}
-		entry, err := kv.Get(key)
-		if err != nil {
-			continue
-		}
-		var rec PresenceRecord
-		if json.Unmarshal(entry.Value(), &rec) != nil {
-			continue
-		}
-		entries = append(entries, presenceSnapshotEntry{key: key, rec: rec, revision: entry.Revision()})
 	}
 	if ctx.Err() != nil {
 		return

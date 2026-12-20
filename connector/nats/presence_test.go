@@ -853,6 +853,42 @@ func (kv *blockingGetKV) Get(key string) (nats.KeyValueEntry, error) {
 	return kv.KeyValue.Get(key)
 }
 
+func (kv *blockingGetKV) WatchAll(opts ...nats.WatchOpt) (nats.KeyWatcher, error) {
+	w, err := kv.KeyValue.WatchAll(opts...)
+	if err != nil {
+		return nil, err
+	}
+	ch := make(chan nats.KeyValueEntry)
+	ctx := w.Context()
+	go func() {
+		defer close(ch)
+		for entry := range w.Updates() {
+			if entry != nil && entry.Key() == kv.key {
+				kv.block()
+			}
+			if ctx != nil {
+				select {
+				case ch <- entry:
+				case <-ctx.Done():
+					return
+				}
+			} else {
+				ch <- entry
+			}
+		}
+	}()
+	return &blockingKeyWatcher{KeyWatcher: w, updates: ch}, nil
+}
+
+type blockingKeyWatcher struct {
+	nats.KeyWatcher
+	updates <-chan nats.KeyValueEntry
+}
+
+func (w *blockingKeyWatcher) Updates() <-chan nats.KeyValueEntry {
+	return w.updates
+}
+
 // Interleave a competing node's write with the real JetStream CAS operation.
 type interleavedPresenceKV struct {
 	nats.KeyValue
@@ -1016,12 +1052,50 @@ func TestPresenceDoesNotRetryOtherWriteErrors(t *testing.T) {
 	defer func() { c.kv = base; c.presenceHandler = nil }()
 	_, err := base.Put(presenceKeyPrefix+"moving-device", []byte(`{"thingId":"moving-device","connected":false}`))
 	require.NoError(t, err)
-	kv := &interleavedPresenceKV{KeyValue: base, writeErr: nats.ErrTimeout}
+	kv := &interleavedPresenceKV{KeyValue: base, writeErr: nats.ErrAuthorization}
 	c.kv = kv
 	c.presenceHandler = func(connector.ClientInfo) { t.Error("notification for failed write") }
 	c.syncLocalPresence("moving-device", "")
 	require.Equal(t, 1, kv.writes)
 	require.Empty(t, c.pendingPresence)
+}
+
+func TestPresenceDefersTransientTimeoutToPending(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "nats timeout", err: nats.ErrTimeout},
+		{name: "context deadline", err: context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newPresenceTestConnector(t)
+			nc := connectDevice(t, c, "timeout-device")
+			defer nc.Close()
+			waitForPresence(t, c, "timeout-device", true)
+
+			c.presenceMu.Lock()
+			base := c.kv
+			_, err := base.Put(presenceKeyPrefix+"timeout-device", []byte(`{"thingId":"timeout-device","connected":false}`))
+			require.NoError(t, err)
+			kv := &interleavedPresenceKV{KeyValue: base, writeErr: tc.err}
+			c.kv = kv
+			c.syncLocalPresence("timeout-device", "")
+			writes := kv.writes
+			c.kv = base
+			c.presenceMu.Unlock()
+
+			require.Equal(t, 1, writes)
+			require.NotZero(t, c.pendingPresenceGen("timeout-device"))
+
+			// Reconcile drains pendingPresence and heals the stale record.
+			c.reconcile()
+			connected, err := c.IsConnected("timeout-device")
+			require.NoError(t, err)
+			require.True(t, connected)
+			require.Zero(t, c.pendingPresenceGen("timeout-device"))
+		})
+	}
 }
 
 func TestIsSingleNode(t *testing.T) {
