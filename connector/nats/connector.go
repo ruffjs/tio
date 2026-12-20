@@ -13,8 +13,14 @@ import (
 	"ruff.io/tio/connector"
 	"ruff.io/tio/pkg/codec"
 
-	server "github.com/nats-io/nats-server/v2/server"
+	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+)
+
+const (
+	clusterRoutesTimeout  = 30 * time.Second
+	jetStreamReadyTimeout = 10 * time.Second
+	clusterPollInterval   = 200 * time.Millisecond
 )
 
 type Connector struct {
@@ -108,6 +114,11 @@ func (c *Connector) Start(ctx context.Context) error {
 	}
 	c.auth.SetAccounts(appAcc, sysAcc)
 
+	if err := c.waitForClusterReady(ctx); err != nil {
+		c.cleanupLocked()
+		return fmt.Errorf("wait for cluster ready: %w", err)
+	}
+
 	if err := c.startServerAndClients(ctx); err != nil {
 		return err
 	}
@@ -115,6 +126,58 @@ func (c *Connector) Start(ctx context.Context) error {
 	c.started = true
 	c.natsSvr.logStartup()
 	return nil
+}
+
+// waitForClusterReady waits for configured peers and the JetStream meta
+// leader. Timeouts log a warning and continue, so surviving nodes can start
+// with JetStream quorum even when a configured peer is down.
+func (c *Connector) waitForClusterReady(ctx context.Context) error {
+	if len(c.cfg.Server.Routes) == 0 {
+		return nil
+	}
+	srv := c.natsSvr.Server()
+	seen := make(map[string]struct{}, len(c.cfg.Server.Routes))
+	for _, r := range c.cfg.Server.Routes {
+		seen[r] = struct{}{}
+	}
+	want := len(seen)
+	ok, err := waitReady(ctx, clusterRoutesTimeout, func() bool {
+		return srv.NumRoutes() >= want
+	})
+	if err != nil {
+		return err
+	}
+	if !ok {
+		slog.Warn("NATS cluster routes not formed before timeout, continuing",
+			"routes", srv.NumRoutes(), "want", want)
+	}
+	ok, err = waitReady(ctx, jetStreamReadyTimeout, srv.JetStreamIsCurrent)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		slog.Warn("JetStream meta leader not current before timeout, continuing")
+	}
+	return nil
+}
+
+func waitReady(ctx context.Context, timeout time.Duration, ready func() bool) (bool, error) {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(clusterPollInterval)
+	defer ticker.Stop()
+	for {
+		if ready() {
+			return true, nil
+		}
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-deadline.C:
+			return ready(), nil
+		case <-ticker.C:
+		}
+	}
 }
 
 // StartServerOnly starts the embedded NATS server and configures the

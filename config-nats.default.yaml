@@ -45,6 +45,13 @@ server:
   # At six consumers per device, a 10,000-device fleet leaves 20,000 slots of headroom.
   # A stream or account can set its own limit. 0 uses the NATS default, -1 disables the default limit.
   jetStreamDefaultMaxConsumers: 80000
+  # Keep MQTT QoS 1/2 subscription consumers in memory instead of the stream's file store.
+  # Off by default so persistent sessions (clean session=false) keep their consumers
+  # across a broker restart. Enable when all MQTT clients use clean session=true: their
+  # consumers are deleted on disconnect and lose nothing, and this avoids a disk write
+  # per subscribe/unsubscribe. Consumers created by native NATS JetStream clients are
+  # NOT affected and still honor their own Durable/MemoryStorage.
+  mqttConsumerMemoryStorage: false
   # Number of stream replicas for MQTT message persistence
   # For single-node: 1
   # For cluster: 3 (recommended for high availability)

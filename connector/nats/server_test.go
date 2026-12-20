@@ -284,6 +284,19 @@ func TestServerName(t *testing.T) {
 	}
 }
 
+func TestMqttConsumerMemoryStorageOption(t *testing.T) {
+	cfg := testServerConfig(t)
+	cfg.MqttConsumerMemoryStorage = true
+	opts, err := buildServerOptions(cfg, nil)
+	require.NoError(t, err)
+	require.True(t, opts.MQTT.ConsumerMemoryStorage)
+
+	cfg.MqttConsumerMemoryStorage = false
+	opts, err = buildServerOptions(cfg, nil)
+	require.NoError(t, err)
+	require.False(t, opts.MQTT.ConsumerMemoryStorage)
+}
+
 func TestStoreDirUsed(t *testing.T) {
 	cfg := testServerConfig(t)
 	s, err := StartNatsServer(cfg, &allowAllAuth{})

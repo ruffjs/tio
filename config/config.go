@@ -270,7 +270,8 @@ type NatsServerConfig struct {
 	WebsocketTLS       NatsTLSConfig `json:"websocketTls"`
 	RouteTLS           NatsTLSConfig `json:"routeTls"`
 
-	JetStreamDefaultMaxConsumers int `json:"jetStreamDefaultMaxConsumers"`
+	JetStreamDefaultMaxConsumers int  `json:"jetStreamDefaultMaxConsumers"`
+	MqttConsumerMemoryStorage    bool `json:"mqttConsumerMemoryStorage"`
 }
 
 type NatsTLSConfig struct {

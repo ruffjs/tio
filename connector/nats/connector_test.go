@@ -2,6 +2,8 @@ package nats
 
 import (
 	"context"
+	"errors"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -51,6 +53,56 @@ func newTestConnector(t *testing.T) *Connector {
 	}
 	t.Cleanup(func() { _ = c.Shutdown() })
 	return c
+}
+
+func TestWaitReady(t *testing.T) {
+	ok, err := waitReady(context.Background(), time.Second, func() bool { return true })
+	if err != nil || !ok {
+		t.Fatalf("immediately ready: ok=%v err=%v", ok, err)
+	}
+
+	ok, err = waitReady(context.Background(), 20*time.Millisecond, func() bool { return false })
+	if err != nil || ok {
+		t.Fatalf("timeout: ok=%v err=%v", ok, err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = waitReady(ctx, time.Second, func() bool { return false })
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled: err=%v, want context.Canceled", err)
+	}
+}
+
+func TestStartClusterWaitHonorsContext(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+
+	cfg := testConnectorConfig(t)
+	cfg.Server.ClusterPort = port
+	cfg.Server.Routes = []string{"nats://127.0.0.1:1"}
+	c, err := NewConnector(cfg, testDeviceCodec(t), "legacy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ConfigureAuth(allowAllAuthzFn, nil); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	err = c.Start(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Start error = %v, want context.DeadlineExceeded", err)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Fatalf("Start took %v after context timeout", time.Since(start))
+	}
 }
 
 func TestConnectorFullLifecycle(t *testing.T) {

@@ -191,8 +191,9 @@ func buildServerOptions(cfg config.NatsServerConfig, authn server.Authentication
 
 	if cfg.MqttPort != 0 {
 		opts.MQTT = server.MQTTOpts{
-			Port:           cfg.MqttPort,
-			StreamReplicas: cfg.MqttStreamReplicas,
+			Port:                  cfg.MqttPort,
+			StreamReplicas:        cfg.MqttStreamReplicas,
+			ConsumerMemoryStorage: cfg.MqttConsumerMemoryStorage,
 		}
 	}
 
