@@ -173,7 +173,7 @@ func buildServerOptions(cfg config.NatsServerConfig, authn server.Authentication
 		}
 
 		if len(cfg.Routes) > 0 {
-			routes, err := parseRoutes(cfg.Routes)
+			routes, err := parseRoutes(cfg.Routes, cfg.ClusterUser, cfg.ClusterPassword)
 			if err != nil {
 				return nil, fmt.Errorf("parse routes: %w", err)
 			}
@@ -253,12 +253,15 @@ func buildServerOptions(cfg config.NatsServerConfig, authn server.Authentication
 	return opts, nil
 }
 
-func parseRoutes(routes []string) ([]*url.URL, error) {
+func parseRoutes(routes []string, clusterUser, clusterPassword string) ([]*url.URL, error) {
 	var urls []*url.URL
 	for _, r := range routes {
 		u, err := url.Parse(r)
 		if err != nil {
 			return nil, fmt.Errorf("parse route %q: %w", r, err)
+		}
+		if clusterUser != "" && u.User == nil {
+			u.User = url.UserPassword(clusterUser, clusterPassword)
 		}
 		urls = append(urls, u)
 	}

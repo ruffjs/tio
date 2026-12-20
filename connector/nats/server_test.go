@@ -445,3 +445,30 @@ func TestMqttGatewayPortListening(t *testing.T) {
 	}
 	conn.Close()
 }
+
+func TestParseRoutesInjectsClusterCredentials(t *testing.T) {
+	urls, err := parseRoutes(
+		[]string{"nats://node2:6222", "nats://custom:secret@node3:6222"},
+		"$tio-route",
+		"public",
+	)
+	require.NoError(t, err)
+	require.Len(t, urls, 2)
+	require.NotNil(t, urls[0].User)
+	require.Equal(t, "$tio-route", urls[0].User.Username())
+	pass, ok := urls[0].User.Password()
+	require.True(t, ok)
+	require.Equal(t, "public", pass)
+
+	// Explicit credentials in a route URL must be preserved.
+	require.NotNil(t, urls[1].User)
+	require.Equal(t, "custom", urls[1].User.Username())
+	pass2, ok := urls[1].User.Password()
+	require.True(t, ok)
+	require.Equal(t, "secret", pass2)
+
+	// Empty clusterUser leaves URLs without credentials.
+	noAuth, err := parseRoutes([]string{"nats://node2:6222"}, "", "")
+	require.NoError(t, err)
+	require.Nil(t, noAuth[0].User)
+}

@@ -1098,6 +1098,13 @@ func TestPresenceDefersTransientTimeoutToPending(t *testing.T) {
 	}
 }
 
+func TestIsPresenceCASConflict(t *testing.T) {
+	require.True(t, isPresenceCASConflict(nats.ErrKeyExists))
+	require.True(t, isPresenceCASConflict(nats.ErrKeyRevisionMismatch))
+	require.False(t, isPresenceCASConflict(nats.ErrTimeout))
+	require.False(t, isPresenceCASConflict(nil))
+}
+
 func TestIsSingleNode(t *testing.T) {
 	cases := []struct {
 		name string

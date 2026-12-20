@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"log"
 	"log/slog"
@@ -323,12 +324,39 @@ func startHttpSvr(ctx context.Context, cfg config.Config, container *restful.Con
 	}
 }
 
+const mysqlMigrateLockName = "tio_auto_migrate"
+const mysqlMigrateLockTimeoutSec = 60
+
 func autoMigrate(conn *gorm.DB) {
-	err := conn.AutoMigrate(
-		&thing.Entity{},
-		&shadow.Entity{},
-		&shadow.ConnStatusEntity{},
-	)
+	run := func(tx *gorm.DB) error {
+		return tx.AutoMigrate(
+			&thing.Entity{},
+			&shadow.Entity{},
+			&shadow.ConnStatusEntity{},
+		)
+	}
+	var err error
+	if conn.Dialector.Name() == "mysql" {
+		// Serialize schema migration across simultaneously starting cluster nodes
+		// using a session-scoped MySQL advisory lock on a single pinned connection.
+		err = conn.Connection(func(tx *gorm.DB) error {
+			var locked sql.NullInt64
+			if err := tx.Raw("SELECT GET_LOCK(?, ?)", mysqlMigrateLockName, mysqlMigrateLockTimeoutSec).Scan(&locked).Error; err != nil {
+				return fmt.Errorf("acquire mysql migration lock: %w", err)
+			}
+			if !locked.Valid || locked.Int64 != 1 {
+				return fmt.Errorf("timed out acquiring mysql migration lock %q", mysqlMigrateLockName)
+			}
+			defer func() {
+				if err := tx.Exec("SELECT RELEASE_LOCK(?)", mysqlMigrateLockName).Error; err != nil {
+					slog.Warn("release mysql migration lock", "error", err)
+				}
+			}()
+			return run(tx)
+		})
+	} else {
+		err = run(conn)
+	}
 	if err != nil {
 		log.Fatalf("auto migrate db error: %v", err)
 	}

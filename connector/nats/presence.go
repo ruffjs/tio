@@ -602,6 +602,10 @@ func (c *Connector) syncLocalPresenceSharded(thingId, reason string, allowConnzF
 	c.syncLocalPresenceHeld(thingId, reason, allowConnzFallback)
 }
 
+func isPresenceCASConflict(err error) bool {
+	return errors.Is(err, nats.ErrKeyExists) || errors.Is(err, nats.ErrKeyRevisionMismatch)
+}
+
 // Call with presenceMu (Lock or RLock) and thingShardMu[shard] held.
 func (c *Connector) syncLocalPresenceHeld(thingId, reason string, allowConnzFallback bool) {
 	// If a prior event for this thingId was dropped or deferred, force a Connz
@@ -621,7 +625,7 @@ func (c *Connector) syncLocalPresenceHeld(thingId, reason string, allowConnzFall
 			}
 			return
 		}
-		if !errors.Is(err, nats.ErrKeyExists) {
+		if !isPresenceCASConflict(err) {
 			slog.Error("update local presence", "thingId", thingId, "error", err)
 			if errors.Is(err, nats.ErrTimeout) || errors.Is(err, context.DeadlineExceeded) {
 				c.recordPendingPresence(thingId, reason)
@@ -1070,7 +1074,7 @@ func (c *Connector) reconcileDeadServerEntry(e presenceSnapshotEntry, epoch int6
 	rec.TimestampUs = now.UnixMicro()
 	data, _ := json.Marshal(rec, json.Deterministic(true), json.FormatNilMapAsNull(true), json.FormatNilSliceAsNull(true))
 	revision, epoch, err := c.writePresence(e.key, data, e.revision, epoch)
-	if errors.Is(err, nats.ErrKeyExists) {
+	if isPresenceCASConflict(err) {
 		return
 	}
 	if err != nil {

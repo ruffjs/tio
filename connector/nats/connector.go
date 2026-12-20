@@ -178,14 +178,14 @@ func (c *Connector) waitForClusterReady(ctx context.Context) error {
 	}
 	want := len(seen)
 	ok, err := waitReady(ctx, clusterRoutesTimeout, func() bool {
-		return srv.NumRoutes() >= want
+		return countConnectedRoutePeers(srv) >= want
 	})
 	if err != nil {
 		return err
 	}
 	if !ok {
 		slog.Warn("NATS cluster routes not formed before timeout, continuing",
-			"routes", srv.NumRoutes(), "want", want)
+			"peers", countConnectedRoutePeers(srv), "routes", srv.NumRoutes(), "want", want)
 	}
 	ok, err = waitReady(ctx, jetStreamReadyTimeout, srv.JetStreamIsCurrent)
 	if err != nil {
@@ -195,6 +195,27 @@ func (c *Connector) waitForClusterReady(ctx context.Context) error {
 		slog.Warn("JetStream meta leader not current before timeout, continuing")
 	}
 	return nil
+}
+
+// countConnectedRoutePeers counts unique remote servers connected via routes.
+// NATS route pooling opens multiple TCP connections per peer (4 by default), so
+// srv.NumRoutes() cannot be compared directly against the peer count.
+func countConnectedRoutePeers(srv *server.Server) int {
+	rz, err := srv.Routez(nil)
+	if err != nil || rz == nil {
+		return 0
+	}
+	peers := make(map[string]struct{}, len(rz.Routes))
+	for _, r := range rz.Routes {
+		id := r.RemoteID
+		if id == "" {
+			id = r.RemoteName
+		}
+		if id != "" {
+			peers[id] = struct{}{}
+		}
+	}
+	return len(peers)
 }
 
 func waitReady(ctx context.Context, timeout time.Duration, ready func() bool) (bool, error) {
