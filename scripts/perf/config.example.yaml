@@ -1,0 +1,39 @@
+# Copy this file to a run directory next to the tio binary, for example:
+#   mkdir -p /tmp/tio-perf && cp scripts/perf/config.example.yaml /tmp/tio-perf/config.yaml
+#   cp scripts/perf/nats.example.yaml /tmp/tio-perf/nats.yaml
+#   cd /tmp/tio-perf && /path/to/tio
+#
+# tio reads config.yaml from the process working directory.
+
+api:
+  port: 19000
+  cors: false
+  basicAuth:
+    name: admin
+    password: public
+
+db:
+  type: sqlite
+  sqlite:
+    # Single-process local load tests can use in-memory SQLite.
+    # For multi-process or persistent measurements use MySQL instead.
+    filePath: ":memory:"
+    showSql: false
+
+connector:
+  type: nats
+  natsConfigFile: ./nats.yaml
+
+protocol:
+  defaultEncoding: json
+  mode: dual
+
+shadow:
+  ignoreMetadataFor: []
+
+pprof:
+  port: 16060
+  enabled: true
+
+log:
+  level: info

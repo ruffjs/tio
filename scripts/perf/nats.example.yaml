@@ -1,0 +1,38 @@
+# Embedded single-node NATS defaults for scripts/perf.
+# Copy to nats.yaml in the tio run directory.
+
+server:
+  serverName: tio-perf-nats
+  clusterName: tio-perf
+  port: 14222
+  clusterPort: 0
+  routes: []
+  mqttPort: 11883
+  wsPort: 0
+  # Required by `perf -monitor http://127.0.0.1:18222` for /varz samples.
+  monitorPort: 18222
+  storeDir: ./data/nats/perf
+  jetStreamMaxMemory: 268435456
+  jetStreamMaxStore: 1073741824
+  jetStreamDefaultMaxConsumers: 80000
+  mqttConsumerMemoryStorage: false
+  mqttStreamReplicas: 1
+  presenceReplicas: 1
+
+appClient:
+  user: $tio-app
+  password: perf-app
+
+systemClient:
+  user: $tio-sys
+  password: perf-sys
+
+mqttPublisher:
+  user: $tio-mqtt-publisher
+  password: perf-pub
+
+superUsers:
+  - name: $biz
+    password: perf-biz
+  - name: $tio
+    password: perf-tio
