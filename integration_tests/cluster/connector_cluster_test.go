@@ -92,12 +92,16 @@ func startConnectorClusterWithMode(t *testing.T, n int, protocolMode string) *co
 			AppClient:     config.NatsClientConfig{User: "$tio-app", Password: "public"},
 			SystemClient:  config.NatsClientConfig{User: "$tio-sys", Password: "public"},
 			MqttPublisher: config.NatsClientConfig{User: "$tio-mqtt-publisher", Password: "public"},
+			SuperUsers:    []config.UserPassword{{Name: "$biz", Password: "perf-biz"}},
 		}
 
 		c, err := natsConn.NewConnector(cfg, deviceCodec, protocolMode)
 		require.NoError(t, err)
 
 		authzFn := func(authCtx connector.AuthContext) (connector.AuthResult, bool) {
+			if authCtx.Username == "$biz" && authCtx.Password == "perf-biz" {
+				return connector.AuthResult{Principal: "$biz", AuthMethod: "superuser-password"}, true
+			}
 			return connector.AuthResult{Principal: authCtx.Username, AuthMethod: "test"}, true
 		}
 		err = c.ConfigureAuth(authzFn, nil)
