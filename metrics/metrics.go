@@ -173,6 +173,32 @@ var (
 			Help: "Total number of messages of any type sent since the broker started",
 		},
 	)
+
+	// Internal bounded queue drops. Queue labels must remain low cardinality.
+	InternalQueueDropped = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "tio_internal_queue_dropped_total",
+			Help: "Total number of messages dropped because an internal bounded queue was full",
+		},
+		[]string{"queue"},
+	)
+
+	// Rule sink publish outcomes and queue depth. Sink label is the configured sink name.
+	RuleSinkMessages = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "tio_rule_sink_messages_total",
+			Help: "Total number of rule sink message results",
+		},
+		[]string{"sink", "result"},
+	)
+
+	RuleSinkQueueLength = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "tio_rule_sink_queue_length",
+			Help: "Current number of messages queued in a rule sink",
+		},
+		[]string{"sink"},
+	)
 )
 
 func init() {
@@ -203,6 +229,11 @@ func init() {
 		MQTTBrokerSubscriptions,
 		MQTTBrokerPacketsReceived,
 		MQTTBrokerPacketsSent,
+
+		// Internal queues and rule sinks
+		InternalQueueDropped,
+		RuleSinkMessages,
+		RuleSinkQueueLength,
 	)
 }
 

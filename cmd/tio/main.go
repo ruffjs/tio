@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -196,12 +197,16 @@ func main() {
 			}
 		}
 	}()
+	var presenceDBDrops atomic.Int64
 	natsConnector.OnLocalPresence(func(ci connector.ClientInfo) {
 		select {
 		case presenceDBCh <- ci:
 		case <-ctx.Done():
 		default:
-			slog.Warn("presence DB batch queue full, dropping update", "thingId", ci.ClientId)
+			metrics.InternalQueueDropped.WithLabelValues("presence_db").Inc()
+			if n := presenceDBDrops.Add(1); n == 1 || n%100 == 0 {
+				slog.Warn("presence DB batch queue full, dropping update", "thingId", ci.ClientId, "dropped", n)
+			}
 		}
 	})
 	if err := natsConnector.Start(ctx); err != nil {

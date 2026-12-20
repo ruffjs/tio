@@ -8,6 +8,7 @@ import (
 
 	"github.com/pkg/errors"
 	"ruff.io/tio/connector"
+	"ruff.io/tio/metrics"
 	"ruff.io/tio/pkg/codec"
 
 	"ruff.io/tio/pkg/model"
@@ -93,6 +94,7 @@ func (h *shadowHandler) ShadowGetReq(ctx context.Context) (<-chan GetReqMsg, err
 		case inCh <- msg:
 		case <-ctx.Done():
 		default:
+			metrics.InternalQueueDropped.WithLabelValues("shadow_get").Inc()
 			if n := h.getDrops.Add(1); n == 1 || n%100 == 0 {
 				slog.Warn("Shadow get request queue full, dropping message", "topic", msg.Topic(), "dropped", n)
 			}
@@ -147,6 +149,7 @@ func (h *shadowHandler) StateUpdateReq(ctx context.Context) (<-chan StateReqMsg,
 		case inCh <- msg:
 		case <-ctx.Done():
 		default:
+			metrics.InternalQueueDropped.WithLabelValues("shadow_update").Inc()
 			if n := h.updateDrops.Add(1); n == 1 || n%100 == 0 {
 				slog.Warn("Shadow state update queue full, dropping message", "topic", msg.Topic(), "dropped", n)
 			}

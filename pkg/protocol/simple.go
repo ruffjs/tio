@@ -13,6 +13,7 @@ import (
 	"github.com/panjf2000/ants/v2"
 	"github.com/pkg/errors"
 	"ruff.io/tio/connector"
+	"ruff.io/tio/metrics"
 	"ruff.io/tio/pkg/codec"
 	"ruff.io/tio/pkg/model"
 	"ruff.io/tio/shadow"
@@ -114,6 +115,7 @@ func (h *SimpleHandler) Start(ctx context.Context) error {
 			case ntpCh <- req:
 			case <-workerCtx.Done():
 			default:
+				metrics.InternalQueueDropped.WithLabelValues("simple_ntp").Inc()
 				if n := h.ntpDrops.Add(1); n == 1 || n%100 == 0 {
 					slog.Warn("simple ntp queue full, dropping request", "thingId", thingId, "dropped", n)
 				}
@@ -124,6 +126,7 @@ func (h *SimpleHandler) Start(ctx context.Context) error {
 			case shadowCh <- req:
 			case <-workerCtx.Done():
 			default:
+				metrics.InternalQueueDropped.WithLabelValues("simple_shadow").Inc()
 				if n := h.shadowDrops.Add(1); n == 1 || n%100 == 0 {
 					slog.Warn("simple shadow queue full, dropping request", "thingId", thingId, "type", typ, "dropped", n)
 				}

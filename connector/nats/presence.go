@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"ruff.io/tio/connector"
+	"ruff.io/tio/metrics"
 
 	server "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
@@ -304,6 +305,7 @@ func (c *Connector) enqueuePresenceEvent(job presenceEventJob) {
 	default:
 		c.presenceMu.RUnlock()
 		c.recordPendingPresence(job.thingId, job.reason)
+		metrics.InternalQueueDropped.WithLabelValues("presence_event").Inc()
 		if n := c.presenceEventDrops.Add(1); n == 1 || n%100 == 0 {
 			slog.Warn("presence event queue full; deferred reconciliation", "thingId", job.thingId, "dropped", n)
 		}
@@ -879,6 +881,7 @@ func (c *Connector) publishMqttPresence(thingId string, ts time.Time, eventType 
 	select {
 	case ch <- job:
 	default:
+		metrics.InternalQueueDropped.WithLabelValues("presence_mqtt").Inc()
 		if n := c.presenceMqttDropped.Add(1); n == 1 || n%100 == 0 {
 			slog.Warn("presence MQTT publish queue full; dropping event", "thingId", thingId, "eventType", eventType, "dropped", n)
 		}

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"ruff.io/tio/connector"
+	"ruff.io/tio/metrics"
 	"ruff.io/tio/pkg/codec"
 	"ruff.io/tio/pkg/model"
 )
@@ -72,6 +73,7 @@ func (h *ntpHandler) InitNtpHandler(ctx context.Context) error {
 		case inCh <- job:
 		case <-ctx.Done():
 		default:
+			metrics.InternalQueueDropped.WithLabelValues("ntp").Inc()
 			if n := h.drops.Add(1); n == 1 || n%100 == 0 {
 				slog.Warn("Ntp request queue full, dropping message", "topic", msg.Topic(), "dropped", n)
 			}

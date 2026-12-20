@@ -10,6 +10,7 @@ import (
 
 	"github.com/pkg/errors"
 	"ruff.io/tio/connector"
+	"ruff.io/tio/metrics"
 	"ruff.io/tio/pkg/codec"
 	"ruff.io/tio/pkg/model"
 )
@@ -221,6 +222,7 @@ func (h *mqttMethod) subscribeMethodResp(ctx context.Context) error {
 		case inCh <- job:
 		case <-ctx.Done():
 		default:
+			metrics.InternalQueueDropped.WithLabelValues("method_resp").Inc()
 			if n := h.respDrops.Add(1); n == 1 || n%100 == 0 {
 				slog.Warn("Method response queue full, dropping message", "thingId", thingId, "dropped", n)
 			}

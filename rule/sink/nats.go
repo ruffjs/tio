@@ -11,6 +11,7 @@ import (
 
 	"github.com/go-viper/mapstructure/v2"
 	"ruff.io/tio/connector"
+	"ruff.io/tio/metrics"
 	ruleconnector "ruff.io/tio/rule/connector"
 	"ruff.io/tio/rule/model"
 )
@@ -94,6 +95,7 @@ func (s *natsImpl) Start() error {
 	s.ch = ch
 	s.done = done
 	s.started.Store(true)
+	metrics.RuleSinkQueueLength.WithLabelValues(s.name).Set(0)
 	s.mu.Unlock()
 
 	s.wg.Go(func() {
@@ -125,6 +127,7 @@ func (s *natsImpl) Stop() error {
 
 	s.mu.Lock()
 	s.ch = nil
+	metrics.RuleSinkQueueLength.WithLabelValues(s.name).Set(0)
 	s.mu.Unlock()
 
 	slog.Info("Rule stopped sink", "type", s.Type(), "name", s.name)
@@ -184,6 +187,7 @@ func (s *natsImpl) Publish(msg Msg) {
 	}
 	select {
 	case ch <- &msg:
+		metrics.RuleSinkQueueLength.WithLabelValues(s.name).Set(float64(len(ch)))
 	case <-done:
 	}
 }
@@ -202,6 +206,7 @@ func (s *natsImpl) publishLoop(ch chan *Msg, done chan struct{}) {
 			s.drain(ch)
 			return
 		case msg := <-ch:
+			metrics.RuleSinkQueueLength.WithLabelValues(s.name).Set(float64(len(ch)))
 			s.publish(msg, done, time.Time{})
 		}
 	}
@@ -215,6 +220,7 @@ func (s *natsImpl) drain(ch chan *Msg) {
 	for {
 		select {
 		case msg := <-ch:
+			metrics.RuleSinkQueueLength.WithLabelValues(s.name).Set(float64(len(ch)))
 			if time.Now().After(deadline) {
 				dropped := int64(1)
 				for {
@@ -223,6 +229,8 @@ func (s *natsImpl) drain(ch chan *Msg) {
 						dropped++
 					default:
 						s.dropped.Add(dropped)
+						metrics.RuleSinkMessages.WithLabelValues(s.name, "dropped").Add(float64(dropped))
+						metrics.RuleSinkQueueLength.WithLabelValues(s.name).Set(0)
 						slog.Warn("NATS sink drain timeout reached, dropping queued messages", "name", s.name, "dropped", dropped)
 						return
 					}
@@ -240,6 +248,7 @@ func (s *natsImpl) publish(msg *Msg, done <-chan struct{}, deadline time.Time) {
 	if strings.Contains(topic, "${thingId}") {
 		if msg.ThingId == "" {
 			s.failed.Add(1)
+			metrics.RuleSinkMessages.WithLabelValues(s.name, "failed").Inc()
 			slog.Error("NATS sink topic contains ${thingId} but msg.ThingId is empty", "name", s.name, "topic", topic)
 			return
 		}
@@ -262,6 +271,7 @@ func (s *natsImpl) publish(msg *Msg, done <-chan struct{}, deadline time.Time) {
 		}
 		if err == nil {
 			s.published.Add(1)
+			metrics.RuleSinkMessages.WithLabelValues(s.name, "published").Inc()
 			slog.Debug("NATS sink published", "name", s.name, "topic", topic)
 			return
 		}
@@ -273,6 +283,7 @@ func (s *natsImpl) publish(msg *Msg, done <-chan struct{}, deadline time.Time) {
 			break
 		}
 		s.retried.Add(1)
+		metrics.RuleSinkMessages.WithLabelValues(s.name, "retried").Inc()
 		timer := time.NewTimer(backoff)
 		if done != nil {
 			select {
@@ -284,6 +295,7 @@ func (s *natsImpl) publish(msg *Msg, done <-chan struct{}, deadline time.Time) {
 				}
 				if time.Now().After(deadline) {
 					s.failed.Add(1)
+					metrics.RuleSinkMessages.WithLabelValues(s.name, "failed").Inc()
 					slog.Error("NATS sink publish failed", "name", s.name, "topic", topic, "error", err)
 					return
 				}
@@ -293,5 +305,6 @@ func (s *natsImpl) publish(msg *Msg, done <-chan struct{}, deadline time.Time) {
 		}
 	}
 	s.failed.Add(1)
+	metrics.RuleSinkMessages.WithLabelValues(s.name, "failed").Inc()
 	slog.Error("NATS sink publish failed", "name", s.name, "topic", topic, "error", err)
 }
