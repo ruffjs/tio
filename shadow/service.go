@@ -23,6 +23,7 @@ const (
 type Service interface {
 	Init(ctx context.Context)
 	HandleLocalPresence(ctx context.Context, ci connector.ClientInfo)
+	HandleLocalPresenceBatch(ctx context.Context, list []connector.ClientInfo)
 	StateService
 	CrudService
 	TagsService
@@ -184,10 +185,19 @@ func (s *shadowSvc) SetReported(ctx context.Context, thingId string, sr StateReq
 }
 
 func (s *shadowSvc) HandleLocalPresence(ctx context.Context, ci connector.ClientInfo) {
-	err := s.repo.UpdateConnStatus(ctx, []connector.ClientInfo{ci}, false)
+	s.HandleLocalPresenceBatch(ctx, []connector.ClientInfo{ci})
+}
+
+func (s *shadowSvc) HandleLocalPresenceBatch(ctx context.Context, list []connector.ClientInfo) {
+	if len(list) == 0 {
+		return
+	}
+	err := s.repo.UpdateConnStatus(ctx, list, false)
 	if err != nil {
-		slog.Error("update conn error", "clientId", ci.ClientId, "error", err)
-	} else {
+		slog.Error("update conn error", "count", len(list), "error", err)
+		return
+	}
+	for _, ci := range list {
 		s.cache.Del(ci.ClientId)
 	}
 }

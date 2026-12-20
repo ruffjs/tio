@@ -147,8 +147,61 @@ func main() {
 	if err := natsConnector.ConfigureAuth(authzFn, thingSvc); err != nil {
 		log.Fatalf("Configure NATS auth error: %v", err)
 	}
+	const (
+		presenceDBQueueCap   = 65536
+		presenceDBBatchSize  = 200
+		presenceDBFlushDelay = 20 * time.Millisecond
+	)
+	presenceDBCh := make(chan connector.ClientInfo, presenceDBQueueCap)
+	go func() {
+		batch := make([]connector.ClientInfo, 0, presenceDBBatchSize)
+		flush := func() {
+			if len(batch) == 0 {
+				return
+			}
+			shadowSvc.HandleLocalPresenceBatch(ctx, batch)
+			clear(batch)
+			batch = batch[:0]
+		}
+		timer := time.NewTimer(presenceDBFlushDelay)
+		if !timer.Stop() {
+			<-timer.C
+		}
+		defer timer.Stop()
+		timerActive := false
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ci := <-presenceDBCh:
+				batch = append(batch, ci)
+				if len(batch) >= presenceDBBatchSize {
+					if timerActive && !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					timerActive = false
+					flush()
+				} else if !timerActive {
+					timer.Reset(presenceDBFlushDelay)
+					timerActive = true
+				}
+			case <-timer.C:
+				timerActive = false
+				flush()
+			}
+		}
+	}()
 	natsConnector.OnLocalPresence(func(ci connector.ClientInfo) {
-		go shadowSvc.HandleLocalPresence(ctx, ci)
+		select {
+		case presenceDBCh <- ci:
+		case <-ctx.Done():
+		default:
+			slog.Warn("presence DB batch queue full, dropping update", "thingId", ci.ClientId)
+		}
 	})
 	if err := natsConnector.Start(ctx); err != nil {
 		log.Fatalf("NATS connector start error: %v", err)

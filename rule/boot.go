@@ -111,6 +111,9 @@ func (r *RuleMgr) GetConfig() Config {
 }
 
 func (r *RuleMgr) GetStatus() RuleStatusInfo {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
 	rs := RuleStatusInfo{
 		TypeConnector: make([]RuleStatusItem, 0),
 		TypeSource:    make([]RuleStatusItem, 0),
@@ -314,17 +317,20 @@ func normalizeOptions(options any) any {
 }
 
 func (r *RuleMgr) stopComponents(changes ComponentChanges) {
-	// stop and remove deleted components
-	r.stopComponentsByType(TypeConnector, changes.Removed[TypeConnector])
+	// Stop in dependency order: sources -> rules -> sinks -> connectors so
+	// sources stop ingesting, in-flight rule workers finish publishing, sinks
+	// drain queued messages, and connectors close last.
 	r.stopComponentsByType(TypeSource, changes.Removed[TypeSource])
-	r.stopComponentsByType(TypeSink, changes.Removed[TypeSink])
-	r.stopComponentsByType(TypeRule, changes.Removed[TypeRule])
-
-	// stop changed components
-	r.stopComponentsByType(TypeConnector, changes.Changed[TypeConnector])
 	r.stopComponentsByType(TypeSource, changes.Changed[TypeSource])
-	r.stopComponentsByType(TypeSink, changes.Changed[TypeSink])
+
+	r.stopComponentsByType(TypeRule, changes.Removed[TypeRule])
 	r.stopComponentsByType(TypeRule, changes.Changed[TypeRule])
+
+	r.stopComponentsByType(TypeSink, changes.Removed[TypeSink])
+	r.stopComponentsByType(TypeSink, changes.Changed[TypeSink])
+
+	r.stopComponentsByType(TypeConnector, changes.Removed[TypeConnector])
+	r.stopComponentsByType(TypeConnector, changes.Changed[TypeConnector])
 }
 
 func (r *RuleMgr) stopComponentsByType(typ string, names []string) {
@@ -450,6 +456,9 @@ func (r *RuleMgr) startComponentsByType(typ string, names []string) {
 
 // Enable enable or disable connector,source,sink or rule by type and name
 func (r *RuleMgr) Enable(typ string, name string, enable bool) (err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
 	// TODO optimize duplicated code
 	switch typ {
 	case TypeRule:

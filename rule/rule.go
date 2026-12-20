@@ -81,9 +81,11 @@ type ruleImpl struct {
 	processors   []process.Process
 	sinks        []sink.Sink
 
-	mu      sync.RWMutex
-	started bool
-	metric  Metric
+	lifecycleMu sync.Mutex
+	mu          sync.RWMutex
+	wg          sync.WaitGroup
+	started     bool
+	metric      Metric
 }
 
 func (r *ruleImpl) Name() string {
@@ -91,34 +93,58 @@ func (r *ruleImpl) Name() string {
 }
 
 func (r *ruleImpl) Start(ctx context.Context) {
+	r.lifecycleMu.Lock()
+	defer r.lifecycleMu.Unlock()
+
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.started {
+		r.mu.Unlock()
 		return
 	}
 	r.started = true
-
-	r.ctx, r.ctxCancel = context.WithCancel(ctx)
+	ruleCtx, cancel := context.WithCancel(ctx)
+	r.ctx, r.ctxCancel = ruleCtx, cancel
+	r.mu.Unlock()
 
 	for _, src := range r.sources {
 		q := make(chan source.Msg, 10000)
 		src.OnMsg(r.name, func(msg source.Msg) {
-			q <- msg
+			select {
+			case q <- msg:
+			case <-ruleCtx.Done():
+			}
 		})
 
-		go r.worker(src.Name(), q)
+		srcName := src.Name()
+		r.wg.Go(func() {
+			r.worker(ruleCtx, srcName, q)
+		})
 	}
 
 	slog.Info("Rule started", "name", r.name)
 }
 
 func (r *ruleImpl) Stop() {
+	r.lifecycleMu.Lock()
+	defer r.lifecycleMu.Unlock()
+
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.started = false
-	if r.ctxCancel != nil {
-		r.ctxCancel()
+	if !r.started {
+		r.mu.Unlock()
+		return
 	}
+	r.started = false
+	cancel := r.ctxCancel
+	r.ctxCancel = nil
+	r.mu.Unlock()
+
+	for _, src := range r.sources {
+		src.OnMsg(r.name, nil)
+	}
+	if cancel != nil {
+		cancel()
+	}
+	r.wg.Wait()
 	slog.Info("Rule stopped", "name", r.name)
 }
 
@@ -142,11 +168,11 @@ func (r *ruleImpl) Status() model.StatusInfo {
 	return s
 }
 
-func (r *ruleImpl) worker(srcName string, msgQ chan source.Msg) {
+func (r *ruleImpl) worker(ctx context.Context, srcName string, msgQ chan source.Msg) {
 	for {
 		var msg source.Msg
 		select {
-		case <-r.ctx.Done():
+		case <-ctx.Done():
 			slog.Debug("Rule worker exit cause context done", "rule", r.name, "source", srcName)
 			return
 		case msg = <-msgQ:

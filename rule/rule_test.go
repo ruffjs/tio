@@ -229,3 +229,67 @@ func Test_RuleProcessMarshal(t *testing.T) {
 		require.Equal(t, c.output, out)
 	}
 }
+
+func Test_RuleStopUnregistersSourceHandler(t *testing.T) {
+	src := innerMock.NewSource("shared-source")
+	sk := innerMock.NewSink("mock-sink")
+	shadowGetter := innerMock.NewShadowGetter()
+
+	sk.On("Publish", mock.Anything).Once()
+
+	r := rule.NewRule(
+		"rule-to-stop",
+		[]source.Source{src},
+		nil,
+		[]sink.Sink{sk},
+		shadowGetter,
+	)
+	r.Start(t.Context())
+	src.MockMsg(source.Msg{ThingId: "t1", Topic: "a/b", Payload: `{"v":1}`})
+	require.Eventually(t, func() bool {
+		return r.Status().Metric.(rule.Metric).Passed == 1
+	}, time.Second, 5*time.Millisecond)
+
+	r.Stop()
+
+	// Publishing more messages than the internal queue capacity must not block
+	// or invoke the stopped rule because Stop unregistered its source handler.
+	done := make(chan struct{})
+	go func() {
+		for range 10050 {
+			src.MockMsg(source.Msg{ThingId: "t1", Topic: "a/b", Payload: `{"v":2}`})
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shared source blocked after rule.Stop()")
+	}
+	require.Equal(t, int64(1), r.Status().Metric.(rule.Metric).Received)
+	sk.AssertExpectations(t)
+}
+
+func Test_RuleConcurrentStartStop(t *testing.T) {
+	src := innerMock.NewSource("concurrent-source")
+	sk := innerMock.NewSink("concurrent-sink")
+	shadowGetter := innerMock.NewShadowGetter()
+	sk.On("Publish", mock.Anything).Maybe()
+
+	r := rule.NewRule("concurrent-rule", []source.Source{src}, nil, []sink.Sink{sk}, shadowGetter)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 50 {
+			r.Start(t.Context())
+			src.MockMsg(source.Msg{ThingId: "t1", Topic: "a/b", Payload: `{}`})
+			r.Stop()
+		}
+	}()
+	for range 50 {
+		r.Start(t.Context())
+		r.Stop()
+	}
+	<-done
+	r.Stop()
+}

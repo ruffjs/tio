@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"ruff.io/tio/connector"
@@ -25,7 +26,52 @@ const (
 	sysConnectSubj        = "$SYS.ACCOUNT." + AppAccountName + ".CONNECT"
 	sysDisconnectSubj     = "$SYS.ACCOUNT." + AppAccountName + ".DISCONNECT"
 	controlDisconnectSubj = "$tio.control.disconnect"
+
+	presenceEventShards   = 64
+	presenceEventShardCap = 2048
+	presenceMqttShards    = 32
+	presenceMqttShardCap  = 2048
 )
+
+type localConnInfo struct {
+	cid        uint64
+	mqttClient string
+	ip         string
+}
+
+type localConnShard struct {
+	mu    sync.RWMutex
+	conns map[string]map[uint64]localConnInfo
+}
+
+type pendingPresenceEntry struct {
+	reason string
+	gen    uint64
+}
+
+type presenceEventJob struct {
+	thingId   string
+	reason    string
+	client    sysClientInfo
+	isConnect bool
+}
+
+type presencePublishJob struct {
+	thingId   string
+	payload   []byte
+	retained  bool
+	clearOnly bool
+	done      chan struct{}
+}
+
+func presenceShardIndex(thingId string, shards int) int {
+	var h uint32 = 2166136261
+	for i := range len(thingId) {
+		h ^= uint32(thingId[i])
+		h *= 16777619
+	}
+	return int(h % uint32(shards))
+}
 
 type PresenceRecord struct {
 	ThingId     string `json:"thingId"`
@@ -77,17 +123,81 @@ func (c *Connector) initPresence() error {
 	}
 	c.kv = kv
 
-	if _, err := c.sysConn.Subscribe(sysConnectSubj, c.handleConnectEvent); err != nil {
+	ctx := c.ctx
+	pub := c.mqttPub
+
+	for i := range presenceEventShards {
+		ch := make(chan presenceEventJob, presenceEventShardCap)
+		c.presenceEventChs[i] = ch
+		c.presenceEventWg.Go(func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case job := <-ch:
+					c.processPresenceEvent(job)
+				}
+			}
+		})
+	}
+
+	for i := range presenceMqttShards {
+		ch := make(chan presencePublishJob, presenceMqttShardCap)
+		c.presencePubChs[i] = ch
+		c.presencePubWg.Go(func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case job := <-ch:
+					if job.clearOnly {
+						if err := publishWith(pub, connector.TopicPresence(job.thingId), 1, true, nil); err != nil {
+							if ctx.Err() == nil {
+								slog.Error("clear retained presence via MQTT", "thingId", job.thingId, "error", err)
+							}
+						}
+						if job.done != nil {
+							close(job.done)
+						}
+						continue
+					}
+					if err := publishWith(pub, connector.TopicPresenceEvent(job.thingId), 1, false, job.payload); err != nil {
+						if ctx.Err() == nil {
+							slog.Error("publish presence event via MQTT", "thingId", job.thingId, "error", err)
+						}
+					}
+					if job.retained {
+						if err := publishWith(pub, connector.TopicPresence(job.thingId), 1, true, job.payload); err != nil {
+							if ctx.Err() == nil {
+								slog.Error("publish retained presence via MQTT", "thingId", job.thingId, "error", err)
+							}
+						}
+					}
+					if job.done != nil {
+						close(job.done)
+					}
+				}
+			}
+		})
+	}
+
+	connectSub, err := c.sysConn.Subscribe(sysConnectSubj, c.enqueueConnectEvent)
+	if err != nil {
 		return fmt.Errorf("subscribe connect events: %w", err)
 	}
-	if _, err := c.sysConn.Subscribe(sysDisconnectSubj, c.handleDisconnectEvent); err != nil {
+	c.sysConnectSub = connectSub
+	disconnectSub, err := c.sysConn.Subscribe(sysDisconnectSubj, c.enqueueDisconnectEvent)
+	if err != nil {
 		return fmt.Errorf("subscribe disconnect events: %w", err)
 	}
+	c.sysDisconnectSub = disconnectSub
 	if err := c.sysConn.Flush(); err != nil {
 		return fmt.Errorf("flush presence subscriptions: %w", err)
 	}
 
-	go c.startReconciliation(c.ctx)
+	c.presenceReconcileWg.Go(func() {
+		c.startReconciliation(ctx)
+	})
 
 	return nil
 }
@@ -103,7 +213,7 @@ func (c *Connector) initControl() error {
 			return
 		}
 
-		closed, err := c.disconnectLocal(req.ThingId)
+		closed, err := c.disconnectLocal(req.ThingId, true)
 		resp := controlDisconnectResponse{Disconnected: err == nil && (closed || req.AllowAbsent)}
 		if err != nil {
 			resp.Error = err.Error()
@@ -124,6 +234,82 @@ func (c *Connector) initControl() error {
 	return c.natsConn.Flush()
 }
 
+func (c *Connector) enqueueConnectEvent(msg *nats.Msg) {
+	var evt sysConnectEvent
+	if err := json.Unmarshal(msg.Data, &evt); err != nil {
+		slog.Error("parse connect event", "error", err)
+		return
+	}
+	if evt.Server.Name != c.cfg.Server.ServerName {
+		return
+	}
+	thingId := evt.Client.User
+	if thingId == "" || strings.HasPrefix(thingId, "$") {
+		return
+	}
+	// Record live connect in the local connection index immediately so any
+	// earlier queued disconnect for an older CID on the same thingId sees the
+	// replacement connection without a spurious offline flap or Connz scan.
+	if evt.Client.ID != 0 {
+		c.presenceMu.RLock()
+		srv := c.natsSvr
+		if srv != nil && srv.Server().GetClient(evt.Client.ID) != nil {
+			c.recordLocalConn(thingId, localConnInfo{
+				cid:        evt.Client.ID,
+				mqttClient: evt.Client.MQTTClient,
+				ip:         evt.Client.Host,
+			})
+		}
+		c.presenceMu.RUnlock()
+	}
+	c.enqueuePresenceEvent(presenceEventJob{
+		thingId:   thingId,
+		client:    evt.Client,
+		isConnect: true,
+	})
+}
+
+func (c *Connector) enqueueDisconnectEvent(msg *nats.Msg) {
+	var evt sysDisconnectEvent
+	if err := json.Unmarshal(msg.Data, &evt); err != nil {
+		slog.Error("parse disconnect event", "error", err)
+		return
+	}
+	if evt.Server.Name != c.cfg.Server.ServerName {
+		return
+	}
+	thingId := evt.Client.User
+	if thingId == "" || strings.HasPrefix(thingId, "$") {
+		return
+	}
+	c.enqueuePresenceEvent(presenceEventJob{
+		thingId:   thingId,
+		reason:    evt.Reason,
+		client:    evt.Client,
+		isConnect: false,
+	})
+}
+
+func (c *Connector) enqueuePresenceEvent(job presenceEventJob) {
+	c.presenceMu.RLock()
+	idx := presenceShardIndex(job.thingId, presenceEventShards)
+	ch := c.presenceEventChs[idx]
+	if ch == nil {
+		c.presenceMu.RUnlock()
+		return
+	}
+	select {
+	case ch <- job:
+		c.presenceMu.RUnlock()
+	default:
+		c.presenceMu.RUnlock()
+		c.recordPendingPresence(job.thingId, job.reason)
+		if n := c.presenceEventDrops.Add(1); n == 1 || n%100 == 0 {
+			slog.Warn("presence event queue full; deferred reconciliation", "thingId", job.thingId, "dropped", n)
+		}
+	}
+}
+
 func (c *Connector) handleConnectEvent(msg *nats.Msg) {
 	var evt sysConnectEvent
 	if err := json.Unmarshal(msg.Data, &evt); err != nil {
@@ -140,9 +326,11 @@ func (c *Connector) handleConnectEvent(msg *nats.Msg) {
 		return
 	}
 
-	c.presenceMu.Lock()
-	defer c.presenceMu.Unlock()
-	c.syncLocalPresence(thingId, "")
+	c.processPresenceEvent(presenceEventJob{
+		thingId:   thingId,
+		client:    evt.Client,
+		isConnect: true,
+	})
 }
 
 func (c *Connector) handleDisconnectEvent(msg *nats.Msg) {
@@ -158,20 +346,279 @@ func (c *Connector) handleDisconnectEvent(msg *nats.Msg) {
 	if thingId == "" || strings.HasPrefix(thingId, "$") {
 		return
 	}
-	c.presenceMu.Lock()
-	defer c.presenceMu.Unlock()
-	c.syncLocalPresence(thingId, evt.Reason)
+	c.processPresenceEvent(presenceEventJob{
+		thingId:   thingId,
+		reason:    evt.Reason,
+		client:    evt.Client,
+		isConnect: false,
+	})
 }
 
-// Call with presenceMu held; each retry reads both the latest owner and connections.
+func (c *Connector) processPresenceEvent(job presenceEventJob) {
+	c.presenceMu.RLock()
+	defer c.presenceMu.RUnlock()
+	if c.ctx == nil || c.ctx.Err() != nil || c.natsSvr == nil || c.kv == nil {
+		return
+	}
+
+	idx := presenceShardIndex(job.thingId, presenceEventShards)
+	c.thingShardMu[idx].Lock()
+	defer c.thingShardMu[idx].Unlock()
+
+	if job.client.ID != 0 {
+		if job.isConnect {
+			if c.natsSvr.Server().GetClient(job.client.ID) != nil {
+				c.recordLocalConn(job.thingId, localConnInfo{
+					cid:        job.client.ID,
+					mqttClient: job.client.MQTTClient,
+					ip:         job.client.Host,
+				})
+			}
+		} else {
+			c.deleteLocalConn(job.thingId, job.client.ID)
+		}
+	}
+
+	c.syncLocalPresenceHeld(job.thingId, job.reason, job.client.ID == 0)
+}
+
+func (c *Connector) recordPendingPresence(thingId, reason string) {
+	gen := c.pendingGen.Add(1)
+	c.pendingMu.Lock()
+	if c.pendingPresence == nil {
+		c.pendingPresence = make(map[string]pendingPresenceEntry)
+	}
+	c.pendingPresence[thingId] = pendingPresenceEntry{reason: reason, gen: gen}
+	c.pendingMu.Unlock()
+}
+
+func (c *Connector) pendingPresenceGen(thingId string) uint64 {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	return c.pendingPresence[thingId].gen
+}
+
+// clearPendingPresence removes thingId from pendingPresence. When expectedGen
+// is non-zero, it only deletes if no newer pending event arrived concurrently.
+func (c *Connector) clearPendingPresence(thingId string, expectedGen uint64) {
+	c.pendingMu.Lock()
+	if expectedGen == 0 {
+		delete(c.pendingPresence, thingId)
+	} else if entry, ok := c.pendingPresence[thingId]; ok && entry.gen == expectedGen {
+		delete(c.pendingPresence, thingId)
+	}
+	c.pendingMu.Unlock()
+}
+
+func (c *Connector) drainPendingPresence() map[string]pendingPresenceEntry {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	if len(c.pendingPresence) == 0 {
+		return nil
+	}
+	pending := c.pendingPresence
+	c.pendingPresence = make(map[string]pendingPresenceEntry)
+	return pending
+}
+
+func (c *Connector) recordLocalConn(thingId string, info localConnInfo) {
+	idx := presenceShardIndex(thingId, presenceEventShards)
+	shard := &c.localConnShards[idx]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	if shard.conns == nil {
+		shard.conns = make(map[string]map[uint64]localConnInfo)
+	}
+	conns := shard.conns[thingId]
+	if conns == nil {
+		conns = make(map[uint64]localConnInfo, 1)
+		shard.conns[thingId] = conns
+	}
+	conns[info.cid] = info
+}
+
+func (c *Connector) deleteLocalConn(thingId string, cid uint64) {
+	idx := presenceShardIndex(thingId, presenceEventShards)
+	shard := &c.localConnShards[idx]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	if conns := shard.conns[thingId]; conns != nil {
+		delete(conns, cid)
+		if len(conns) == 0 {
+			delete(shard.conns, thingId)
+		}
+	}
+}
+
+func (c *Connector) deleteLocalUser(thingId string) {
+	idx := presenceShardIndex(thingId, presenceEventShards)
+	shard := &c.localConnShards[idx]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	delete(shard.conns, thingId)
+}
+
+func (c *Connector) refreshLocalConns(ctx context.Context, srv *NatsServer, conns []*server.ConnInfo) {
+	if srv == nil || ctx.Err() != nil {
+		return
+	}
+	ns := srv.Server()
+
+	// Group snapshot connections by shard without holding any shard locks.
+	var byShard [presenceEventShards][]*server.ConnInfo
+	for _, ci := range conns {
+		user := ci.AuthorizedUser
+		if user == "" || strings.HasPrefix(user, "$") {
+			continue
+		}
+		idx := presenceShardIndex(user, presenceEventShards)
+		byShard[idx] = append(byShard[idx], ci)
+	}
+
+	for i := range c.localConnShards {
+		if ctx.Err() != nil {
+			return
+		}
+		shard := &c.localConnShards[i]
+		shard.mu.Lock()
+		if shard.conns == nil && len(byShard[i]) > 0 {
+			shard.conns = make(map[string]map[uint64]localConnInfo, len(byShard[i]))
+		}
+		for user, userConns := range shard.conns {
+			for cid := range userConns {
+				if ns.GetClient(cid) == nil {
+					delete(userConns, cid)
+				}
+			}
+			if len(userConns) == 0 {
+				delete(shard.conns, user)
+			}
+		}
+		for _, ci := range byShard[i] {
+			if ns.GetClient(ci.Cid) == nil {
+				continue
+			}
+			user := ci.AuthorizedUser
+			userConns := shard.conns[user]
+			if userConns == nil {
+				userConns = make(map[uint64]localConnInfo, 1)
+				shard.conns[user] = userConns
+			}
+			userConns[ci.Cid] = localConnInfo{
+				cid:        ci.Cid,
+				mqttClient: ci.MQTTClient,
+				ip:         ci.IP,
+			}
+		}
+		shard.mu.Unlock()
+	}
+	if ctx.Err() == nil {
+		c.localConnsSynced.Store(true)
+	}
+}
+
+func (c *Connector) resolveLocalConnection(thingId string, allowConnzFallback bool) (localConnInfo, bool, error) {
+	if c.natsSvr == nil {
+		return localConnInfo{}, false, fmt.Errorf("nats server is not running")
+	}
+	ns := c.natsSvr.Server()
+
+	idx := presenceShardIndex(thingId, presenceEventShards)
+	shard := &c.localConnShards[idx]
+	synced := c.localConnsSynced.Load()
+
+	shard.mu.RLock()
+	var latest localConnInfo
+	var found bool
+	var staleCids []uint64
+	if userConns := shard.conns[thingId]; len(userConns) > 0 {
+		for cid, info := range userConns {
+			if ns.GetClient(cid) != nil {
+				if !found || cid > latest.cid {
+					latest = info
+					found = true
+				}
+			} else {
+				staleCids = append(staleCids, cid)
+			}
+		}
+	}
+	shard.mu.RUnlock()
+
+	if len(staleCids) > 0 {
+		shard.mu.Lock()
+		if userConns := shard.conns[thingId]; userConns != nil {
+			for _, cid := range staleCids {
+				delete(userConns, cid)
+			}
+			if len(userConns) == 0 {
+				delete(shard.conns, thingId)
+			}
+		}
+		shard.mu.Unlock()
+	}
+
+	if found {
+		return latest, true, nil
+	}
+	if !allowConnzFallback && synced {
+		return localConnInfo{}, false, nil
+	}
+
+	conns, err := c.localConnections(thingId)
+	if err != nil {
+		return localConnInfo{}, false, err
+	}
+	if len(conns) == 0 {
+		return localConnInfo{}, false, nil
+	}
+	ci := conns[len(conns)-1]
+	info := localConnInfo{
+		cid:        ci.Cid,
+		mqttClient: ci.MQTTClient,
+		ip:         ci.IP,
+	}
+	c.recordLocalConn(thingId, info)
+	return info, true, nil
+}
+
+// Call with presenceMu held (exclusive Lock); each retry reads both the latest owner and connections.
 func (c *Connector) syncLocalPresence(thingId, reason string) {
+	idx := presenceShardIndex(thingId, presenceEventShards)
+	c.thingShardMu[idx].Lock()
+	defer c.thingShardMu[idx].Unlock()
+	c.syncLocalPresenceHeld(thingId, reason, true)
+}
+
+func (c *Connector) syncLocalPresenceSharded(thingId, reason string, allowConnzFallback bool) {
+	c.presenceMu.RLock()
+	defer c.presenceMu.RUnlock()
+	if c.ctx == nil || c.ctx.Err() != nil || c.natsSvr == nil || c.kv == nil {
+		return
+	}
+	idx := presenceShardIndex(thingId, presenceEventShards)
+	c.thingShardMu[idx].Lock()
+	defer c.thingShardMu[idx].Unlock()
+	c.syncLocalPresenceHeld(thingId, reason, allowConnzFallback)
+}
+
+// Call with presenceMu (Lock or RLock) and thingShardMu[shard] held.
+func (c *Connector) syncLocalPresenceHeld(thingId, reason string, allowConnzFallback bool) {
+	// If a prior event for this thingId was dropped or deferred, force a Connz
+	// verification before clearing its pending entry so no dropped connect is lost.
+	seenPendingGen := c.pendingPresenceGen(thingId)
+	if seenPendingGen != 0 {
+		allowConnzFallback = true
+	}
 	for range 3 {
 		if c.ctx.Err() != nil {
 			return
 		}
-		err := c.trySyncLocalPresence(thingId, reason)
+		err := c.trySyncLocalPresence(thingId, reason, allowConnzFallback)
 		if err == nil {
-			delete(c.pendingPresence, thingId)
+			if seenPendingGen != 0 {
+				c.clearPendingPresence(thingId, seenPendingGen)
+			}
 			return
 		}
 		if !errors.Is(err, nats.ErrKeyExists) {
@@ -179,14 +626,11 @@ func (c *Connector) syncLocalPresence(thingId, reason string) {
 			return
 		}
 	}
-	if c.pendingPresence == nil {
-		c.pendingPresence = make(map[string]string)
-	}
-	c.pendingPresence[thingId] = reason
+	c.recordPendingPresence(thingId, reason)
 	slog.Warn("presence revision conflicts; deferred reconciliation", "thingId", thingId)
 }
 
-func (c *Connector) trySyncLocalPresence(thingId, reason string) error {
+func (c *Connector) trySyncLocalPresence(thingId, reason string, allowConnzFallback bool) error {
 	if err := c.ctx.Err(); err != nil {
 		return err
 	}
@@ -196,7 +640,7 @@ func (c *Connector) trySyncLocalPresence(thingId, reason string) error {
 	}
 	key := presenceKeyPrefix + thingId
 	entry, err := c.kv.Get(key)
-	if err != nil && err != nats.ErrKeyNotFound {
+	if err != nil && !errors.Is(err, nats.ErrKeyNotFound) {
 		return fmt.Errorf("get presence record: %w", err)
 	}
 	var rec PresenceRecord
@@ -207,22 +651,20 @@ func (c *Connector) trySyncLocalPresence(thingId, reason string) error {
 		}
 		revision = entry.Revision()
 	}
-	conns, err := c.localConnections(thingId)
+	conn, connected, err := c.resolveLocalConnection(thingId, allowConnzFallback)
 	if err != nil {
 		return fmt.Errorf("get local presence connections: %w", err)
 	}
-	connected := len(conns) > 0
 	if !connected && (revision == 0 || !rec.Connected || rec.ServerId != c.cfg.Server.ServerName) {
 		return nil
 	}
 	if connected {
-		ci := conns[len(conns)-1]
 		instanceId := c.natsSvr.Server().ID()
-		if rec.Connected && rec.InstanceId == instanceId && rec.ConnId == ci.Cid {
+		if rec.Connected && rec.InstanceId == instanceId && rec.ConnId == conn.cid {
 			return nil
 		}
-		rec.ClientId, rec.RemoteAddr = ci.MQTTClient, ci.IP
-		rec.InstanceId, rec.ConnId = instanceId, ci.Cid
+		rec.ClientId, rec.RemoteAddr = conn.mqttClient, conn.ip
+		rec.InstanceId, rec.ConnId = instanceId, conn.cid
 	}
 	now := time.Now()
 	rec.ThingId, rec.ServerId = thingId, c.cfg.Server.ServerName
@@ -248,7 +690,27 @@ func (c *Connector) trySyncLocalPresence(thingId, reason string) error {
 }
 
 func (c *Connector) presenceStreamEpoch() (int64, error) {
-	return presenceStreamEpoch(c.js)
+	return presenceStreamEpochFromServer(c.natsSvr, c.js, c.isSingleNode())
+}
+
+func presenceStreamEpochFromServer(srv *NatsServer, js nats.JetStreamContext, singleNode bool) (int64, error) {
+	if srv != nil && srv.Server() != nil {
+		if detail, err := srv.Server().JszAccount(&server.JSzOptions{
+			Account: AppAccountName,
+			Streams: true,
+		}); err == nil && detail != nil {
+			want := "KV_" + presenceKVBucket
+			for i := range detail.Streams {
+				if detail.Streams[i].Name == want {
+					return detail.Streams[i].Created.UnixNano(), nil
+				}
+			}
+		}
+		if singleNode {
+			return presenceStreamEpoch(js)
+		}
+	}
+	return presenceStreamEpoch(js)
 }
 
 func presenceStreamEpoch(js nats.JetStreamContext) (int64, error) {
@@ -261,6 +723,7 @@ func presenceStreamEpoch(js nats.JetStreamContext) (int64, error) {
 
 func (c *Connector) writePresence(key string, data []byte, revision uint64, epoch int64) (uint64, int64, error) {
 	var err error
+	prevRevision := revision
 	if revision == 0 {
 		revision, err = c.kv.Create(key, data)
 	} else {
@@ -269,7 +732,15 @@ func (c *Connector) writePresence(key string, data []byte, revision uint64, epoc
 	if err != nil {
 		return 0, 0, err
 	}
-	currentEpoch, err := c.presenceStreamEpoch()
+	var currentEpoch int64
+	// In a cluster, if a revision did not advance past prevRevision or on Create
+	// after a possible stream replacement, verify with authoritative StreamInfo
+	// when a local replica could lag; otherwise use fast in-process JszAccount.
+	if !c.isSingleNode() && prevRevision > 0 && revision <= prevRevision {
+		currentEpoch, err = presenceStreamEpoch(c.js)
+	} else {
+		currentEpoch, err = c.presenceStreamEpoch()
+	}
 	if err != nil {
 		return 0, 0, err
 	}
@@ -297,8 +768,10 @@ func localConnections(ctx context.Context, srv *NatsServer, user string) ([]*ser
 	opts := server.ConnzOptions{Username: true, Account: AppAccountName, User: user, Limit: server.DefaultConnListSize}
 	var result []*server.ConnInfo
 	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 		}
 		page, err := srv.Server().Connz(&opts)
 		if err != nil {
@@ -313,21 +786,34 @@ func localConnections(ctx context.Context, srv *NatsServer, user string) ([]*ser
 }
 
 func (c *Connector) compensatePresence(includeStored bool) {
-	c.presenceMu.Lock()
-	defer c.presenceMu.Unlock()
-	conns, err := c.localConnections("")
-	if err != nil {
-		slog.Error("scan presence connections", "error", err)
+	c.presenceMu.RLock()
+	if c.ctx == nil || c.ctx.Err() != nil || c.natsSvr == nil || c.kv == nil {
+		c.presenceMu.RUnlock()
 		return
 	}
-	users := make(map[string]bool)
+	ctx := c.ctx
+	srv := c.natsSvr
+	kv := c.kv
+	c.presenceMu.RUnlock()
+
+	conns, err := localConnections(ctx, srv, "")
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Error("scan presence connections", "error", err)
+		}
+		return
+	}
+	c.refreshLocalConns(ctx, srv, conns)
+	users := make(map[string]bool, len(conns))
 	for _, ci := range conns {
 		users[ci.AuthorizedUser] = true
 	}
 	if includeStored {
-		keys, err := c.kv.Keys()
-		if err != nil && err != nats.ErrNoKeysFound {
-			slog.Error("scan presence records", "error", err)
+		keys, err := kv.Keys(nats.Context(ctx))
+		if err != nil && !errors.Is(err, nats.ErrNoKeysFound) {
+			if ctx.Err() == nil {
+				slog.Error("scan presence records", "error", err)
+			}
 			return
 		}
 		for _, key := range keys {
@@ -337,8 +823,11 @@ func (c *Connector) compensatePresence(includeStored bool) {
 		}
 	}
 	for user := range users {
+		if ctx.Err() != nil {
+			return
+		}
 		if user != "" && !strings.HasPrefix(user, "$") {
-			c.syncLocalPresence(user, "reconciled after system reconnect")
+			c.syncLocalPresenceSharded(user, "reconciled after system reconnect", false)
 		}
 	}
 }
@@ -361,12 +850,30 @@ func (c *Connector) publishMqttPresence(thingId string, ts time.Time, eventType 
 		return
 	}
 
-	if err := c.publishMqttLocked(connector.TopicPresenceEvent(thingId), 1, false, payload); err != nil {
-		slog.Error("publish presence event via MQTT", "thingId", thingId, "error", err)
+	idx := presenceShardIndex(thingId, presenceMqttShards)
+	ch := c.presencePubChs[idx]
+	if ch == nil {
+		if err := c.publishMqttLocked(connector.TopicPresenceEvent(thingId), 1, false, payload); err != nil {
+			slog.Error("publish presence event via MQTT", "thingId", thingId, "error", err)
+		}
+		if c.presenceRetained {
+			if err := c.publishMqttLocked(connector.TopicPresence(thingId), 1, true, payload); err != nil {
+				slog.Error("publish retained presence via MQTT", "thingId", thingId, "error", err)
+			}
+		}
+		return
 	}
-	if c.presenceRetained {
-		if err := c.publishMqttLocked(connector.TopicPresence(thingId), 1, true, payload); err != nil {
-			slog.Error("publish retained presence via MQTT", "thingId", thingId, "error", err)
+
+	job := presencePublishJob{
+		thingId:  thingId,
+		payload:  payload,
+		retained: c.presenceRetained,
+	}
+	select {
+	case ch <- job:
+	default:
+		if n := c.presenceMqttDropped.Add(1); n == 1 || n%100 == 0 {
+			slog.Warn("presence MQTT publish queue full; dropping event", "thingId", thingId, "eventType", eventType, "dropped", n)
 		}
 	}
 }
@@ -379,11 +886,11 @@ func (c *Connector) startReconciliation(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-c.presenceReconnect:
-			if c.ctx.Err() == nil {
+			if ctx.Err() == nil {
 				c.compensatePresence(true)
 			}
 		case <-ticker.C:
-			if c.ctx.Err() == nil {
+			if ctx.Err() == nil {
 				c.reconcile()
 			}
 		}
@@ -397,29 +904,26 @@ type presenceSnapshotEntry struct {
 }
 
 func (c *Connector) reconcile() {
-	c.presenceMu.Lock()
-	if c.ctx.Err() != nil {
-		c.presenceMu.Unlock()
+	c.presenceMu.RLock()
+	if c.ctx == nil || c.ctx.Err() != nil || c.natsSvr == nil || c.kv == nil {
+		c.presenceMu.RUnlock()
 		return
-	}
-	if c.natsSvr == nil || c.kv == nil {
-		c.presenceMu.Unlock()
-		return
-	}
-	for thingId, reason := range c.pendingPresence {
-		c.syncLocalPresence(thingId, reason)
 	}
 	ctx := c.ctx
 	srv := c.natsSvr
 	sysConn := c.sysConn
 	js := c.js
 	kv := c.kv
-	c.presenceMu.Unlock()
+	c.presenceMu.RUnlock()
+
+	for thingId, entry := range c.drainPendingPresence() {
+		c.syncLocalPresenceSharded(thingId, entry.reason, true)
+	}
 
 	// Read KV state without presenceMu so connect/disconnect events are not
 	// blocked behind scanning a large presence bucket. Shutdown can nil the
 	// connector fields after we release the lock, so only use the snapshots.
-	epoch, err := presenceStreamEpoch(js)
+	epoch, err := presenceStreamEpochFromServer(srv, js, c.isSingleNode())
 	if err != nil {
 		if ctx.Err() == nil {
 			slog.Error("reconcile: get presence stream", "error", err)
@@ -427,7 +931,7 @@ func (c *Connector) reconcile() {
 		return
 	}
 	keys, err := kv.Keys(nats.Context(ctx))
-	if err != nil && err != nats.ErrNoKeysFound {
+	if err != nil && !errors.Is(err, nats.ErrNoKeysFound) {
 		if ctx.Err() != nil {
 			return
 		}
@@ -477,6 +981,7 @@ func (c *Connector) reconcile() {
 		}
 		return
 	}
+	c.refreshLocalConns(ctx, srv, conns)
 
 	activeUsers := make(map[string]bool)
 	for _, ci := range conns {
@@ -487,13 +992,10 @@ func (c *Connector) reconcile() {
 		activeUsers[user] = true
 	}
 
-	c.presenceMu.Lock()
-	defer c.presenceMu.Unlock()
-	if c.ctx.Err() != nil || c.natsSvr == nil || c.kv == nil {
-		return
-	}
-
 	for _, e := range entries {
+		if ctx.Err() != nil {
+			return
+		}
 		user := strings.TrimPrefix(e.key, presenceKeyPrefix)
 		rec := e.rec
 		active := activeUsers[user]
@@ -501,42 +1003,54 @@ func (c *Connector) reconcile() {
 
 		if rec.ServerId == c.cfg.Server.ServerName {
 			if rec.Connected && !active {
-				c.syncLocalPresence(rec.ThingId, "reconciled stale presence")
+				c.syncLocalPresenceSharded(rec.ThingId, "reconciled stale presence", true)
 			}
 			continue
 		}
 
-		shouldDisconnect := false
 		if rec.Connected && !aliveServers[rec.ServerId] {
-			shouldDisconnect = true
-		}
-
-		if shouldDisconnect {
-			now := time.Now()
-			rec.Connected = false
-			rec.TimestampUs = now.UnixMicro()
-			data, _ := json.Marshal(rec, json.Deterministic(true), json.FormatNilMapAsNull(true), json.FormatNilSliceAsNull(true))
-			revision, epoch, err := c.writePresence(e.key, data, e.revision, epoch)
-			if errors.Is(err, nats.ErrKeyExists) {
-				continue
-			}
-			if err != nil {
-				slog.Error("reconcile: put stale presence", "key", e.key, "error", err)
-				continue
-			}
-
-			c.publishMqttPresence(rec.ThingId, now, connector.EventDisconnected, rec)
-
-			if c.presenceHandler != nil {
-				ci := presenceClientInfo(rec, revision, epoch)
-				ci.ClientId = rec.ThingId
-				ci.DisconnectReason = "reconciled stale presence"
-				c.presenceHandler(ci)
-			}
+			c.reconcileDeadServerEntry(e, epoch)
 		}
 	}
 	for user := range activeUsers {
-		c.syncLocalPresence(user, "reconciled missing presence")
+		if ctx.Err() != nil {
+			return
+		}
+		c.syncLocalPresenceSharded(user, "reconciled missing presence", false)
+	}
+}
+
+func (c *Connector) reconcileDeadServerEntry(e presenceSnapshotEntry, epoch int64) {
+	c.presenceMu.RLock()
+	defer c.presenceMu.RUnlock()
+	if c.ctx == nil || c.ctx.Err() != nil || c.natsSvr == nil || c.kv == nil {
+		return
+	}
+	idx := presenceShardIndex(e.rec.ThingId, presenceEventShards)
+	c.thingShardMu[idx].Lock()
+	defer c.thingShardMu[idx].Unlock()
+
+	rec := e.rec
+	now := time.Now()
+	rec.Connected = false
+	rec.TimestampUs = now.UnixMicro()
+	data, _ := json.Marshal(rec, json.Deterministic(true), json.FormatNilMapAsNull(true), json.FormatNilSliceAsNull(true))
+	revision, epoch, err := c.writePresence(e.key, data, e.revision, epoch)
+	if errors.Is(err, nats.ErrKeyExists) {
+		return
+	}
+	if err != nil {
+		slog.Error("reconcile: put stale presence", "key", e.key, "error", err)
+		return
+	}
+
+	c.publishMqttPresence(rec.ThingId, now, connector.EventDisconnected, rec)
+
+	if c.presenceHandler != nil {
+		ci := presenceClientInfo(rec, revision, epoch)
+		ci.ClientId = rec.ThingId
+		ci.DisconnectReason = "reconciled stale presence"
+		c.presenceHandler(ci)
 	}
 }
 

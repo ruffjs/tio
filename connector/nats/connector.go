@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ruff.io/tio/config"
@@ -24,20 +25,37 @@ const (
 )
 
 type Connector struct {
-	cfg     config.NatsConfig
-	natsSvr *NatsServer
-	auth    *NatsAuthenticator
-	mqttPub *mqttPublisher
+	cfg        config.NatsConfig
+	natsSvr    *NatsServer
+	auth       *NatsAuthenticator
+	mqttPub    *mqttPublisher
+	mqttPubPtr atomic.Pointer[mqttPublisher]
 
-	natsConn *nats.Conn
-	sysConn  *nats.Conn
-	js       nats.JetStreamContext
-	kv       nats.KeyValue
+	natsConn         *nats.Conn
+	sysConn          *nats.Conn
+	sysConnectSub    *nats.Subscription
+	sysDisconnectSub *nats.Subscription
+	js               nats.JetStreamContext
+	kv               nats.KeyValue
 
 	presenceHandler   connector.PresenceHandler
-	presenceMu        sync.Mutex
+	presenceMu        sync.RWMutex
+	thingShardMu      [presenceEventShards]sync.Mutex
 	presenceReconnect chan struct{}
-	pendingPresence   map[string]string
+	pendingMu         sync.Mutex
+	pendingPresence   map[string]pendingPresenceEntry
+	pendingGen        atomic.Uint64
+
+	localConnShards  [presenceEventShards]localConnShard
+	localConnsSynced atomic.Bool
+
+	presenceReconcileWg sync.WaitGroup
+	presenceEventChs    [presenceEventShards]chan presenceEventJob
+	presenceEventWg     sync.WaitGroup
+	presenceEventDrops  atomic.Int64
+	presencePubChs      [presenceMqttShards]chan presencePublishJob
+	presencePubWg       sync.WaitGroup
+	presenceMqttDropped atomic.Int64
 
 	deviceCodec      codec.Codec
 	protocolMode     string
@@ -368,6 +386,7 @@ func (c *Connector) startMqttPublisher(ctx context.Context) error {
 		return fmt.Errorf("connect mqtt publisher: %w", err)
 	}
 	c.mqttPub = pub
+	c.mqttPubPtr.Store(pub)
 	return nil
 }
 
@@ -379,34 +398,69 @@ func (c *Connector) Shutdown() error {
 
 func (c *Connector) cleanupLocked() error {
 	var firstErr error
+	if c.sysConnectSub != nil {
+		_ = c.sysConnectSub.Unsubscribe()
+		c.sysConnectSub = nil
+	}
+	if c.sysDisconnectSub != nil {
+		_ = c.sysDisconnectSub.Unsubscribe()
+		c.sysDisconnectSub = nil
+	}
 	if c.cancel != nil {
 		c.cancel()
 		c.cancel = nil
 	}
-	c.presenceMu.Lock()
-	defer c.presenceMu.Unlock()
-	c.pendingPresence = nil
+	if c.mqttPub != nil {
+		c.mqttPub.Disconnect()
+		c.mqttPubPtr.Store(nil)
+	}
+	c.presenceReconcileWg.Wait()
+	c.presenceEventWg.Wait()
+	c.presencePubWg.Wait()
+
+	// Drain client connections before nilling natsSvr/kv so any in-flight
+	// control callback finishes safely while the server reference is valid,
+	// and without holding presenceMu to avoid Drain deadlocks.
 	if c.natsConn != nil {
 		if err := c.natsConn.Drain(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 		c.natsConn.Close()
-		c.natsConn = nil
 	}
 	if c.sysConn != nil {
 		if err := c.sysConn.Drain(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 		c.sysConn.Close()
-		c.sysConn = nil
 	}
-	if c.mqttPub != nil {
-		c.mqttPub.Disconnect()
-		c.mqttPub = nil
+
+	c.presenceMu.Lock()
+	c.pendingMu.Lock()
+	c.pendingPresence = nil
+	c.pendingMu.Unlock()
+	for i := range c.localConnShards {
+		c.localConnShards[i].mu.Lock()
+		c.localConnShards[i].conns = nil
+		c.localConnShards[i].mu.Unlock()
 	}
-	if c.natsSvr != nil {
-		c.natsSvr.Shutdown()
-		c.natsSvr = nil
+	c.localConnsSynced.Store(false)
+	for i := range c.presenceEventChs {
+		c.presenceEventChs[i] = nil
+	}
+	for i := range c.presencePubChs {
+		c.presencePubChs[i] = nil
+	}
+	c.mqttPub = nil
+	c.natsConn = nil
+	c.sysConn = nil
+	natsSvr := c.natsSvr
+	c.natsSvr = nil
+	c.kv = nil
+	c.js = nil
+	c.presenceMu.Unlock()
+
+	if natsSvr != nil {
+		natsSvr.Shutdown()
 	}
 	c.started = false
 	return firstErr
@@ -429,12 +483,7 @@ func (c *Connector) PublishRetained(topic string, payload []byte) error {
 }
 
 func (c *Connector) publishMqtt(topic string, qos byte, retained bool, payload []byte) error {
-	// Snapshot under the lock, publish outside: a QoS1 publish can block for
-	// seconds and must not hold up other publishers.
-	c.mu.Lock()
-	pub := c.mqttPub
-	c.mu.Unlock()
-	return publishWith(pub, topic, qos, retained, payload)
+	return publishWith(c.mqttPubPtr.Load(), topic, qos, retained, payload)
 }
 
 // publishMqttLocked is for callers that already hold mu or presenceMu. It does

@@ -108,10 +108,11 @@ func (*mqttImpl) Type() string {
 }
 
 func (m *mqttImpl) OnMsg(ruleName string, h MsgHander) {
-	m.handlers.Store(ruleName, h)
 	if h == nil {
 		m.handlers.Delete(ruleName)
+		return
 	}
+	m.handlers.Store(ruleName, h)
 }
 
 func (m *mqttImpl) subscribe() error {

@@ -33,3 +33,25 @@ func TestMqttSourceRestartKeepsReceiving(t *testing.T) {
 	require.Eventually(t, func() bool { return received.Load() == 2 }, time.Second, 10*time.Millisecond)
 	s.Stop()
 }
+
+func TestMqttSourceUnregisterHandlerConcurrent(t *testing.T) {
+	mc := mock.NewMockConnector()
+	require.NoError(t, mc.Start(t.Context()))
+	s, err := newMqtt(t.Context(), "src-unreg", map[string]any{"topic": "$iothub/things/+/up"}, nil, mc)
+	require.NoError(t, err)
+	require.NoError(t, s.Start())
+	defer s.Stop()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 500 {
+			s.OnMsg("r1", func(msg Msg) {})
+			s.OnMsg("r1", nil)
+		}
+	}()
+	for range 500 {
+		mc.SimulateMessage("$iothub/things/t1/up", []byte("payload"))
+	}
+	<-done
+}

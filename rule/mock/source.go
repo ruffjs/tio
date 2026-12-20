@@ -2,6 +2,7 @@ package mock
 
 import (
 	"log/slog"
+	"sync"
 
 	"github.com/stretchr/testify/mock"
 	"ruff.io/tio/rule/model"
@@ -20,6 +21,7 @@ var _ source.Source = &SrcMock{}
 type SrcMock struct {
 	mock.Mock
 	name     string
+	mu       sync.RWMutex
 	handlers map[string]source.MsgHander
 }
 
@@ -33,12 +35,24 @@ func (s *SrcMock) Name() string {
 }
 
 func (s *SrcMock) MockMsg(msg source.Msg) {
+	s.mu.RLock()
+	handlers := make([]source.MsgHander, 0, len(s.handlers))
 	for _, m := range s.handlers {
+		handlers = append(handlers, m)
+	}
+	s.mu.RUnlock()
+	for _, m := range handlers {
 		m(msg)
 	}
 }
 
 func (s *SrcMock) OnMsg(ruleName string, h source.MsgHander) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if h == nil {
+		delete(s.handlers, ruleName)
+		return
+	}
 	s.handlers[ruleName] = h
 }
 

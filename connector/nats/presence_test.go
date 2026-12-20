@@ -312,6 +312,72 @@ func TestPresenceRetainedEnabled(t *testing.T) {
 	}
 }
 
+func TestPresenceConcurrentConnectsAndAsyncPublish(t *testing.T) {
+	c := newPresenceTestConnector(t)
+	const n = 20
+
+	var wg sync.WaitGroup
+	conns := make([]*nats.Conn, n)
+	for i := range n {
+		wg.Go(func() {
+			thingID := fmt.Sprintf("concurrent-dev-%02d", i)
+			conns[i] = connectDevice(t, c, thingID)
+		})
+	}
+	wg.Wait()
+
+	for i := range n {
+		thingID := fmt.Sprintf("concurrent-dev-%02d", i)
+		waitForPresence(t, c, thingID, true)
+	}
+
+	for i := range n {
+		conns[i].Close()
+	}
+	for i := range n {
+		thingID := fmt.Sprintf("concurrent-dev-%02d", i)
+		waitForPresence(t, c, thingID, false)
+	}
+}
+
+func TestPresenceLiveConnectDetectsImmediateStreamRecreation(t *testing.T) {
+	c := newPresenceTestConnector(t)
+	first := connectDevice(t, c, "epoch-dev-1")
+	defer first.Close()
+	waitForPresence(t, c, "epoch-dev-1", true)
+	old, err := c.ClientInfo("epoch-dev-1")
+	require.NoError(t, err)
+
+	// Recreate KV_TIO_PRESENCE immediately without waiting for any cache TTL.
+	c.presenceMu.Lock()
+	err = c.js.DeleteKeyValue(presenceKVBucket)
+	if err == nil {
+		_, err = c.js.CreateKeyValue(&nats.KeyValueConfig{Bucket: presenceKVBucket, History: 5})
+	}
+	c.presenceMu.Unlock()
+	require.NoError(t, err)
+
+	// A live connect event (without calling reconcile) must observe the new epoch.
+	second := connectDevice(t, c, "epoch-dev-2")
+	defer second.Close()
+	waitForPresence(t, c, "epoch-dev-2", true)
+	current, err := c.ClientInfo("epoch-dev-2")
+	require.NoError(t, err)
+	require.Greater(t, current.PresenceEpoch, old.PresenceEpoch)
+}
+
+func TestPresenceCloseWithNilKVDoesNotPanic(t *testing.T) {
+	cfg := testConnectorConfig(t)
+	c, err := NewConnector(cfg, testDeviceCodec(t), "legacy")
+	require.NoError(t, err)
+	require.NoError(t, c.ConfigureAuth(usernameAuthzFn, nil))
+	require.NoError(t, c.StartServerOnly())
+	t.Cleanup(func() { _ = c.Shutdown() })
+
+	err = c.Close("missing-device")
+	require.ErrorIs(t, err, connector.ErrConnectionNotFound)
+}
+
 func TestPresenceOnLocalPresenceCallback(t *testing.T) {
 	c := newPresenceTestConnector(t)
 

@@ -1,6 +1,7 @@
 package nats
 
 import (
+	"context"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -112,19 +113,55 @@ func (c *Connector) checkPresenceEpoch(epoch int64) error {
 	return err
 }
 
-func (c *Connector) disconnectLocal(thingId string) (bool, error) {
-	if c.natsSvr == nil {
+func (c *Connector) disconnectLocal(thingId string, thorough bool) (bool, error) {
+	c.presenceMu.RLock()
+	ctx := c.ctx
+	srv := c.natsSvr
+	c.presenceMu.RUnlock()
+	return c.disconnectLocalWith(ctx, srv, thingId, thorough)
+}
+
+func (c *Connector) disconnectLocalWith(ctx context.Context, srv *NatsServer, thingId string, thorough bool) (bool, error) {
+	if srv == nil {
 		return false, server.ErrServerNotRunning
 	}
-	conns, err := c.localConnections(thingId)
-	if err != nil {
-		return false, fmt.Errorf("get connections for %q: %w", thingId, err)
+	ns := srv.Server()
+
+	idx := presenceShardIndex(thingId, presenceEventShards)
+	shard := &c.localConnShards[idx]
+	shard.mu.RLock()
+	var trackedCids []uint64
+	if userConns := shard.conns[thingId]; len(userConns) > 0 {
+		trackedCids = make([]uint64, 0, len(userConns))
+		for cid := range userConns {
+			trackedCids = append(trackedCids, cid)
+		}
 	}
+	shard.mu.RUnlock()
+
 	var closed bool
 	var disconnectErr error
+	for _, cid := range trackedCids {
+		if ns.GetClient(cid) == nil {
+			continue
+		}
+		if err := ns.DisconnectClientByID(cid); err == nil {
+			closed = true
+		} else {
+			disconnectErr = errors.Join(disconnectErr, fmt.Errorf("disconnect connection %d: %w", cid, err))
+		}
+	}
+	if closed && !thorough && c.presenceEventDrops.Load() == 0 {
+		return true, disconnectErr
+	}
+
+	conns, err := localConnections(ctx, srv, thingId)
+	if err != nil {
+		return closed, fmt.Errorf("get connections for %q: %w", thingId, err)
+	}
 	for _, ci := range conns {
 		if ci.AuthorizedUser == thingId {
-			if err := c.natsSvr.Server().DisconnectClientByID(ci.Cid); err == nil {
+			if err := ns.DisconnectClientByID(ci.Cid); err == nil {
 				closed = true
 			} else {
 				disconnectErr = errors.Join(disconnectErr, fmt.Errorf("disconnect connection %d: %w", ci.Cid, err))
@@ -135,16 +172,29 @@ func (c *Connector) disconnectLocal(thingId string) (bool, error) {
 }
 
 func (c *Connector) Close(thingId string) error {
-	closed, err := c.disconnectLocal(thingId)
+	c.presenceMu.RLock()
+	ctx := c.ctx
+	srv := c.natsSvr
+	kv := c.kv
+	c.presenceMu.RUnlock()
+
+	closed, err := c.disconnectLocalWith(ctx, srv, thingId, false)
 	if err != nil {
 		return err
 	}
 	if closed {
 		return nil
 	}
+	return c.closeRemoteWith(kv, thingId)
+}
 
-	entry, err := c.kv.Get(presenceKeyPrefix + thingId)
-	if err == nats.ErrKeyNotFound {
+func (c *Connector) closeRemoteWith(kv nats.KeyValue, thingId string) error {
+	if kv == nil {
+		return fmt.Errorf("%w for %q", connector.ErrConnectionNotFound, thingId)
+	}
+
+	entry, err := kv.Get(presenceKeyPrefix + thingId)
+	if errors.Is(err, nats.ErrKeyNotFound) {
 		return fmt.Errorf("%w for %q", connector.ErrConnectionNotFound, thingId)
 	}
 	if err != nil {
@@ -163,10 +213,14 @@ func (c *Connector) Close(thingId string) error {
 
 // CloseAll closes the thing's connections on this node and all routed peers.
 func (c *Connector) CloseAll(thingId string) error {
-	if c.natsSvr == nil {
+	c.presenceMu.RLock()
+	ctx := c.ctx
+	srv := c.natsSvr
+	c.presenceMu.RUnlock()
+	if srv == nil {
 		return server.ErrServerNotRunning
 	}
-	topology, err := c.natsSvr.Server().Routez(nil)
+	topology, err := srv.Server().Routez(nil)
 	if err != nil {
 		return fmt.Errorf("list cluster routes: %w", err)
 	}
@@ -183,7 +237,7 @@ func (c *Connector) CloseAll(thingId string) error {
 			})
 		}()
 	}
-	_, err = c.disconnectLocal(thingId)
+	_, err = c.disconnectLocalWith(ctx, srv, thingId, true)
 	for range peers {
 		err = errors.Join(err, <-results)
 	}
@@ -213,10 +267,17 @@ func (c *Connector) requestDisconnect(req controlDisconnectRequest) error {
 }
 
 func (c *Connector) Remove(thingId string) error {
-	c.presenceMu.Lock()
-	defer c.presenceMu.Unlock()
-	_ = c.Close(thingId)
-	delete(c.pendingPresence, thingId)
+	c.presenceMu.RLock()
+	defer c.presenceMu.RUnlock()
+	idx := presenceShardIndex(thingId, presenceEventShards)
+	c.thingShardMu[idx].Lock()
+	defer c.thingShardMu[idx].Unlock()
+
+	if closed, _ := c.disconnectLocalWith(c.ctx, c.natsSvr, thingId, true); !closed {
+		_ = c.closeRemoteWith(c.kv, thingId)
+	}
+	c.clearPendingPresence(thingId, 0)
+	c.deleteLocalUser(thingId)
 
 	key := presenceKeyPrefix + thingId
 	if c.kv != nil {
@@ -224,7 +285,20 @@ func (c *Connector) Remove(thingId string) error {
 	}
 
 	if c.presenceRetained {
-		_ = c.publishMqttLocked(connector.TopicPresence(thingId), 1, true, nil)
+		pubIdx := presenceShardIndex(thingId, presenceMqttShards)
+		if ch := c.presencePubChs[pubIdx]; ch != nil && c.ctx != nil {
+			done := make(chan struct{})
+			select {
+			case ch <- presencePublishJob{thingId: thingId, clearOnly: true, done: done}:
+				select {
+				case <-done:
+				case <-c.ctx.Done():
+				}
+			case <-c.ctx.Done():
+			}
+		} else {
+			_ = c.publishMqttLocked(connector.TopicPresence(thingId), 1, true, nil)
+		}
 	}
 
 	return nil

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/panjf2000/ants/v2"
@@ -19,7 +20,17 @@ import (
 
 const (
 	maxSimpleWorkerCount = 500
+	simpleShadowQueueCap = 10000
+	simpleNtpWorkerCount = 32
+	simpleNtpQueueCap    = 4096
 )
+
+type simpleNtpRequest struct {
+	ctx            context.Context
+	thingId        string
+	payload        []byte
+	serverRecvTime int64
+}
 
 type SimpleHandler struct {
 	connector    connector.Connector
@@ -27,10 +38,14 @@ type SimpleHandler struct {
 	profiles     connector.DeviceProfileGetter
 	shadowSvc    shadow.Service
 	ctx          context.Context
+	cancel       context.CancelFunc
 	pool         *ants.PoolWithFunc
+	wg           sync.WaitGroup
 	stopOnce     sync.Once
 	pendingMu    sync.Mutex
 	pendingCalls map[string]map[string]pendingCall
+	ntpDrops     atomic.Int64
+	shadowDrops  atomic.Int64
 }
 
 type pendingCall struct {
@@ -67,8 +82,14 @@ type simpleRequest struct {
 }
 
 func (h *SimpleHandler) Start(ctx context.Context) error {
+	upCtx, upCancel := context.WithCancel(ctx)
+	workerCtx, workerCancel := context.WithCancel(ctx)
 	h.ctx = ctx
-	err := h.connector.QueueSubscribe(ctx, TopicAllUp(), "tio-simple", func(msg connector.Message) {
+	h.cancel = workerCancel
+
+	ntpCh := make(chan simpleNtpRequest, simpleNtpQueueCap)
+	shadowCh := make(chan simpleRequest, simpleShadowQueueCap)
+	err := h.connector.QueueSubscribe(upCtx, TopicAllUp(), "tio-simple", func(msg connector.Message) {
 		thingId, direction, typ, err := ParseTopic(msg.Topic())
 		if err != nil {
 			slog.Error("parse simple topic", "error", err, "topic", msg.Topic())
@@ -83,16 +104,37 @@ func (h *SimpleHandler) Start(ctx context.Context) error {
 		case TypeMethodResp:
 			// Handled by the broadcast subscription below: pending calls are node-local.
 		case TypeNtpReq:
-			h.handleNtpReq(ctx, thingId, msg.Payload())
+			req := simpleNtpRequest{
+				ctx:            workerCtx,
+				thingId:        thingId,
+				payload:        msg.Payload(),
+				serverRecvTime: time.Now().UnixMilli(),
+			}
+			select {
+			case ntpCh <- req:
+			case <-workerCtx.Done():
+			default:
+				if n := h.ntpDrops.Add(1); n == 1 || n%100 == 0 {
+					slog.Warn("simple ntp queue full, dropping request", "thingId", thingId, "dropped", n)
+				}
+			}
 		case TypeShadowGet, TypeShadowUpdate:
-			if err := h.pool.Invoke(simpleRequest{ctx: ctx, thingId: thingId, typ: typ, payload: msg.Payload()}); err != nil {
-				slog.Error("invoke worker", "error", err, "thingId", thingId)
+			req := simpleRequest{ctx: workerCtx, thingId: thingId, typ: typ, payload: msg.Payload()}
+			select {
+			case shadowCh <- req:
+			case <-workerCtx.Done():
+			default:
+				if n := h.shadowDrops.Add(1); n == 1 || n%100 == 0 {
+					slog.Warn("simple shadow queue full, dropping request", "thingId", thingId, "type", typ, "dropped", n)
+				}
 			}
 		default:
 			slog.Warn("unknown up type", "type", typ, "thingId", thingId)
 		}
 	})
 	if err != nil {
+		upCancel()
+		workerCancel()
 		return errors.Wrap(err, "subscribe to simple up topic")
 	}
 
@@ -106,12 +148,41 @@ func (h *SimpleHandler) Start(ctx context.Context) error {
 		h.handleMethodResp(thingId, msg.Payload())
 	})
 	if err != nil {
+		upCancel()
+		workerCancel()
 		return errors.Wrap(err, "subscribe to simple method response")
+	}
+
+	h.wg.Go(func() {
+		for {
+			select {
+			case <-workerCtx.Done():
+				return
+			case req := <-shadowCh:
+				if err := h.pool.Invoke(req); err != nil {
+					slog.Error("invoke worker", "error", err, "thingId", req.thingId)
+				}
+			}
+		}
+	})
+
+	for range simpleNtpWorkerCount {
+		h.wg.Go(func() {
+			for {
+				select {
+				case <-workerCtx.Done():
+					return
+				case req := <-ntpCh:
+					h.handleNtpReq(req.ctx, req.thingId, req.payload, req.serverRecvTime)
+				}
+			}
+		})
 	}
 
 	h.shadowSvc.SubscribeUpdate(h.handleShadowDesired)
 	go func() {
 		<-ctx.Done()
+		upCancel()
 		h.Stop()
 	}()
 
@@ -263,9 +334,7 @@ func validateShadowUpdate(req ShadowUpdateReq) error {
 	return nil
 }
 
-func (h *SimpleHandler) handleNtpReq(ctx context.Context, thingId string, payload []byte) {
-	serverRecvTime := time.Now().UnixMilli()
-
+func (h *SimpleHandler) handleNtpReq(ctx context.Context, thingId string, payload []byte, serverRecvTime int64) {
 	c, ok := h.resolveCodec(ctx, thingId)
 	if !ok {
 		return
@@ -442,6 +511,10 @@ func (h *SimpleHandler) removePendingCall(thingId, callID string) {
 
 func (h *SimpleHandler) Stop() {
 	h.stopOnce.Do(func() {
+		if h.cancel != nil {
+			h.cancel()
+		}
+		h.wg.Wait()
 		if h.pool != nil {
 			h.pool.Release()
 		}

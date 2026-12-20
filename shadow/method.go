@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pkg/errors"
@@ -75,7 +76,9 @@ type mqttMethod struct {
 	connector connector.Connector
 	codec     codec.Codec
 	profiles  connector.DeviceProfileGetter
-	pending   sync.Map
+	pendingMu sync.Mutex
+	pending   map[string]map[string]pendingResp
+	respDrops atomic.Int64
 }
 
 type pendingResp struct {
@@ -84,10 +87,20 @@ type pendingResp struct {
 	codec    codec.Codec
 }
 
+type methodRespJob struct {
+	thingId string
+	payload []byte
+}
+
 var _ MethodHandler = (*mqttMethod)(nil)
 
 func NewMethodHandler(conn connector.Connector, c codec.Codec, profiles connector.DeviceProfileGetter) MethodHandler {
-	return &mqttMethod{connector: conn, codec: c, profiles: profiles}
+	return &mqttMethod{
+		connector: conn,
+		codec:     c,
+		profiles:  profiles,
+		pending:   make(map[string]map[string]pendingResp),
+	}
 }
 
 func (h *mqttMethod) InitMethodHandler(ctx context.Context) error {
@@ -153,66 +166,116 @@ func (h *mqttMethod) doInvokeMethod(ctx context.Context,
 }
 
 func (h *mqttMethod) removePending(thingId, clientToken string) {
-	if pResp, ok := h.pending.Load(thingId); ok {
-		if tkResp, ok := pResp.(*sync.Map).Load(clientToken); ok {
-			close(tkResp.(pendingResp).done)
-			pResp.(*sync.Map).Delete(clientToken)
+	h.pendingMu.Lock()
+	defer h.pendingMu.Unlock()
+	if tokenMap, ok := h.pending[thingId]; ok {
+		if tkResp, ok := tokenMap[clientToken]; ok {
+			close(tkResp.done)
+			delete(tokenMap, clientToken)
+		}
+		if len(tokenMap) == 0 {
+			delete(h.pending, thingId)
 		}
 	}
 }
 
 func (h *mqttMethod) addPending(thingId, clientToken string, c codec.Codec) <-chan MethodResp {
-	outCh := make(chan MethodResp)
-	tokenMap, _ := h.pending.LoadOrStore(thingId, new(sync.Map))
-	tokenMap.(*sync.Map).Store(clientToken, pendingResp{respChan: outCh, done: make(chan struct{}), codec: c})
+	outCh := make(chan MethodResp, 1)
+	h.pendingMu.Lock()
+	defer h.pendingMu.Unlock()
+	tokenMap := h.pending[thingId]
+	if tokenMap == nil {
+		tokenMap = make(map[string]pendingResp, 1)
+		h.pending[thingId] = tokenMap
+	}
+	tokenMap[clientToken] = pendingResp{respChan: outCh, done: make(chan struct{}), codec: c}
 	return outCh
 }
 
-func (h *mqttMethod) subscribeMethodResp(ctx context.Context) error {
-	topic := TopicMethodAllResponse()
-	err := h.connector.Subscribe(ctx, topic, func(msg connector.Message) {
-		go func() {
-			thingId, err := model.GetThingIdFromTopic(msg.Topic())
-			if err != nil {
-				slog.Error("Got wrong topic msg topic for method response")
-				return
-			}
-			tokenMap, ok := h.pending.Load(thingId)
-			if !ok {
-				slog.Debug("Method response got no request", "thingId", thingId)
-				return
-			}
-			// A thing may have calls in flight with different encodings while its
-			// profile changes, so try each pending call's codec.
-			tokenMap.(*sync.Map).Range(func(key, value any) bool {
-				resp := value.(pendingResp)
-				var r MethodResp
-				if err := resp.codec.Unmarshal(msg.Payload(), &r); err != nil || r.ClientToken != key.(string) {
-					return true
-				}
-				h.sendResp(ctx, MethodRespMsg{ThingId: thingId, Resp: r})
-				return false
-			})
-		}()
-	})
-
-	return err
+func (h *mqttMethod) hasPending(thingId string) bool {
+	h.pendingMu.Lock()
+	defer h.pendingMu.Unlock()
+	return len(h.pending[thingId]) > 0
 }
 
-func (h *mqttMethod) sendResp(ctx context.Context, msg MethodRespMsg) {
-	if tokenMap, ok := h.pending.Load(msg.ThingId); ok {
-		resp, ok := tokenMap.(*sync.Map).Load(msg.Resp.ClientToken)
-		if !ok {
-			slog.Warn("Method response got no request", "thingId", msg.ThingId, "clientToken", msg.Resp.ClientToken)
+const (
+	methodRespWorkerCount = 32
+	methodRespQueueCap    = 4096
+)
+
+func (h *mqttMethod) subscribeMethodResp(ctx context.Context) error {
+	topic := TopicMethodAllResponse()
+	inCh := make(chan methodRespJob, methodRespQueueCap)
+	err := h.connector.Subscribe(ctx, topic, func(msg connector.Message) {
+		thingId, err := model.GetThingIdFromTopic(msg.Topic())
+		if err != nil {
+			slog.Error("Got wrong topic msg topic for method response")
 			return
 		}
-		pResp := resp.(pendingResp)
+		if !h.hasPending(thingId) {
+			slog.Debug("Method response got no request", "thingId", thingId)
+			return
+		}
+		job := methodRespJob{thingId: thingId, payload: msg.Payload()}
 		select {
-		case <-pResp.done:
-		case pResp.respChan <- msg.Resp:
+		case inCh <- job:
+		case <-ctx.Done():
+		default:
+			if n := h.respDrops.Add(1); n == 1 || n%100 == 0 {
+				slog.Warn("Method response queue full, dropping message", "thingId", thingId, "dropped", n)
+			}
+		}
+	})
+	if err != nil {
+		return err
+	}
+
+	for range methodRespWorkerCount {
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case job := <-inCh:
+					h.handleMethodResp(ctx, job.thingId, job.payload)
+				}
+			}
+		}()
+	}
+
+	return nil
+}
+
+func (h *mqttMethod) handleMethodResp(ctx context.Context, thingId string, payload []byte) {
+	h.pendingMu.Lock()
+	tokenMap := h.pending[thingId]
+	if len(tokenMap) == 0 {
+		h.pendingMu.Unlock()
+		return
+	}
+	// Snapshot pending entries so unmarshaling runs without holding pendingMu.
+	type candidate struct {
+		token string
+		resp  pendingResp
+	}
+	candidates := make([]candidate, 0, len(tokenMap))
+	for k, v := range tokenMap {
+		candidates = append(candidates, candidate{token: k, resp: v})
+	}
+	h.pendingMu.Unlock()
+
+	// A thing may have calls in flight with different encodings while its
+	// profile changes, so try each pending call's codec.
+	for _, c := range candidates {
+		var r MethodResp
+		if err := c.resp.codec.Unmarshal(payload, &r); err != nil || r.ClientToken != c.token {
+			continue
+		}
+		select {
+		case <-c.resp.done:
+		case c.resp.respChan <- r:
 		case <-ctx.Done():
 		}
-	} else {
-		slog.Warn("Method response got no request", "thingId", msg.ThingId, "clientToken", msg.Resp.ClientToken)
+		return
 	}
 }
