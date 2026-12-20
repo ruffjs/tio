@@ -1,10 +1,10 @@
-# NATS lamp 压测结果（2026-12-20，macOS）
+# NATS lamp 压测结果（2026-12-20）
 
 记录 `nats` 分支单节点内嵌 NATS 2.15.3 在路灯 QoS0 订阅场景下的 10k/50k 结果。工具用法见 [README.md](README.md)。
 
 ## 环境与口径
 
-- 仓库基线：`nats` 分支 `6f61de8`，加上本次验证的 `$JS.FC.>` 权限修复与 `reconcile` 扫描不持 `presenceMu` 修改
+- 仓库版本：`nats` 分支 `9a3f6ff`（含 `$JS.FC.>` 权限修复、presence 热路径优化、retained presence 默认关闭、`reconcile` WatchAll 快照与瞬时超时 `pendingPresence` 自愈）
 - 机器：macOS arm64，8 核，24GB（Darwin 24.6）
 - tio：SQLite `:memory:`，`GOMAXPROCS=8`，单节点内嵌 NATS 2.15.3，pprof 开启
 - 设备：`CleanSession=true`，MQTT 3.1.1，6 条 **QoS 0** 订阅
@@ -13,64 +13,80 @@
 - 10k：`-wave 1000 -concurrency 100`，`-report-interval 30s -report-ratio 0.1`，`-delta-ratio 0.2 -method-sample 200`，`-hold 90s`，含一轮 `kick` 风暴
 - 50k：5 个 perf 进程，每进程 `-n 10000 -offset k*10000`，`-wave 2000 -concurrency 100`，`-desired-rate 20`（合计约 100/s），`-hold 60s`，`-skip-storm`
 
-## 10k 结果
+## 版本对比
 
-### 关键修复过程
+### 10k
 
-| 轮次 | 代码状态 | 主要现象 |
-|---|---|---|
-| 初始 | 无 `$JS.FC.>` 权限；`reconcile` 持 `presenceMu` 扫描 KV | 17 次 `$JS.FC.KV_TIO_PRESENCE.*` Publish Violation；direct method 190/200，10 次 `thing is offline` |
-| r3 | 增加 `$JS.FC.>` 权限 | 权限报错 0；direct method 198/200，2 次 `thing is offline`；probe 显示 presence 记录在方法调用时刻才追平 |
-| r4 | `reconcile` 扫描 KV 不再持 `presenceMu` | 全部通过：direct method 200/200，`thing is offline` 0，权限报错 0 |
+| 指标 | 6f61de8 + r4 | 9175b1d | 9a3f6ff |
+|---|---:|---:|---:|
+| 连接成功 / 耗时 | 10k/10k, 9.014s | 10k/10k, 6.846s | **10k/10k, 6.807s** |
+| CONNECT p99 | 119.1ms | 92.0ms | **88.1ms** |
+| 订阅 p99 | 5.4ms | 0.865ms | **0.796ms** |
+| presence kvprobe 追平 | 18.441s | 7.065s | **7.052s** |
+| kick 重连耗时 | 10.346s | 7.907s | **7.869s** |
+| RSS 峰值 | 3.04GB | 2.28GB | **2.41GB** |
+| CPU 峰值 | 527% | 551% | **569%** |
+| direct method | 200/200 | 200/200 | **200/200** |
+| `thing is offline` | 0 | 0 | **0** |
+| presence 日志错误 | 0 | 0 | **0** |
+| `slow_consumers` | 0 | 0 | **0** |
 
-### 10k 最终结果（r4）
+9a3f6ff 10k 明细：
 
-| 项目 | 结果 |
-|---|---|
-| 连接/订阅 | 10,000/10,000，0 连接失败、0 订阅失败；总耗时 9.014s |
-| CONNECT 延迟 | p50 29.9ms / p95 85.9ms / p99 119.1ms / max 220.3ms |
-| 6 条 QoS0 订阅 | 全部 SUBACK granted QoS=0；p50 0.2ms / p95 1.85ms / p99 5.4ms / max 26.7ms |
-| NATS 计数 | 连接 10,004（基线 3 + 设备 + 采样）；订阅 60,096（基线 95 + 60,000） |
-| Online indicators | 10,000/10,000 |
-| get shadow | 10,000/10,000，timeout/rejected 0；p99 115.2ms |
-| reported update | 10,000/10,000；p50 11.9ms / p95 53.3ms / p99 81.3ms |
-| desired | 2,000/2,000；总耗时 0.995s，p99 116.9ms |
-| delta | 2,000/2,000 收到且 update 成功；p99 81.0ms |
-| 周期 devStatRpt | 90s 内 3,000/3,000 ACK；p99 8.3ms |
-| direct method | HTTP 200 共 200 次，设备 recv/resp **200/200** |
-| 风暴重连（kick） | 断开 10,000/10,000（4.9s），重连+订阅 10,000/10,000（10.3s），0 失败 |
-| 资源 | CPU 峰值 527%，RSS 峰值约 3.04GB；结束后连接回到 3、订阅回到 95、slow_consumers 0 |
-| 日志异常 | 无 `Publish Violation`、无 `thing is offline`、无 presence 写超时 |
+- 连接：10,000/10,000，0 连接/订阅失败；CONNECT p50 22.5ms / p95 63.7ms / p99 88.1ms / max 182.7ms
+- 订阅：p50 0.141ms / p95 0.342ms / p99 0.796ms / max 6.94ms
+- lamp：Online/get 10,000/10,000，update 12,000/12,000，delta 2,000/2,000，periodic 3,000/3,000，get/update timeout 0，rejected 0
+- desired 2,000/2,000，0.802s，p99 87.9ms
+- direct method：HTTP 200/200，设备 recv/resp 200/200
+- kick 风暴：断开 10,000/10,000（5.58s），重连+订阅 10,000/10,000（7.87s），0 失败
+- 日志：`$JS.FC` 权限错误 0，`thing is offline` 0，presence MQTT 发布超时 0，`update local presence` 0，`Readloop processing time` WARN 0
+- `/varz`：结束后回到 3 连接 / 95 订阅 / `slow_consumers=0`
 
-## 50k 结果
+### 50k
 
-5 个 perf 进程同时运行，wall time 约 5m56s（其中连接阶段约 3m01s、desired 限速阶段约 1m40s、hold 60s）。
+| 指标 | 旧基线（6f61de8 后） | 9175b1d | 9a3f6ff |
+|---|---:|---:|---:|
+| 连接成功 / 连接阶段耗时 | 50k/50k, 3m01.4s | 50k/50k, 2m13.4s | **50k/50k, 2m15.1s** |
+| CONNECT p50 | 539–546ms | 272–275ms | **266–277ms** |
+| CONNECT p95 | 1.85–1.87s | 889–925ms | **931–973ms** |
+| CONNECT p99 | 2.69–2.84s | 1.345–1.426s | **1.609–1.762s** |
+| 订阅 p99 | 44–61ms | 18.2–21.1ms | **37.6–47.9ms** |
+| get timeout | 23/50k | 0/50k | **1/50k** |
+| delta 触发 update timeout | 4/60k | 8/60k | **0/60k** |
+| direct method 设备 recv/resp | 377/1000 | 1000/1000 | **1000/1000** |
+| `thing is offline` | 623 | 0 | **0** |
+| presence MQTT 发布超时 | 有 | 0 | **0** |
+| 退出清理 `update local presence` 错误 | 5 | 256 | **256** |
+| `slow_consumers` | 1 | 1 | **2** |
+| `Readloop processing time` WARN | — | 82 | **246** |
+| RSS 峰值 | 4.56GB | 4.14GB | **4.58GB** |
+| CPU 峰值 | 458.7% | 353.5% | **383.6%** |
 
-| 项目 | 汇总结果 |
-|---|---|
-| 连接/订阅 | 50,000/50,000，0 连接失败、0 订阅失败；总连接阶段约 3m01s |
-| CONNECT 延迟（各进程） | p50 539–546ms / p95 1.85–1.87s / p99 2.69–2.84s / max 5.05–5.68s |
-| 订阅延迟（各进程） | p50 0.63–0.65ms / p95 15–20ms / p99 44–61ms |
-| NATS 计数（连接完成后） | 连接 50,003；订阅 300,095（基线 95 + 300,000） |
-| Online indicators | 50,000/50,000 |
-| get shadow | 49,977/50,000，23 次 timeout（0.046%） |
-| reported update | 59,996/60,000，4 次 timeout（0.0067%） |
-| desired | 10,000/10,000，0 失败；每进程 p99 约 503–538ms |
-| delta | 10,000/10,000 收到且 update 成功，失败 0 |
-| 周期 devStatRpt | 各进程 sent/ack 基本相等（少量在途），fail 0 |
-| direct method | HTTP 200 共 1,000 次；设备实际 recv/resp 仅 **377/1,000**，623 次服务端报 `thing is offline`（各 10k 区间约 123–126 次） |
-| 资源 | CPU 峰值 458.7%，RSS 峰值约 4.56GB，`/varz` mem 约 4.64GB |
-| 结束后观察 | perf 退出后 tio 仍在处理积压 presence：出现 `publish presence event via MQTT ... timeout`、`publish retained presence via MQTT ... timeout`、`update local presence ... get presence stream: context deadline exceeded`；采样到 `slow_consumers=1` |
+9a3f6ff 50k 明细：
 
-50k 日志中 `$JS.FC.>` Publish Violation 为 0，但 `thing is offline` 623 次；按 device 序号每 10k 段分布均匀（123–126），说明不是某一进程或固定设备段，而是集中连接期间 presence 处理能力不足，导致 IsConnected 读取 presence KV 时大量设备尚未写入。GET/UPDATE 的少量超时也与该阶段后台 presence 任务及 SQLite 单连接压力一致，需要进一步分离验证。
+- 连接：50,000/50,000，0 连接/订阅失败；连接阶段 2m15.1s，总 wall 约 5m10s
+- CONNECT 延迟（各进程）：p50 266–277ms / p99 1.61–1.76s / max 3.67–4.40s
+- 订阅延迟（各进程）：p50 0.43–0.44ms / p95 12.0–12.5ms / p99 37.6–47.9ms
+- lamp：Online 50,000/50,000；get 49,999/50,000（1 次 timeout，k2 段）；update 60,000/60,000（delta 触发的 10,000 次全部成功）；delta 10,000/10,000；periodic fail 0
+- desired 10,000/10,000（每进程 2000，受限速 1m40s；p99 1.01–1.05s）
+- direct method：HTTP 1,000/1,000，设备 recv/resp 1,000/1,000（每进程 200/200），`thing is offline` 0
+- 运行日志：`$JS.FC` Publish Violation 0，presence MQTT 发布超时 0，主流程 `update local presence` 0
+- 退出清理阶段：
+  - 压测进程退出后（22:56:49–22:57:06）出现 **256 条** `update local presence` ERROR，全部为 `get presence record: context deadline exceeded`
+  - 连接/订阅从 50k 回落到基线 3/95 约需 **90 秒**（结束后 24s 仍有 16,939 连接）
+- 其他告警：`Readloop processing time >2s` 246 条（9175b1d 为 82 条），另有 2 条 `Took too long to process subscription` WARN（约 102ms、136ms）；`/varz slow_consumers=2`
+- 资源：CSV 峰值 RSS 约 4.58GB，CPU 峰值 383.6%，`/varz mem` 峰值 4793MB
 
 ## 结论
 
-1. **连接/订阅与 MQTT 数据面**：QoS0 订阅 50k 连接、订阅、Online、delta、desired 均成功；MQTT gateway 路径已可支撑 50k 单节点规模。
-2. **`$JS.FC.>` 权限缺失已修复**：`kv.Keys()` watcher 流控回复不再被拒。
-3. **presence 是当前 50k 主要瓶颈**：`handleConnectEvent` 串行处理且 `trySyncLocalPresence` 在 `presenceMu` 内做多次 JetStream API 调用、同步发 2 条 MQTT presence 消息；即使 `reconcile` 慢扫描已移出锁，50k 集中上线仍会在 direct method 阶段造成大量 `thing is offline`，压测结束后仍有 presence 积压和超时。
-4. **后续修复建议**（按优先级）：
-   - 将 `publishMqttPresence` 移出 `presenceMu`，使用有序异步队列，避免单条 MQTT 发布阻塞所有设备上线；
-   - 降低每台设备 presence 写入的 JetStream API 次数（减少重复 `presenceStreamEpoch`、评估批量或本地连接索引）；
-   - 复测 10k/50k 并观察 `thing is offline`、presence MQTT 发布超时和 `slow_consumers` 是否归零。
-5. **未做项**：50k 未跑风暴重连；`IsConnected` 本机连接快路径会改变现有测试的 presence 语义，未保留。
+1. **10k 全绿**：9a3f6ff 下连接/订阅、lamp 全部动作、direct method、风暴重连均 0 失败、0 超时；presence 追平 7.05s，日志无错误。
+2. **50k 主流程核心指标已收敛**：
+   - `thing is offline` 从 623 降到 **0**
+   - get timeout 从 23 降到 **1/50k**
+   - delta 触发 update timeout 从 8 降到 **0/60k**
+   - presence MQTT 发布超时 0
+3. **50k 仍需关注的尾项**：
+   - 压测退出瞬间 50k 连接同时断开时，约 0.5%（256/50k）`update local presence` 仍因 `get presence record: context deadline exceeded` 超时，连接清理到基线约 90s；
+   - `Readloop processing time >2s` WARN 从 82 增至 246，`slow_consumers` 从 1 增至 2；
+   - 50k 订阅 p99 从 18–21ms 回升到 38–48ms，连接阶段耗时与 9175b1d 基本持平（2m15s vs 2m13s）。
+4. 50k 仍未包含风暴重连；如果需要 50k 断开风暴也 0 超时，可继续把退出清理阶段的 KV 写入进一步限流/批处理，或降低 `reconcile` 对每 key 全量扫描的成本（本次 WatchAll 快照已消除 `kv.Keys()` + N 次 `Get` 的 RPC 风暴，但 50k 下 `Readloop >2s` 与清理超时仍存在）。
