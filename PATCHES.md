@@ -2,7 +2,7 @@
 
 Temporary dependency patches that must be removed once upstream ships the fix.
 
-The `go.mod` replacement pins `github.com/ogofly/comqtt/v2` at `v2.6.7-tio.7` (`branch tio/v2.6.7-tio.7`, synced with `wind-c/comqtt` `main`, which includes `#197` via PR `#198` and `#199` via PR `#200`).
+The `go.mod` replacement pins `github.com/ogofly/comqtt/v2` at `v2.6.7-tio.8` (`branch tio/v2.6.7-tio.8`, synced with `wind-c/comqtt` `main`, which includes `#197` via PR `#198` and `#199` via PR `#200`).
 
 ## comqtt retained replay with a trailing wildcard
 
@@ -42,6 +42,20 @@ The `go.mod` replacement pins `github.com/ogofly/comqtt/v2` at `v2.6.7-tio.7` (`
   `TestPublishRetainedToClientFiltersExpiredPacketsAtReplay`,
   `TestWritePacketClampsExpiredMessageExpiryWithoutUnderflow` in `comqtt/mqtt`, and
   `TestWireRetained_ExpiryBoundaryAndConcurrentReplace` in `connector/cluster`.
+
+## comqtt trie trim preserves inline subscriptions
+
+- Branch: `github.com/ogofly/comqtt`, branch `tio/v2.6.7-tio.8`, tag `v2.6.7-tio.8`
+- Patch: in `mqtt/topics.go`, count `inlineSubscriptions` in
+  `TopicsIndex.trim()`. Removing a normal subscription on a descendant topic
+  (for example lamppost-svc unsubscribing
+  `$iothub/things/+/shadows/name/default/update/documents`) trimmed the parent
+  `/update` node and deleted the broker's own inline subscription for
+  `$iothub/things/+/shadows/name/default/update`, silently dropping all legacy
+  shadow updates until broker restart.
+- Regression test: `TestInlineSubscriptionSurvivesDescendantUnsubscribe` in
+  `connector/mqtt/embed`, plus `TestIndexTrimKeepsInlineSubscription` in the
+  comqtt fork.
 
 ## comqtt versioned retained persistence, QoS 2 rejection PUBREC, inline/queued expiry, topic alias, and bounded version state
 

@@ -111,5 +111,5 @@ require (
 	gorm.io/driver/sqlserver v1.6.4 // indirect
 )
 
-// Temporary comqtt patches for retained /# matching, WritePacket writeMu, atomic retained expiry/replay, versioned expiry persistence, QoS 2 rejection PUBREC, and queued send lifecycle (#197 and #199 are merged upstream). See PATCHES.md.
-replace github.com/wind-c/comqtt/v2 => github.com/ogofly/comqtt/v2 v2.6.7-tio.7
+// Temporary comqtt patches for retained /# matching, inline subscriptions during trie trim, WritePacket writeMu, atomic retained expiry/replay, versioned expiry persistence, QoS 2 rejection PUBREC, and queued send lifecycle (#197 and #199 are merged upstream). See PATCHES.md.
+replace github.com/wind-c/comqtt/v2 => github.com/ogofly/comqtt/v2 v2.6.7-tio.8
