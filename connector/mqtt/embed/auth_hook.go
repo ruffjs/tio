@@ -3,6 +3,8 @@ package embed
 import (
 	"crypto/tls"
 	"log/slog"
+	"net"
+	"reflect"
 
 	"ruff.io/tio/connector"
 
@@ -35,8 +37,8 @@ func (a *authHook) OnConnectAuthenticate(cl *mqtt.Client, pk packets.Packet) boo
 		Username:         string(pk.Connect.Username),
 		Password:         string(pk.Connect.Password),
 	}
-	if tc, ok := cl.Net.Conn.(*tls.Conn); ok {
-		if state := tc.ConnectionState(); len(state.PeerCertificates) > 0 {
+	if tlsConn, ok := unwrapTLSConn(cl.Net.Conn); ok {
+		if state := tlsConn.ConnectionState(); len(state.PeerCertificates) > 0 {
 			authCtx.HasClientCert = true
 			authCtx.CertCN = state.PeerCertificates[0].Subject.CommonName
 		}
@@ -63,4 +65,55 @@ func (a *authHook) OnConnectAuthenticate(cl *mqtt.Client, pk packets.Packet) boo
 
 func (a *authHook) OnACLCheck(cl *mqtt.Client, topic string, write bool) bool {
 	return a.aclFn(cl.ID, string(cl.Properties.Username), topic, write)
+}
+
+var netConnType = reflect.TypeOf((*net.Conn)(nil)).Elem()
+
+// WebSocket listeners wrap the TLS connection in their own net.Conn type, so
+// unwrap embedded/pointer connections until the *tls.Conn is found.
+func unwrapTLSConn(conn net.Conn) (*tls.Conn, bool) {
+	if conn == nil {
+		return nil, false
+	}
+	if tlsConn, ok := conn.(*tls.Conn); ok {
+		return tlsConn, tlsConn != nil
+	}
+	return unwrapTLSConnValue(reflect.ValueOf(conn), map[uintptr]struct{}{}, 0)
+}
+
+func unwrapTLSConnValue(v reflect.Value, seen map[uintptr]struct{}, depth int) (*tls.Conn, bool) {
+	const maxDepth = 8
+	if !v.IsValid() || depth > maxDepth {
+		return nil, false
+	}
+	for v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
+		if depth > maxDepth || !v.IsValid() || v.IsNil() {
+			return nil, false
+		}
+		depth++
+		if tlsConn, ok := v.Interface().(*tls.Conn); ok {
+			return tlsConn, tlsConn != nil
+		}
+		if v.Kind() == reflect.Pointer {
+			ptr := v.Pointer()
+			if _, ok := seen[ptr]; ok {
+				return nil, false
+			}
+			seen[ptr] = struct{}{}
+		}
+		v = v.Elem()
+	}
+	if !v.IsValid() || v.Kind() != reflect.Struct {
+		return nil, false
+	}
+	for i := 0; i < v.NumField(); i++ {
+		field := v.Field(i)
+		if !field.IsValid() || !field.CanInterface() || !field.Type().Implements(netConnType) {
+			continue
+		}
+		if tlsConn, ok := unwrapTLSConnValue(field, seen, depth+1); ok {
+			return tlsConn, true
+		}
+	}
+	return nil, false
 }

@@ -272,17 +272,9 @@ func (b *Broker) addListeners(svr *mqtt.Server) error {
 		if err != nil {
 			return fmt.Errorf("load tcp-ssl cert: %w", err)
 		}
-		tlsCfg := &tls.Config{Certificates: []tls.Certificate{cert}}
-		if b.opt.ClientCAFile != "" {
-			pool, err := readCACertPool(b.opt.ClientCAFile)
-			if err != nil {
-				return fmt.Errorf("load tcp-ssl client ca: %w", err)
-			}
-			tlsCfg.ClientCAs = pool
-			tlsCfg.ClientAuth = tls.VerifyClientCertIfGiven
-			if b.opt.RequireClientCert {
-				tlsCfg.ClientAuth = tls.RequireAndVerifyClientCert
-			}
+		tlsCfg, err := b.buildTLSConfig(cert)
+		if err != nil {
+			return fmt.Errorf("load tcp-ssl client ca: %w", err)
 		}
 		tcpSsl := listeners.NewTCP("tio-tcp-ssl", fmt.Sprintf(":%d", b.opt.TcpSslPort), &listeners.Config{
 			TLSConfig: tlsCfg,
@@ -304,8 +296,12 @@ func (b *Broker) addListeners(svr *mqtt.Server) error {
 		if err != nil {
 			return fmt.Errorf("load wss cert: %w", err)
 		}
+		tlsCfg, err := b.buildTLSConfig(cert)
+		if err != nil {
+			return fmt.Errorf("load wss client ca: %w", err)
+		}
 		wss := listeners.NewWebsocket("tio-wss", fmt.Sprintf(":%d", b.opt.WssPort), &listeners.Config{
-			TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
+			TLSConfig: tlsCfg,
 		})
 		if err := svr.AddListener(wss); err != nil {
 			return fmt.Errorf("add wss listener: %w", err)
@@ -313,6 +309,25 @@ func (b *Broker) addListeners(svr *mqtt.Server) error {
 	}
 
 	return nil
+}
+
+func (b *Broker) buildTLSConfig(cert tls.Certificate) (*tls.Config, error) {
+	if b.opt.RequireClientCert && b.opt.ClientCAFile == "" {
+		return nil, errors.New("requireClientCert requires clientCaFile")
+	}
+	tlsCfg := &tls.Config{Certificates: []tls.Certificate{cert}}
+	if b.opt.ClientCAFile != "" {
+		pool, err := readCACertPool(b.opt.ClientCAFile)
+		if err != nil {
+			return nil, err
+		}
+		tlsCfg.ClientCAs = pool
+		tlsCfg.ClientAuth = tls.VerifyClientCertIfGiven
+		if b.opt.RequireClientCert {
+			tlsCfg.ClientAuth = tls.RequireAndVerifyClientCert
+		}
+	}
+	return tlsCfg, nil
 }
 
 func readCert(keyFile, certFile string) (tls.Certificate, error) {

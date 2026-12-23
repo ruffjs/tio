@@ -413,6 +413,150 @@ func TestBrokerAuthUsesPrincipal(t *testing.T) {
 			t.Fatalf("tio.principal = %q, want %q", got, "mtls-client")
 		}
 	})
+
+	t.Run("certificate principal via WSS mTLS", func(t *testing.T) {
+		const certDir = "../../../demos/mtls/certs"
+		b := InitBroker(Options{
+			WssPort:           freePort(t),
+			CertFile:          certDir + "/server-cert.pem",
+			KeyFile:           certDir + "/server-key.pem",
+			ClientCAFile:      certDir + "/ca.pem",
+			RequireClientCert: true,
+		})
+		if err := b.ConfigureAuth(
+			func(ctx connector.AuthContext) (connector.AuthResult, bool) {
+				if !ctx.HasClientCert || ctx.CertCN == "" {
+					return connector.AuthResult{}, false
+				}
+				return connector.AuthResult{Principal: ctx.CertCN}, true
+			},
+			allowAllAclFn,
+		); err != nil {
+			t.Fatalf("ConfigureAuth: %v", err)
+		}
+		if err := b.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() { _ = b.svr.Close() })
+
+		connectPahoWSSMTLS(t, b.opt.WssPort, "cid-wss-mtls", certDir)
+		waitConnected(t, b, "mtls-client")
+
+		raw, ok := b.svr.Clients.Get("cid-wss-mtls")
+		if !ok {
+			t.Fatalf("client %q not in broker clients", "cid-wss-mtls")
+		}
+		if got := string(raw.Properties.Username); got != "mtls-client" {
+			t.Fatalf("client username = %q, want %q", got, "mtls-client")
+		}
+		if got, _ := raw.Ext["tio.principal"].(string); got != "mtls-client" {
+			t.Fatalf("tio.principal = %q, want %q", got, "mtls-client")
+		}
+	})
+
+	t.Run("WSS requires client certificate when configured", func(t *testing.T) {
+		const certDir = "../../../demos/mtls/certs"
+		b := InitBroker(Options{
+			WssPort:           freePort(t),
+			CertFile:          certDir + "/server-cert.pem",
+			KeyFile:           certDir + "/server-key.pem",
+			ClientCAFile:      certDir + "/ca.pem",
+			RequireClientCert: true,
+		})
+		if err := b.ConfigureAuth(
+			func(connector.AuthContext) (connector.AuthResult, bool) {
+				return connector.AuthResult{Principal: "unexpected"}, true
+			},
+			allowAllAclFn,
+		); err != nil {
+			t.Fatalf("ConfigureAuth: %v", err)
+		}
+		if err := b.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() { _ = b.svr.Close() })
+
+		if _, err := tryConnectPahoTLS(t,
+			fmt.Sprintf("wss://127.0.0.1:%d/mqtt", b.opt.WssPort),
+			"cid-wss-no-cert", "", "", pahoWSSConfig(t, certDir, false),
+		); err == nil {
+			t.Fatal("expected WSS connect without client certificate to fail")
+		}
+	})
+
+	t.Run("WSS optional client certificate keeps password auth", func(t *testing.T) {
+		const certDir = "../../../demos/mtls/certs"
+		b := InitBroker(Options{
+			WssPort:           freePort(t),
+			CertFile:          certDir + "/server-cert.pem",
+			KeyFile:           certDir + "/server-key.pem",
+			ClientCAFile:      certDir + "/ca.pem",
+			RequireClientCert: false,
+		})
+		if err := b.ConfigureAuth(
+			func(ctx connector.AuthContext) (connector.AuthResult, bool) {
+				if ctx.HasClientCert {
+					if ctx.CertCN == "" {
+						return connector.AuthResult{}, false
+					}
+					return connector.AuthResult{Principal: ctx.CertCN}, true
+				}
+				if ctx.Username == "pw-dev" && ctx.Password == "pw" {
+					return connector.AuthResult{Principal: ctx.Username}, true
+				}
+				return connector.AuthResult{}, false
+			},
+			allowAllAclFn,
+		); err != nil {
+			t.Fatalf("ConfigureAuth: %v", err)
+		}
+		if err := b.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() { _ = b.svr.Close() })
+
+		url := fmt.Sprintf("wss://127.0.0.1:%d/mqtt", b.opt.WssPort)
+		if _, err := tryConnectPahoTLS(t, url, "cid-wss-opt-cert", "", "", pahoWSSConfig(t, certDir, true)); err != nil {
+			t.Fatalf("cert WSS connect: %v", err)
+		}
+		if _, err := tryConnectPahoTLS(t, url, "cid-wss-pw", "pw-dev", "pw", pahoWSSConfig(t, certDir, false)); err != nil {
+			t.Fatalf("password WSS connect: %v", err)
+		}
+		waitConnected(t, b, "mtls-client")
+		waitConnected(t, b, "pw-dev")
+	})
+
+	t.Run("WSS password auth without client CA", func(t *testing.T) {
+		const certDir = "../../../demos/mtls/certs"
+		b := InitBroker(Options{
+			WssPort:  freePort(t),
+			CertFile: certDir + "/server-cert.pem",
+			KeyFile:  certDir + "/server-key.pem",
+		})
+		if err := b.ConfigureAuth(
+			func(ctx connector.AuthContext) (connector.AuthResult, bool) {
+				if ctx.HasClientCert || ctx.Username != "pw-dev" || ctx.Password != "pw" {
+					return connector.AuthResult{}, false
+				}
+				return connector.AuthResult{Principal: ctx.Username}, true
+			},
+			allowAllAclFn,
+		); err != nil {
+			t.Fatalf("ConfigureAuth: %v", err)
+		}
+		if err := b.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() { _ = b.svr.Close() })
+
+		if _, err := tryConnectPahoTLS(t,
+			fmt.Sprintf("wss://127.0.0.1:%d/mqtt", b.opt.WssPort),
+			"cid-wss-pw-plain", "pw-dev", "pw", pahoWSSConfig(t, certDir, false),
+		); err != nil {
+			t.Fatalf("password WSS connect: %v", err)
+		}
+		waitConnected(t, b, "pw-dev")
+	})
 }
 
 func TestBrokerConnectWillTopicEnforced(t *testing.T) {
@@ -523,6 +667,25 @@ func TestPresenceKeepsThingOnlineWhileSecondSessionLives(t *testing.T) {
 
 func connectPahoMTLS(t *testing.T, port int, clientID, certDir string) mqtt.Client {
 	t.Helper()
+	return connectPahoMTLSURL(t, fmt.Sprintf("ssl://127.0.0.1:%d", port), clientID, certDir)
+}
+
+func connectPahoWSSMTLS(t *testing.T, port int, clientID, certDir string) mqtt.Client {
+	t.Helper()
+	return connectPahoMTLSURL(t, fmt.Sprintf("wss://127.0.0.1:%d/mqtt", port), clientID, certDir)
+}
+
+func connectPahoMTLSURL(t *testing.T, brokerURL, clientID, certDir string) mqtt.Client {
+	t.Helper()
+	c, err := tryConnectPahoTLS(t, brokerURL, clientID, "", "", pahoWSSConfig(t, certDir, true))
+	if err != nil {
+		t.Fatalf("mtls connect %q: %v", clientID, err)
+	}
+	return c
+}
+
+func pahoWSSConfig(t *testing.T, certDir string, withClientCert bool) *tls.Config {
+	t.Helper()
 	caBytes, err := os.ReadFile(certDir + "/ca.pem")
 	if err != nil {
 		t.Fatalf("read ca: %v", err)
@@ -531,31 +694,44 @@ func connectPahoMTLS(t *testing.T, port int, clientID, certDir string) mqtt.Clie
 	if !pool.AppendCertsFromPEM(caBytes) {
 		t.Fatalf("parse ca: %v", err)
 	}
-	cert, err := tls.LoadX509KeyPair(certDir+"/client-cert.pem", certDir+"/client-key.pem")
-	if err != nil {
-		t.Fatalf("load client cert: %v", err)
+	cfg := &tls.Config{
+		RootCAs:    pool,
+		ServerName: "localhost",
 	}
+	if withClientCert {
+		cert, err := tls.LoadX509KeyPair(certDir+"/client-cert.pem", certDir+"/client-key.pem")
+		if err != nil {
+			t.Fatalf("load client cert: %v", err)
+		}
+		cfg.Certificates = []tls.Certificate{cert}
+	}
+	return cfg
+}
 
+func tryConnectPahoTLS(t *testing.T, brokerURL, clientID, username, password string, tlsCfg *tls.Config) (mqtt.Client, error) {
+	t.Helper()
 	opts := mqtt.NewClientOptions().
-		AddBroker(fmt.Sprintf("ssl://127.0.0.1:%d", port)).
+		AddBroker(brokerURL).
 		SetClientID(clientID).
 		SetCleanSession(true).
 		SetAutoReconnect(false).
-		SetTLSConfig(&tls.Config{
-			RootCAs:      pool,
-			Certificates: []tls.Certificate{cert},
-			ServerName:   "localhost",
-		})
+		SetTLSConfig(tlsCfg)
+	if username != "" {
+		opts.SetUsername(username)
+	}
+	if password != "" {
+		opts.SetPassword(password)
+	}
 	c := mqtt.NewClient(opts)
 	tok := c.Connect()
 	if !tok.WaitTimeout(5 * time.Second) {
-		t.Fatalf("mtls connect %q: timeout", clientID)
+		return c, fmt.Errorf("connect %q: timeout", clientID)
 	}
 	if err := tok.Error(); err != nil {
-		t.Fatalf("mtls connect %q: %v", clientID, err)
+		return c, err
 	}
 	t.Cleanup(func() { c.Disconnect(250) })
-	return c
+	return c, nil
 }
 
 func TestBrokerFileStorageSurvivesRestart(t *testing.T) {
