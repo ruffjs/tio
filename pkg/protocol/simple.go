@@ -183,6 +183,7 @@ func (h *SimpleHandler) Start(ctx context.Context) error {
 	}
 
 	h.shadowSvc.SubscribeUpdate(h.handleShadowDesired)
+	h.shadowSvc.SubscribeDeltaRetry(h.retryShadowDesired)
 	go func() {
 		<-ctx.Done()
 		upCancel()
@@ -418,6 +419,29 @@ func (h *SimpleHandler) handleShadowDesired(thingId string, notice shadow.StateU
 	}
 }
 
+func (h *SimpleHandler) retryShadowDesired(ctx context.Context, thingId string, msg shadow.DeltaRetryMsg) shadow.RetryPublishResult {
+	if ctx == nil {
+		ctx = h.ctx
+	}
+	c, err := codec.ForDevice(ctx, h.codec, h.profiles, thingId, "simple")
+	if err != nil {
+		if errors.Is(err, codec.ErrProtocolMismatch) {
+			return shadow.RetryResultSkipped
+		}
+		slog.Error("resolve device codec for shadow desired retry", "thingId", thingId, "error", err)
+		return shadow.RetryResultError
+	}
+	for name := range msg.Delta {
+		if err := h.publishErr(c, TopicDown(thingId, TypeShadowDesired), ShadowDesired{
+			Version: msg.Version, Name: name, Value: msg.Desired[name],
+		}); err != nil {
+			slog.Error("retry shadow desired", "thingId", thingId, "name", name, "error", err)
+			return shadow.RetryResultError
+		}
+	}
+	return shadow.RetryResultSent
+}
+
 func (h *SimpleHandler) Invoke(ctx context.Context, thingId string, method string, params any, timeout time.Duration) (SimpleInvokeResult, error) {
 	online, err := h.connector.IsConnected(thingId)
 	if err != nil {
@@ -465,14 +489,21 @@ func (h *SimpleHandler) Invoke(ctx context.Context, thingId string, method strin
 }
 
 func (h *SimpleHandler) publish(c codec.Codec, topic string, msg any) {
+	if err := h.publishErr(c, topic, msg); err != nil {
+		slog.Error("publish message", "error", err, "topic", topic)
+	}
+}
+
+func (h *SimpleHandler) publishErr(c codec.Codec, topic string, msg any) error {
 	payload, err := c.Marshal(msg)
 	if err != nil {
 		slog.Error("marshal message", "error", err, "topic", topic)
-		return
+		return err
 	}
 	if err := h.connector.PublishReliable(topic, payload); err != nil {
-		slog.Error("publish message", "error", err, "topic", topic)
+		return errors.Wrap(err, "publish message")
 	}
+	return nil
 }
 
 func (h *SimpleHandler) publishReq(c codec.Codec, topic string, msg any) error {

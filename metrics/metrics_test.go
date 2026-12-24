@@ -22,6 +22,11 @@ func TestMetricsEndpointExposesInternalQueueAndRuleSinkMetrics(t *testing.T) {
 	RuleSinkMessages.WithLabelValues("test-sink", "failed").Inc()
 	RuleSinkMessages.WithLabelValues("test-sink", "dropped").Inc()
 	RuleSinkQueueLength.WithLabelValues("test-sink").Set(3)
+	ShadowDeltaRetryPending.Set(2)
+	for _, result := range []string{"sent", "converged", "offline", "deleted", "skipped", "exhausted", "error"} {
+		ShadowDeltaRetryAttempts.WithLabelValues(result).Inc()
+	}
+	ShadowDeltaRetryDropped.Inc()
 
 	rec := httptest.NewRecorder()
 	metricsHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
@@ -36,4 +41,9 @@ func TestMetricsEndpointExposesInternalQueueAndRuleSinkMetrics(t *testing.T) {
 		require.Contains(t, body, `result="`+result+`"`)
 	}
 	require.Contains(t, body, `tio_rule_sink_queue_length{sink="test-sink"} 3`)
+	require.Contains(t, body, `tio_shadow_delta_retry_pending 2`)
+	for _, result := range []string{"sent", "converged", "offline", "deleted", "skipped", "exhausted", "error"} {
+		require.Contains(t, body, `tio_shadow_delta_retry_attempts_total{result="`+result+`"}`)
+	}
+	require.Contains(t, body, `tio_shadow_delta_retry_dropped_total 1`)
 }

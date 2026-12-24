@@ -267,6 +267,33 @@ func (h *shadowHandler) StateDeltaNotify(ctx context.Context, msg DeltaStateNoti
 	return err
 }
 
+func (h *shadowHandler) RetryDeltaNotify(ctx context.Context, thingId string, msg DeltaRetryMsg) RetryPublishResult {
+	c, err := codec.ForDevice(ctx, h.codec, h.profiles, thingId, "legacy")
+	if err != nil {
+		if errors.Is(err, codec.ErrProtocolMismatch) {
+			return RetryResultSkipped
+		}
+		slog.Error("resolve device codec for shadow delta retry", "thingId", thingId, "error", err)
+		return RetryResultError
+	}
+	notice := DeltaStateNotice{
+		State:     msg.Delta,
+		Metadata:  msg.DeltaMeta,
+		Timestamp: time.Now().UnixMilli(),
+		Version:   msg.Version,
+	}
+	payload, err := c.Marshal(notice)
+	if err != nil {
+		slog.Error("marshal shadow delta retry", "thingId", thingId, "error", err)
+		return RetryResultError
+	}
+	if err := h.client.PublishReliable(TopicDeltaStateOf(thingId), payload); err != nil {
+		slog.Error("publish shadow delta retry", "thingId", thingId, "error", err)
+		return RetryResultError
+	}
+	return RetryResultSent
+}
+
 func (h *shadowHandler) StateUpdatedNotify(ctx context.Context, msg StateUpdatedNoticeMsg) error {
 	c, ok := h.resolveCodec(ctx, msg.ThingId)
 	if !ok {

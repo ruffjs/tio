@@ -25,7 +25,13 @@ type controlDisconnectResponse struct {
 }
 
 func (c *Connector) IsConnected(thingId string) (bool, error) {
-	entry, err := c.kv.Get(presenceKeyPrefix + thingId)
+	c.presenceMu.RLock()
+	kv := c.kv
+	c.presenceMu.RUnlock()
+	if kv == nil {
+		return false, errors.New("presence store not started")
+	}
+	entry, err := kv.Get(presenceKeyPrefix + thingId)
 	if err == nats.ErrKeyNotFound {
 		return false, nil
 	}

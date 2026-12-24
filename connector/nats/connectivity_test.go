@@ -8,6 +8,17 @@ import (
 	"github.com/nats-io/nats.go"
 )
 
+func TestIsConnectedAndPublishBeforeStartReturnError(t *testing.T) {
+	c := &Connector{}
+	connected, err := c.IsConnected("any-thing")
+	if err == nil || connected {
+		t.Fatalf("expected error and false before start, got connected=%v err=%v", connected, err)
+	}
+	if err := c.Publish("$tio/internal/shadow/clear", []byte(`{}`)); err == nil {
+		t.Fatal("expected error from Publish before start")
+	}
+}
+
 func TestIsConnectedFalseForUnknown(t *testing.T) {
 	c := newPresenceTestConnector(t)
 

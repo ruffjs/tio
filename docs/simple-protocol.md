@@ -184,6 +184,8 @@ Topic：`tio/{thingId}/down/shadow_desired`
 
 同次更新的多个属性共享 Shadow 文档 `version`，消息顺序不作保证。设备应容忍 QoS 1 重复投递，并按属性处理版本；不能按全局“版本小于等于已处理版本”过滤其他同版本属性。
 
+在线设备首次 `shadow_desired` 丢失时，服务端会按退避（首次约 10s，随后 30s、60s，最多 3 次）重发当前仍未收敛（`desired != reported`）的顶层属性，重发使用 Shadow 文档的最新 `version` 和完整顶层 `desired[name]`。设备端需按属性维度 `(name, version)` 幂等处理：仅忽略该 `name` 严格更旧的版本；重复收到相同 `(name, version, value)` 时幂等应用并重新上报；同一 `version` 下的新 `name` 必须正常处理。
+
 通知使用 QoS 1、Retain=false。设备上线或重连后通过 `shadow_get` 获取完整 desired 和 reported。设备上报继续使用 `shadow_update` 的增量合并规则；删除嵌套 reported 字段需显式传 `null`。
 
 ## Method

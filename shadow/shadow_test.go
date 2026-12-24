@@ -218,3 +218,52 @@ func mustCodec(t *testing.T) codec.Codec {
 	require.NoError(t, err)
 	return c
 }
+
+func TestHandler_RetryDeltaNotify(t *testing.T) {
+	mc := mock.NewMockConnector()
+	require.NoError(t, mc.Start(ctx))
+	h := shadow.NewShadowHandler(mc, mustCodec(t), staticProfiles{
+		"legacy-retry-thing": {MessageProtocol: "legacy", PayloadEncoding: "json"},
+		"simple-thing":       {MessageProtocol: "simple", PayloadEncoding: "json"},
+	})
+	retryHandler, ok := h.(interface {
+		RetryDeltaNotify(context.Context, string, shadow.DeltaRetryMsg) shadow.RetryPublishResult
+	})
+	require.True(t, ok)
+
+	const thingId = "legacy-retry-thing"
+	res := retryHandler.RetryDeltaNotify(ctx, thingId, shadow.DeltaRetryMsg{
+		Version: 7,
+		Delta:   shadow.StateValue{"color": "red"},
+		Desired: shadow.StateValue{"color": "red"},
+	})
+	require.Equal(t, shadow.RetryResultSent, res)
+	msgs := mc.PublishedMessages()
+	require.Len(t, msgs, 1)
+	require.Equal(t, shadow.TopicDeltaStateOf(thingId), msgs[0].Topic)
+	require.Equal(t, "PublishReliable", msgs[0].Method)
+	var notice shadow.DeltaStateNotice
+	require.NoError(t, mustCodec(t).Unmarshal(msgs[0].Payload, &notice))
+	require.Equal(t, int64(7), notice.Version)
+	require.Equal(t, shadow.StateValue{"color": "red"}, notice.State)
+	require.Empty(t, notice.ClientToken)
+
+	before := len(msgs)
+	res = retryHandler.RetryDeltaNotify(ctx, "simple-thing", shadow.DeltaRetryMsg{
+		Version: 8, Delta: shadow.StateValue{"color": "blue"},
+	})
+	require.Equal(t, shadow.RetryResultSkipped, res)
+	require.Len(t, mc.PublishedMessages(), before)
+
+	// A transient profile lookup error must be retryable, not treated as protocol mismatch.
+	errHandler := shadow.NewShadowHandler(mc, mustCodec(t), staticProfiles{})
+	errRetry, ok := errHandler.(interface {
+		RetryDeltaNotify(context.Context, string, shadow.DeltaRetryMsg) shadow.RetryPublishResult
+	})
+	require.True(t, ok)
+	res = errRetry.RetryDeltaNotify(ctx, "profile-lookup-error", shadow.DeltaRetryMsg{
+		Version: 9, Delta: shadow.StateValue{"color": "green"},
+	})
+	require.Equal(t, shadow.RetryResultError, res)
+	require.Len(t, mc.PublishedMessages(), before)
+}

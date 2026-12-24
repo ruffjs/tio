@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"reflect"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"ruff.io/tio/connector"
@@ -40,6 +42,7 @@ type StateService interface {
 	SetReported(ctx context.Context, thingId string, sr StateReq) (Shadow, error)
 	SubscribeUpdate(StateUpdateSubscribe)
 	SubscribeDelta(StateDeltaSubscribe)
+	SubscribeDeltaRetry(DeltaRetrySubscribe)
 	SubAccepted(StateAcceptedSubscribe)
 	SubRejected(StateRejectedSubscribe)
 }
@@ -111,10 +114,29 @@ type shadowSvc struct {
 	cache               Cache
 	cfg                 Config
 	connectorChecker    connector.ConnectChecker
+	subMu               sync.RWMutex
 	updateSubscribers   []StateUpdateSubscribe
 	deltaSubscribers    []StateDeltaSubscribe
+	deltaRetrySubs      []DeltaRetrySubscribe
 	acceptedSubscribers []StateAcceptedSubscribe
 	rejectedSubscribers []StateRejectedSubscribe
+
+	retryOnce          sync.Once
+	retryStarted       bool
+	retryCfg           *deltaRetryConfig
+	retryMu            sync.Mutex
+	retryPending       map[string]*deltaRetryEntry
+	retryInFlight      map[string]*deltaRetryEntry
+	retryHeap          deltaRetryHeap
+	retryWake          chan struct{}
+	retryLastManual    map[string]time.Time
+	retrySelfID        string
+	retryCluster       bool
+	retryBroadcaster   retryBroadcaster
+	retryRateMu        sync.Mutex
+	retryRateNext      time.Time
+	retryDroppedLogs   atomic.Int64
+	retryExhaustedLogs atomic.Int64
 }
 
 func NewSvc(r Repo, a connector.ConnectChecker, cfg Config) Service {
@@ -135,6 +157,11 @@ func NewTestSvc(r Repo, a connector.ConnectChecker, cfg Config) Service {
 		deltaSubscribers:    d,
 		acceptedSubscribers: acp,
 		rejectedSubscribers: rjt,
+		retryCfg:            defaultDeltaRetryConfig(),
+		retryPending:        make(map[string]*deltaRetryEntry),
+		retryInFlight:       make(map[string]*deltaRetryEntry),
+		retryWake:           make(chan struct{}, 1),
+		retryLastManual:     make(map[string]time.Time),
 	}
 }
 
@@ -142,22 +169,67 @@ func (s *shadowSvc) Init(ctx context.Context) {
 	if err := s.doFirstSyncStatus(ctx); err != nil {
 		slog.Error("sync conn status on init", "error", err)
 	}
+	s.initDeltaRetry(ctx)
 }
 
 func (s *shadowSvc) SubscribeUpdate(subscribe StateUpdateSubscribe) {
+	s.subMu.Lock()
 	s.updateSubscribers = append(s.updateSubscribers, subscribe)
+	s.subMu.Unlock()
 }
 
 func (s *shadowSvc) SubscribeDelta(subscribe StateDeltaSubscribe) {
+	s.subMu.Lock()
 	s.deltaSubscribers = append(s.deltaSubscribers, subscribe)
+	s.subMu.Unlock()
+}
+
+func (s *shadowSvc) SubscribeDeltaRetry(subscribe DeltaRetrySubscribe) {
+	s.subMu.Lock()
+	s.deltaRetrySubs = append(s.deltaRetrySubs, subscribe)
+	s.subMu.Unlock()
+}
+
+func (s *shadowSvc) snapshotDeltaRetrySubscribers() []DeltaRetrySubscribe {
+	s.subMu.RLock()
+	defer s.subMu.RUnlock()
+	return append([]DeltaRetrySubscribe(nil), s.deltaRetrySubs...)
+}
+
+func (s *shadowSvc) snapshotDeltaSubscribers() []StateDeltaSubscribe {
+	s.subMu.RLock()
+	defer s.subMu.RUnlock()
+	return append([]StateDeltaSubscribe(nil), s.deltaSubscribers...)
+}
+
+func (s *shadowSvc) snapshotUpdateSubscribers() []StateUpdateSubscribe {
+	s.subMu.RLock()
+	defer s.subMu.RUnlock()
+	return append([]StateUpdateSubscribe(nil), s.updateSubscribers...)
+}
+
+func (s *shadowSvc) snapshotAcceptedSubscribers() []StateAcceptedSubscribe {
+	s.subMu.RLock()
+	defer s.subMu.RUnlock()
+	return append([]StateAcceptedSubscribe(nil), s.acceptedSubscribers...)
+}
+
+func (s *shadowSvc) snapshotRejectedSubscribers() []StateRejectedSubscribe {
+	s.subMu.RLock()
+	defer s.subMu.RUnlock()
+	return append([]StateRejectedSubscribe(nil), s.rejectedSubscribers...)
 }
 
 func (s *shadowSvc) SubAccepted(subscribe StateAcceptedSubscribe) {
+	s.subMu.Lock()
 	s.acceptedSubscribers = append(s.acceptedSubscribers, subscribe)
+	s.subMu.Unlock()
 }
 
 func (s *shadowSvc) SubRejected(subscribe StateRejectedSubscribe) {
+	s.subMu.Lock()
 	s.rejectedSubscribers = append(s.rejectedSubscribers, subscribe)
+	s.subMu.Unlock()
 }
 
 func (s *shadowSvc) SetDesired(ctx context.Context, thingId string, sr StateReq) (Shadow, error) {
@@ -199,6 +271,15 @@ func (s *shadowSvc) HandleLocalPresenceBatch(ctx context.Context, list []connect
 	}
 	for _, ci := range list {
 		s.cache.Del(ci.ClientId)
+		if !ci.Connected {
+			id := ci.ClientId
+			if id == "" {
+				id = ci.Username
+			}
+			if id != "" {
+				s.removeRetry(id)
+			}
+		}
 	}
 }
 
@@ -406,6 +487,9 @@ func (s *shadowSvc) setState(
 
 	s.notifyDeltaState(thingId, sr.ClientToken, &pre, persisted)
 	s.notifyStateUpdate(thingId, sr.ClientToken, &pre, persisted)
+	if isDesired && !changed {
+		s.manualDeltaResync(persisted)
+	}
 
 	return *persisted, updatedMeta, nil
 }
@@ -502,18 +586,21 @@ func (s *shadowSvc) notifyStateUpdate(thingId, clientToken string, pre *Shadow, 
 		notice.Current.Metadata = rs.Metadata
 	}
 
-	for _, f := range s.updateSubscribers {
+	for _, f := range s.snapshotUpdateSubscribers() {
 		f(thingId, notice)
 	}
 }
 
 func (s *shadowSvc) notifyDeltaState(thingId, clientToken string, pre, rs *Shadow) {
 	delta, deltaMeta := DeltaState(rs.State.Desired, rs.State.Reported, rs.Metadata.Desired)
+	prevDelta, _ := DeltaState(pre.State.Desired, pre.State.Reported, pre.Metadata.Desired)
 	if IsStateValueEmpty(delta) {
-		// ignore empty delta
+		hadPending := s.removeRetry(thingId)
+		if !IsStateValueEmpty(prevDelta) || hadPending {
+			s.broadcastRetryClear(thingId, rs.Version, false)
+		}
 		return
 	}
-	prevDelta, _ := DeltaState(pre.State.Desired, pre.State.Reported, pre.Metadata.Desired)
 	if reflect.DeepEqual(delta, prevDelta) {
 		// delta unchanged by this update, do not repeat the notification
 		return
@@ -529,13 +616,14 @@ func (s *shadowSvc) notifyDeltaState(thingId, clientToken string, pre, rs *Shado
 		deltaNotice.Metadata = deltaMeta
 	}
 
-	for _, f := range s.deltaSubscribers {
+	for _, f := range s.snapshotDeltaSubscribers() {
 		f(thingId, deltaNotice)
 	}
+	s.enqueueRetry(thingId, rs.Version)
 }
 
 func (s *shadowSvc) notifyAccepted(thingId, clientToken string, resp StateAcceptedResp) {
-	for _, f := range s.acceptedSubscribers {
+	for _, f := range s.snapshotAcceptedSubscribers() {
 		f(thingId, StateAcceptedRespMsg{ThingId: thingId, Op: OpUpdate,
 			Resp: resp,
 		})
@@ -553,7 +641,7 @@ func (s *shadowSvc) notifyRejected(thingId, clientToken string, err error) {
 		res.Message = err.Error()
 	}
 
-	for _, f := range s.rejectedSubscribers {
+	for _, f := range s.snapshotRejectedSubscribers() {
 		f(thingId, ErrRespMsg{ThingId: thingId, Op: OpUpdate, Resp: res})
 	}
 }
@@ -611,6 +699,8 @@ func (s *shadowSvc) NotifyCreated(thingId string, sd ShadowWithEnable) {
 }
 func (s *shadowSvc) NotifyDeleted(thingId string) {
 	s.cache.Del(thingId)
+	s.removeRetry(thingId)
+	s.broadcastRetryClear(thingId, 0, true)
 }
 func (s *shadowSvc) NotifyUpdate(thingId string, enable bool) {
 	s.cache.updateThing(thingId, enable)

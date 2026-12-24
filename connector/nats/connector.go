@@ -492,7 +492,13 @@ func (c *Connector) Publish(topic string, payload []byte) error {
 	if err != nil {
 		return err
 	}
-	return c.natsConn.Publish(subject, payload)
+	c.presenceMu.RLock()
+	nc := c.natsConn
+	c.presenceMu.RUnlock()
+	if nc == nil {
+		return errors.New("nats connection not started")
+	}
+	return nc.Publish(subject, payload)
 }
 
 func (c *Connector) PublishReliable(topic string, payload []byte) error {
@@ -519,6 +525,10 @@ func publishWith(pub *mqttPublisher, topic string, qos byte, retained bool, payl
 		return errors.New("mqtt publisher not started")
 	}
 	return pub.Publish(topic, qos, retained, payload)
+}
+
+func (c *Connector) IsCluster() bool {
+	return len(c.cfg.Server.Routes) > 0 || c.cfg.Server.ClusterPort != 0
 }
 
 func (c *Connector) Server() *NatsServer              { return c.natsSvr }

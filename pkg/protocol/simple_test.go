@@ -302,6 +302,55 @@ func TestSimpleHandler_ShadowDesired(t *testing.T) {
 	}
 }
 
+func TestSimpleHandler_RetryShadowDesired(t *testing.T) {
+	ctx := t.Context()
+	conn := connmock.NewMockConnector()
+	require.NoError(t, conn.Start(ctx))
+	c, err := codec.New("json")
+	require.NoError(t, err)
+	svc := newTestShadowSvc()
+	h, err := NewSimpleHandler(conn, c, svc, nil)
+	require.NoError(t, err)
+	require.NoError(t, h.Start(ctx))
+	defer h.Stop()
+
+	const id = "retry-simple"
+	msg := shadow.DeltaRetryMsg{
+		Version: 9,
+		Delta: shadow.StateValue{
+			"config":  map[string]any{"b": 2},
+			"enabled": true,
+		},
+		Desired: shadow.StateValue{
+			"config":  map[string]any{"a": 1, "b": 2},
+			"enabled": true,
+		},
+	}
+	res := h.retryShadowDesired(ctx, id, msg)
+	require.Equal(t, shadow.RetryResultSent, res)
+
+	msgs := conn.PublishedMessages()
+	require.Len(t, msgs, 2)
+	got := map[string]ShadowDesired{}
+	for _, m := range msgs {
+		require.Equal(t, TopicDown(id, TypeShadowDesired), m.Topic)
+		require.Equal(t, "PublishReliable", m.Method)
+		var d ShadowDesired
+		require.NoError(t, c.Unmarshal(m.Payload, &d))
+		require.Equal(t, int64(9), d.Version)
+		got[d.Name] = d
+	}
+	require.Equal(t, map[string]any{"a": float64(1), "b": float64(2)}, got["config"].Value)
+	require.Equal(t, true, got["enabled"].Value)
+
+	// Transient profile lookup error must be retryable, not skipped as protocol mismatch.
+	errHandler, err := NewSimpleHandler(conn, c, svc, staticProfiles{})
+	require.NoError(t, err)
+	res = errHandler.retryShadowDesired(ctx, "profile-lookup-error", msg)
+	require.Equal(t, shadow.RetryResultError, res)
+	require.Len(t, conn.PublishedMessages(), 2)
+}
+
 func TestSimpleHandler_ShadowUpdate(t *testing.T) {
 	ctx := t.Context()
 

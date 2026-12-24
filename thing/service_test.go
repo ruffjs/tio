@@ -33,7 +33,7 @@ type failingShadowSvc struct {
 	setTagErr error
 }
 
-func (s failingShadowSvc) Init(context.Context)                                    {}
+func (s failingShadowSvc) Init(context.Context)                                           {}
 func (s failingShadowSvc) HandleLocalPresence(context.Context, tioconn.ClientInfo)        {}
 func (s failingShadowSvc) HandleLocalPresenceBatch(context.Context, []tioconn.ClientInfo) {}
 func (s failingShadowSvc) SetDesired(context.Context, string, shadow.StateReq) (shadow.Shadow, error) {
@@ -42,10 +42,11 @@ func (s failingShadowSvc) SetDesired(context.Context, string, shadow.StateReq) (
 func (s failingShadowSvc) SetReported(context.Context, string, shadow.StateReq) (shadow.Shadow, error) {
 	return shadow.Shadow{}, nil
 }
-func (s failingShadowSvc) SubscribeUpdate(shadow.StateUpdateSubscribe) {}
-func (s failingShadowSvc) SubscribeDelta(shadow.StateDeltaSubscribe)   {}
-func (s failingShadowSvc) SubAccepted(shadow.StateAcceptedSubscribe)   {}
-func (s failingShadowSvc) SubRejected(shadow.StateRejectedSubscribe)   {}
+func (s failingShadowSvc) SubscribeUpdate(shadow.StateUpdateSubscribe)    {}
+func (s failingShadowSvc) SubscribeDelta(shadow.StateDeltaSubscribe)      {}
+func (s failingShadowSvc) SubscribeDeltaRetry(shadow.DeltaRetrySubscribe) {}
+func (s failingShadowSvc) SubAccepted(shadow.StateAcceptedSubscribe)      {}
+func (s failingShadowSvc) SubRejected(shadow.StateRejectedSubscribe)      {}
 func (s failingShadowSvc) Create(context.Context, string) (shadow.Shadow, error) {
 	return shadow.Shadow{}, nil
 }

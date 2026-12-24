@@ -199,6 +199,29 @@ var (
 		},
 		[]string{"sink"},
 	)
+
+	// Shadow delta retry metrics. Labels must remain low cardinality.
+	ShadowDeltaRetryPending = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "tio_shadow_delta_retry_pending",
+			Help: "Current number of pending shadow delta retries",
+		},
+	)
+
+	ShadowDeltaRetryAttempts = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "tio_shadow_delta_retry_attempts_total",
+			Help: "Total number of shadow delta retry outcomes",
+		},
+		[]string{"result"},
+	)
+
+	ShadowDeltaRetryDropped = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Name: "tio_shadow_delta_retry_dropped_total",
+			Help: "Total number of shadow delta retry entries dropped due to pending limit",
+		},
+	)
 )
 
 func init() {
@@ -234,6 +257,11 @@ func init() {
 		InternalQueueDropped,
 		RuleSinkMessages,
 		RuleSinkQueueLength,
+
+		// Shadow delta retries
+		ShadowDeltaRetryPending,
+		ShadowDeltaRetryAttempts,
+		ShadowDeltaRetryDropped,
 	)
 }
 

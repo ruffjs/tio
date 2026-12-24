@@ -150,7 +150,7 @@ func (r shadowRepo) UpdateAllConnStatusDisconnect(ctx context.Context, updateTim
 
 func (r shadowRepo) GetWithStatus(ctx context.Context, thingId string) (*ShadowWithStatus, error) {
 	e := EntityWithEnable{}
-	res := r.db.Model(&Entity{}).
+	res := r.db.WithContext(ctx).Model(&Entity{}).
 		Select("t.enabled", "shadow.*").
 		Joins("ConnStatus").
 		Preload("ConnStatus").
@@ -158,13 +158,17 @@ func (r shadowRepo) GetWithStatus(ctx context.Context, thingId string) (*ShadowW
 		Where("shadow.thing_id=?", thingId).
 		First(&e)
 
-	err := res.Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, nil
+	if err := res.Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
 	}
 	se, err := toShadowWithStatus(e)
-
-	return &se, err
+	if err != nil {
+		return nil, err
+	}
+	return &se, nil
 }
 
 func (r shadowRepo) Get(ctx context.Context, thingId string) (*Shadow, error) {
@@ -180,20 +184,24 @@ func (r shadowRepo) GetForUpdate(ctx context.Context, thingId string) (*Shadow, 
 
 func (r shadowRepo) get(ctx context.Context, thingId string, forUpdate bool) (*Shadow, error) {
 	e := Entity{}
-	q := r.db.Model(&Entity{})
+	q := r.db.WithContext(ctx).Model(&Entity{})
 	if forUpdate {
 		q = q.Clauses(clause.Locking{Strength: "UPDATE"})
 	}
 	res := q.Where("shadow.thing_id=?", thingId).
 		First(&e)
 
-	err := res.Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, nil
+	if err := res.Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
 	}
 	se, err := toShadow(e)
-
-	return &se, err
+	if err != nil {
+		return nil, err
+	}
+	return &se, nil
 }
 
 func (r shadowRepo) GetVersion(ctx context.Context, thingId string) (version int64, err error) {

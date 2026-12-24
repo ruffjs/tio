@@ -89,6 +89,16 @@ func Link(ctx context.Context, conn StateHandler, svc Service, cfg Config) error
 		}
 	})
 
+	retryHandler, hasRetry := conn.(interface {
+		RetryDeltaNotify(context.Context, string, DeltaRetryMsg) RetryPublishResult
+	})
+	svc.SubscribeDeltaRetry(func(retryCtx context.Context, thingId string, msg DeltaRetryMsg) RetryPublishResult {
+		if !hasRetry {
+			return RetryResultSkipped
+		}
+		return retryHandler.RetryDeltaNotify(retryCtx, thingId, msg)
+	})
+
 	svc.SubscribeUpdate(func(thingId string, notice StateUpdatedNotice) {
 		msg := StateUpdatedNoticeMsg{ThingId: thingId, Notice: notice}
 		err := conn.StateUpdatedNotify(ctx, msg)
