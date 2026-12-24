@@ -100,7 +100,6 @@ export const createShadowApis = (t) => ({
     payloadResolver: () => {
       return {
         tags: {},
-        version: 0,
       };
     },
   },

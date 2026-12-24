@@ -60,10 +60,8 @@ type StateReq struct {
 }
 
 // TagsReq Publish a request state document to set tag for the device's shadow
-// version — If used, the Device Shadow service processes the update only if the specified version matches the latest version it has.
 type TagsReq struct {
-	Tags    TagsValue `json:"tags"`
-	Version int64     `json:"version"`
+	Tags TagsValue `json:"tags"`
 }
 
 // GetReq Publish a request to get device's shadow

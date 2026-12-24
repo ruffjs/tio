@@ -89,6 +89,20 @@ func (r shadowRepo) Update(ctx context.Context, thingId string, version int64, s
 	return &n, nil
 }
 
+func (r shadowRepo) UpdateTags(ctx context.Context, thingId string, tags TagsValue) error {
+	t, err := marshalTags(tags)
+	if err != nil {
+		return err
+	}
+	res := r.db.WithContext(ctx).Model(&Entity{}).
+		Where("thing_id = ?", thingId).
+		Update("tags", t)
+	if res.Error != nil {
+		return errors.Wrap(res.Error, "update tags in db")
+	}
+	return nil
+}
+
 // UpdateConnStatus batch update in a transaction
 func (r shadowRepo) UpdateConnStatus(ctx context.Context, s []connector.ClientInfo, restore bool) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {

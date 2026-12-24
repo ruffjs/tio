@@ -16,7 +16,6 @@
         @close="
           emit('update', {
             tags: { [tag.key]: null },
-            version: 0,
           })
         "
       >

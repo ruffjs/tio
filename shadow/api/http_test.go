@@ -81,6 +81,17 @@ func TestShadowAPIVersionConflictReturns409(t *testing.T) {
 	require.Equal(t, http.StatusOK, doJSON(t, svr, http.MethodPatch, "/api/v1/things/"+thingId+"/shadow/desired", desired))
 	require.Equal(t, http.StatusConflict, doJSON(t, svr, http.MethodPatch, "/api/v1/things/"+thingId+"/shadow/desired", desired))
 
-	tags := map[string]any{"version": 1, "tags": map[string]any{"zone": "x"}}
-	require.Equal(t, http.StatusConflict, doJSON(t, svr, http.MethodPut, "/api/v1/things/"+thingId+"/shadow/tags", tags))
+	tagsWithVersion := map[string]any{"version": 1, "tags": map[string]any{"zone": "x"}}
+	require.Equal(t, http.StatusOK, doJSON(t, svr, http.MethodPut, "/api/v1/things/"+thingId+"/shadow/tags", tagsWithVersion))
+
+	tagsWithoutVersion := map[string]any{"tags": map[string]any{"zone": "y"}}
+	require.Equal(t, http.StatusOK, doJSON(t, svr, http.MethodPut, "/api/v1/things/"+thingId+"/shadow/tags", tagsWithoutVersion))
+
+	// Version must still be 2 after SetTag calls.
+	desiredV2 := map[string]any{
+		"clientToken": "token-2",
+		"version":     2,
+		"state":       map[string]any{"desired": map[string]any{"a": 2}},
+	}
+	require.Equal(t, http.StatusOK, doJSON(t, svr, http.MethodPatch, "/api/v1/things/"+thingId+"/shadow/desired", desiredV2))
 }

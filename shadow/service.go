@@ -92,6 +92,7 @@ type Repo interface {
 	Create(ctx context.Context, thingId string, s Shadow) (*Shadow, error)
 	Delete(ctx context.Context, thingId string) error
 	Update(ctx context.Context, thingId string, version int64, s Shadow) (*Shadow, error)
+	UpdateTags(ctx context.Context, thingId string, tags TagsValue) error
 	Get(ctx context.Context, thingId string) (*Shadow, error)
 	// GetForUpdate reads the row with a write lock (MySQL SELECT ... FOR UPDATE;
 	// SQLite ignores the clause and serializes on its single connection).
@@ -649,29 +650,16 @@ func (s *shadowSvc) notifyRejected(thingId, clientToken string, err error) {
 func (s *shadowSvc) SetTag(ctx context.Context, thingId string, t TagsReq) error {
 	var mergedTags TagsValue
 	err := s.repo.ExecWithTx(func(txtRepo Repo) error {
-		var cur *Shadow
-		var err error
-		if t.Version == 0 {
-			cur, err = txtRepo.GetForUpdate(ctx, thingId)
-		} else {
-			cur, err = txtRepo.Get(ctx, thingId)
-		}
+		cur, err := txtRepo.GetForUpdate(ctx, thingId)
 		if err != nil {
 			return err
 		}
 		if cur == nil {
 			return model.ErrNotFound
 		}
-		if t.Version != 0 && cur.Version != t.Version {
-			return errors.Wrap(model.ErrVersionConflict,
-				fmt.Sprintf("expect version %d but got %d", cur.Version, t.Version))
-		}
 
 		mergedTags = MergeTags(cur.Tags, t.Tags)
-		cur.Version++
-		cur.Tags = mergedTags
-		_, err = txtRepo.Update(ctx, thingId, cur.Version-1, *cur)
-		return err
+		return txtRepo.UpdateTags(ctx, thingId, mergedTags)
 	})
 	if err != nil {
 		return err

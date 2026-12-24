@@ -476,23 +476,14 @@ func TestSvcImpl_SetTags(t *testing.T) {
 		tags := shadow.TagsValue{"aaa": "xxxx", "bbb": "yyyy", "ccc": 111.0, "ddd": true}
 		_, err := svc.Create(ctx, thingId)
 		require.NoError(t, err)
-		req := shadow.TagsReq{Version: 1, Tags: tags}
+		req := shadow.TagsReq{Tags: tags}
 		err = svc.SetTag(ctx, thingId, req)
 		require.NoError(t, err)
 
 		s, err := svc.Get(ctx, thingId)
 		require.NoError(t, err)
 		require.Equal(t, s.Tags, tags)
-		require.Equal(t, int64(2), s.Version)
-	})
-	t.Run("set tags with wrong version", func(t *testing.T) {
-		thingId = fmt.Sprintf("for-set-tags-wrong-version-%d", time.Now().UnixNano())
-		tags := shadow.TagsValue{"aaa": "xxxx", "bbb": "yyyy", "ccc": 111.0, "ddd": true}
-		_, err := svc.Create(ctx, thingId)
-		require.NoError(t, err)
-		req := shadow.TagsReq{Version: 11, Tags: tags}
-		err = svc.SetTag(ctx, thingId, req)
-		require.ErrorIs(t, err, model.ErrVersionConflict)
+		require.Equal(t, int64(1), s.Version)
 	})
 }
 

@@ -27,6 +27,14 @@ func (t Entity) TableName() string {
 	return "shadow"
 }
 
+func marshalTags(tags TagsValue) (datatypes.JSON, error) {
+	t, err := json.Marshal(tags, json.Deterministic(true), json.FormatNilMapAsNull(true), json.FormatNilSliceAsNull(true))
+	if err != nil {
+		return nil, model.ErrShadowFormat
+	}
+	return t, nil
+}
+
 func toEntity(s Shadow) (Entity, error) {
 	r, err := json.Marshal(s.State.Reported, json.Deterministic(true), json.FormatNilMapAsNull(true), json.FormatNilSliceAsNull(true))
 	if err != nil {
@@ -40,9 +48,9 @@ func toEntity(s Shadow) (Entity, error) {
 	if err != nil {
 		return Entity{}, model.ErrShadowFormat
 	}
-	t, err := json.Marshal(s.Tags, json.Deterministic(true), json.FormatNilMapAsNull(true), json.FormatNilSliceAsNull(true))
+	t, err := marshalTags(s.Tags)
 	if err != nil {
-		return Entity{}, model.ErrShadowFormat
+		return Entity{}, err
 	}
 
 	return Entity{

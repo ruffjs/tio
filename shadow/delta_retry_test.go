@@ -156,7 +156,7 @@ func TestDeltaRetryResendsLatestStateAndExhausts(t *testing.T) {
 	require.NoError(t, err)
 	_, err = svc.SetDesired(ctx, id, StateReq{State: StateDR{Desired: StateValue{"color": "red"}}})
 	require.NoError(t, err)
-	// Unrelated reported field and tag bump version while delta stays non-empty.
+	// Unrelated reported field bumps version while delta stays non-empty; SetTag keeps version unchanged.
 	_, err = svc.SetReported(ctx, id, StateReq{State: StateDR{Reported: StateValue{"temp": 21}}})
 	require.NoError(t, err)
 	require.NoError(t, svc.SetTag(ctx, id, TagsReq{Tags: TagsValue{"floor": "1"}}))
