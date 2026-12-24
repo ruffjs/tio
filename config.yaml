@@ -59,6 +59,8 @@ shadow:
   # Example: To exclude metadata from delta messages (for bandwidth optimization):
   #   ignoreMetadataFor: ["/update/delta"]
   ignoreMetadataFor: []
+  # Retry delivering unconverged shadow delta/desired to online devices (default: true)
+  deltaRetryEnabled: true
 
 # Profiling configuration (for performance debugging)
 pprof:

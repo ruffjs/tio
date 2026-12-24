@@ -446,6 +446,47 @@ func TestDeltaRetryOfflineManualResyncHonorsCooldown(t *testing.T) {
 	require.Equal(t, 0, svc.retryPendingCount())
 }
 
+func TestDeltaRetryDisabledByConfig(t *testing.T) {
+	ctx := t.Context()
+	conn := &retryTestConnector{cluster: true}
+	db := dbmock.NewSqliteConnTest()
+	require.NoError(t, db.AutoMigrate(&Entity{}, &ConnStatusEntity{}))
+	repo := &countingRetryRepo{Repo: NewShadowRepo(db)}
+	disabled := false
+	svc := NewTestSvc(repo, conn, Config{DeltaRetryEnabled: &disabled}).(*shadowSvc)
+	svc.Init(ctx)
+
+	var calls atomic.Int32
+	svc.SubscribeDeltaRetry(func(_ context.Context, _ string, _ DeltaRetryMsg) RetryPublishResult {
+		calls.Add(1)
+		return RetryResultSent
+	})
+
+	const id = "retry-disabled"
+	_, err := svc.Create(ctx, id)
+	require.NoError(t, err)
+	_, err = svc.SetDesired(ctx, id, StateReq{State: StateDR{Desired: StateValue{"color": "red"}}})
+	require.NoError(t, err)
+	_, err = svc.SetDesired(ctx, id, StateReq{State: StateDR{Desired: StateValue{"color": "red"}}})
+	require.NoError(t, err)
+	_, err = svc.SetReported(ctx, id, StateReq{State: StateDR{Reported: StateValue{"color": "red"}}})
+	require.NoError(t, err)
+
+	require.False(t, svc.retryStarted)
+	require.Empty(t, conn.clearTopic)
+	require.Equal(t, 0, svc.retryPendingCount())
+	require.Equal(t, int32(0), calls.Load())
+	conn.mu.Lock()
+	require.Empty(t, conn.published)
+	conn.mu.Unlock()
+}
+
+func TestDeltaRetryDefaultDelays(t *testing.T) {
+	cfg := defaultDeltaRetryConfig()
+	require.Equal(t, []time.Duration{30 * time.Second, 60 * time.Second, 120 * time.Second}, cfg.delays)
+	require.True(t, (Config{}).IsDeltaRetryEnabled())
+}
+
 func TestShadowRepoGetHonorsContextAndDoesNotHideErrors(t *testing.T) {
 	db := dbmock.NewSqliteConnTest()
 	require.NoError(t, db.AutoMigrate(&Entity{}, &ConnStatusEntity{}))

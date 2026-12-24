@@ -106,6 +106,11 @@ type Repo interface {
 
 type Config struct {
 	IgnoreMetadataFor []string `json:"ignoreMetadataFor"`
+	DeltaRetryEnabled *bool    `json:"deltaRetryEnabled"`
+}
+
+func (c Config) IsDeltaRetryEnabled() bool {
+	return c.DeltaRetryEnabled == nil || *c.DeltaRetryEnabled
 }
 
 var _ Service = (*shadowSvc)(nil)

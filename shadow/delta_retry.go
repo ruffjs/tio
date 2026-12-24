@@ -54,7 +54,7 @@ type deltaRetryConfig struct {
 
 func defaultDeltaRetryConfig() *deltaRetryConfig {
 	return &deltaRetryConfig{
-		delays:         []time.Duration{10 * time.Second, 30 * time.Second, 60 * time.Second},
+		delays:         []time.Duration{30 * time.Second, 60 * time.Second, 120 * time.Second},
 		jitter:         0.2,
 		manualCooldown: 2 * time.Second,
 		getTimeout:     time.Second,
@@ -107,6 +107,9 @@ type retryClusterChecker interface {
 }
 
 func (s *shadowSvc) initDeltaRetry(ctx context.Context) {
+	if !s.cfg.IsDeltaRetryEnabled() {
+		return
+	}
 	s.retryOnce.Do(func() {
 		if s.retryCfg == nil {
 			s.retryCfg = defaultDeltaRetryConfig()
@@ -171,7 +174,7 @@ func (s *shadowSvc) updateRetryPendingMetricLocked() {
 func (s *shadowSvc) retryDelay(attempt int) time.Duration {
 	delays := s.retryCfg.delays
 	if len(delays) == 0 {
-		return 10 * time.Second
+		return 30 * time.Second
 	}
 	if attempt >= len(delays) {
 		attempt = len(delays) - 1
@@ -367,7 +370,7 @@ func (s *shadowSvc) manualDeltaResync(rs *Shadow) {
 		old.cancelled = true
 		delete(s.retryInFlight, rs.ThingId)
 	}
-	// -1 means the immediate manual send does not consume the 10s/30s/60s retry budget.
+	// -1 means the immediate manual send does not consume the 30s/60s/120s retry budget.
 	ok := s.enqueueRetryLocked(rs.ThingId, rs.Version, -1, now)
 	if ok {
 		s.retryLastManual[rs.ThingId] = now
