@@ -1,98 +1,107 @@
 # Dependency patches
 
-Temporary dependency patches that must be removed once upstream ships the fix.
+Temporary dependency patches that must be removed once upstream ships the fixes.
 
-The `go.mod` replacement pins `github.com/ogofly/comqtt/v2` at `v2.6.7-tio.8` (`branch tio/v2.6.7-tio.8`, synced with `wind-c/comqtt` `main`, which includes `#197` via PR `#198` and `#199` via PR `#200`).
+The `go.mod` replacement pins `github.com/ogofly/comqtt/v2` at `v2.6.8-tio.1` (`branch tio/v2.6.8-tio.1`, based on upstream `v2.6.8`). Upstream already includes `#197` via PR `#198`, `#199` via PR `#200`, and the inline-subscription trie trim fix via PR `#229`.
 
-## comqtt retained replay with a trailing wildcard
+## Upstream PR candidates (first batch)
 
-- Branch: `github.com/ogofly/comqtt`, branch `tio/v2.6.7-tio.5`, tag `v2.6.7-tio.5`
+### comqtt retained replay with a trailing wildcard
+
+- Upstream PR: `wind-c/comqtt#235`
 - Patch: in `mqtt/topics.go`, match the current trie node and its descendants
   for a trailing `/#`. A subscription to `plant/#` receives retained packets
   for both `plant` and `plant/device`.
-- Regression test: `TestRetainedStoreReadOnlyAtStartup` in `connector/mqtt/embed`.
+- Regression test: `TestMessagesPattern` in `comqtt/mqtt`.
 
-## comqtt `WritePacket` separate `writeMu` lock
+### comqtt `WritePacket` separate `writeMu` lock
 
-- Branch: `github.com/ogofly/comqtt`, branch `tio/v2.6.7-tio.5`, tag `v2.6.7-tio.5`
+- Upstream PR: `wind-c/comqtt#236`
 - Patch: in `mqtt/clients.go`, add `writeMu sync.Mutex` to `Client` and hold it
-  instead of `cl.Lock()` around `nb.WriteTo(cl.Net.Conn)` in `WritePacket`.
-  Previously, holding `Client.RWMutex` across a blocked TCP write stalled
-  `NextPacketID()` in `PublishToSubscribers` and `clientSummary()` in `ClientsPage`
-  for up to `1.5 * Keepalive` whenever a single client socket stopped reading.
-- Regression test: `TestBrokerSlowAndHalfOpenClientDoesNotBlockHealthyClient` in
+  instead of `Client.RWMutex` around `nb.WriteTo(cl.Net.Conn)` in
+  `WritePacket`. Otherwise a slow or half-open peer stalls `NextPacketID` and
+  monitoring readers until the keepalive timeout.
+- Regression tests: `TestClientWritePacketDoesNotHoldClientLock` in
+  `comqtt/mqtt` and `TestBrokerSlowAndHalfOpenClientDoesNotBlockHealthyClient`
+  in `connector/mqtt/embed`.
+
+### comqtt QoS 2 hook rejection acknowledgement
+
+- Upstream PR: `wind-c/comqtt#237`
+- Patch: in `mqtt/server.go`, reply with `PUBREC` instead of `PUBACK` when an
+  `OnPublish` hook rejects a QoS 2 PUBLISH in MQTT 5. Use
+  `var code packets.Code; errors.As(err, &code)` so wrapped errors do not panic.
+- Regression test: `TestOnPublishHookRejectionAckTypeByQoS` in `comqtt/mqtt`.
+
+### comqtt retained expiry lifecycle
+
+- Upstream PR: `wind-c/comqtt#238`
+- Patch:
+  - In `mqtt/topics.go`, add `TopicsIndex.DeleteRetainedIf` to re-check and
+    delete a retained entry under the same lock as `RetainMessage`.
+  - In `mqtt/server.go`, filter expired retained packets in inline `Subscribe`
+    and `sendRetainedMessagesToClient`, drop expired live publishes in
+    `PublishToSubscribers`, use `DeleteRetainedIf` in expired cleanup, and avoid
+    inventing `MessageExpiryInterval` on replay.
+  - In `mqtt/clients.go`, drop expired `Publish` packets only when they have an
+    explicit `MessageExpiryInterval > 0`; never drop ACK packets whose internal
+    `Expiry` is set. Delete only the outbound inflight entry on drop and restore
+    send quota only when the caller had consumed it.
+- Regression tests: `TestWritePacketExpiredPublishBoundary`,
+  `TestDiscardExpiredPublishQuotaAndInflight`,
+  `TestRetainedExpiryFiltersInlineAndLive`,
+  `TestRetainedReplayDoesNotInventMessageExpiryInterval`, and
+  `TestDeleteRetainedIfRechecksCurrentValue` in `comqtt/mqtt`; tio tests
+  `TestWireRetained_ExpiryBoundaryAndConcurrentReplace`,
+  `TestReview3_InlineSubscribeAndLiveExpiryBoundary`, and
+  `TestReview3_MQTT5RetainedRejectAckByQoSAndMQTT311` in `connector/cluster`.
+
+## Additional fork-only patches (stacked on retained expiry lifecycle)
+
+### comqtt per-topic retained persistence lock
+
+- Branch: `fix/retained-persistence-lock` (local, awaiting upstream PR after PR 238)
+- Patch: in `mqtt/server.go`, add `retainMu keyedMutex` to `Server` and
+  serialize `retainMessage` and `clearExpiredRetainedMessages` per topic around
+  `Topics` updates plus storage hooks. Lock order is
+  `retainMu -> Topics.root -> particle`; hooks `OnRetainMessage` and
+  `OnRetainedExpired` must not synchronously re-enter
+  `Server.Publish(..., retain=true)`.
+- Regression test: `TestRetainMessageSerializesWithExpiredHook` in `comqtt/mqtt`.
+
+### comqtt queued publish expiry
+
+- Branch: `fix/queued-publish-expiry` (local, awaiting upstream PR after PR 238)
+- Patch: preserve absolute `Expiry` for QoS 1/2 publishes queued behind the
+  send quota via `packets.Mods.Immediate` instead of overwriting `Expiry` with
+  `-1`. Add `Inflight.TakeSendQuota`, take quota before draining/writing queued
+  publishes, and return it on oversized/expired/failed discard. Legacy `-1`
+  sentinel remains supported for existing queued packets.
+- Regression test: `TestQueuedPublishPreservesExpiryAndDropsWhenExpired` in
+  `comqtt/mqtt`.
+
+### comqtt outbound topic alias confirmation
+
+- Branch: `fix/outbound-topic-alias-confirm` (local, awaiting upstream PR after PR 238)
+- Patch: move outbound Topic Alias assignment from `publishToClient` to
+  `Client.WritePacket` after expiry checks; add `Assign`/`Confirm` to
+  `OutboundTopicAliases` and only mark an alias established after the socket
+  write succeeds. Dropped or failed first publishes keep the full topic on the
+  next packet.
+- Regression tests: `TestTopicAliasDroppedFirstPublishInWritePacketDoesNotCorruptNext`,
+  `TestTopicAliasOversizedFirstPublishDoesNotCorruptNext`, and updated
+  `mqtt/topic_alias_inflight_test.go` in `comqtt/mqtt`.
+
+## Upstream-merged regressions kept in tio
+
+- `#229`: inline subscriptions are preserved when trimming trie nodes. The
+  upstream fix is in `v2.6.8`; tio keeps
+  `TestInlineSubscriptionSurvivesDescendantUnsubscribe` in
   `connector/mqtt/embed`.
-
-## comqtt atomic retained expiry cleanup and replay-path expiry filtering
-
-- Branch: `github.com/ogofly/comqtt`, branch `tio/v2.6.7-tio.6`, tag `v2.6.7-tio.6`
-- Patch:
-  - In `mqtt/topics.go` and `mqtt/server.go`, add `TopicsIndex.DeleteRetainedIf`
-    sharing `Topics.root.Lock()` with `RetainMessage` so `clearExpiredRetainedMessages`
-    atomically re-verifies expiry before deleting, cleans `particle.retainPath`/trims
-    trie nodes, updates `Info.Retained`, and invokes `OnRetainedExpired` only when
-    an entry is actually removed (preventing stale timer snapshots from deleting a
-    concurrently written newer value). Also lock `particle` around `retainPath` reads
-    in `scanMessages`.
-  - In `mqtt/server.go` and `mqtt/clients.go`, filter expired retained packets
-    per-packet in `sendRetainedMessagesToClient`, populate `Expiry` on `retainMessage`
-    / `loadRetained` when `MessageExpiryInterval > 0`, and clamp negative remaining
-    expiry in `WritePacket` to avoid `uint32` underflow.
-- Regression tests: `TestClearExpiredRetainedMessagesAtomicAgainstConcurrentReplace`,
-  `TestPublishRetainedToClientFiltersExpiredPacketsAtReplay`,
-  `TestWritePacketClampsExpiredMessageExpiryWithoutUnderflow` in `comqtt/mqtt`, and
-  `TestWireRetained_ExpiryBoundaryAndConcurrentReplace` in `connector/cluster`.
-
-## comqtt trie trim preserves inline subscriptions
-
-- Branch: `github.com/ogofly/comqtt`, branch `tio/v2.6.7-tio.8`, tag `v2.6.7-tio.8`
-- Patch: in `mqtt/topics.go`, count `inlineSubscriptions` in
-  `TopicsIndex.trim()`. Removing a normal subscription on a descendant topic
-  (for example lamppost-svc unsubscribing
-  `$iothub/things/+/shadows/name/default/update/documents`) trimmed the parent
-  `/update` node and deleted the broker's own inline subscription for
-  `$iothub/things/+/shadows/name/default/update`, silently dropping all legacy
-  shadow updates until broker restart.
-- Regression test: `TestInlineSubscriptionSurvivesDescendantUnsubscribe` in
-  `connector/mqtt/embed`, plus `TestIndexTrimKeepsInlineSubscription` in the
-  comqtt fork.
-
-## comqtt versioned retained persistence, QoS 2 rejection PUBREC, inline/queued expiry, topic alias, and bounded version state
-
-- Branch: `github.com/ogofly/comqtt`, branch `tio/v2.6.7-tio.7`, tag `v2.6.7-tio.7`
-- Patch:
-  - In `mqtt/topics.go`, `mqtt/hooks.go`, `mqtt/server.go`, and storage hooks
-    (`mqtt/hooks/storage/{storage.go,badger,bolt,redis}`), assign monotonic per-topic
-    versions with in-flight reference counting (`TopicsIndex.retainedGen` ->
-    `OnRetainMessageVersioned` / `OnRetainedExpiredVersioned` / `OnRetainedSettled`),
-    guarded by `storage.RetainedGuard` so late expiry persistence callbacks cannot
-    delete concurrently written newer values and version entries are pruned once
-    in-flight operations settle.
-  - In `mqtt/server.go`, reply with `PUBREC` (instead of `PUBACK`) when `OnPublish`
-    rejects an MQTT 5 QoS 2 `PUBLISH`, and filter expired retained messages in
-    inline `Subscribe` and `PublishToSubscribers`.
-  - In `mqtt/packets/packets.go`, `mqtt/inflight.go`, `mqtt/server.go`, `mqtt/clients.go`,
-    and `mqtt/topics.go`, queue Receive-Maximum-throttled outbound packets via
-    `Mods.Immediate` (preserving absolute `Expiry`), drop expired or
-    `ErrPacketTooLarge` queued packets without consuming quota or spinning, return
-    promptly on connection write errors, retain sent QoS 1/2 packets in `Inflight`
-    until real `PUBACK` / `PUBCOMP`, and defer outbound Topic Alias confirmation
-    until `nb.WriteTo(cl.Net.Conn)` succeeds under `cl.writeMu`.
-- Regression tests: `TestRetainedExpiryPersistenceDoesNotDeleteConcurrentNewBadgerAndReopen`,
-  `TestRetainedExpiryPersistenceDoesNotDeleteConcurrentNewBolt`,
-  `TestRetainedVersionStateBoundedAfterRepeatedWriteAndDelete`,
-  `TestRetainedVersionStateReclaimsAfterConcurrentExpirySettles`,
-  `TestMQTT5OnPublishHookRejectionAckTypeByQoS`,
-  `TestInlineSubscribeSkipsExpiredAndReplaysValidRetained`,
-  `TestReceiveMaximumQueuedExpiredPacketDroppedAndTopicAliasSafe`,
-  `TestReceiveMaximumQueuedQoS2HandshakeAndNextDelivery`,
-  `TestQueuedWriteErrorsDoNotSpin`, and
-  `TestTopicAliasDroppedFirstPublishInWritePacketDoesNotCorruptNext` in `comqtt/mqtt`.
 
 ### Remove when upstream is fixed
 
 1. Delete the `replace` directive in `go.mod`.
-2. Upgrade: `go get github.com/wind-c/comqtt/v2@<fixed-version>` (or the fixed
-   pseudo-version if no release exists yet).
-3. Run `go test ./...` and the regression tests. Remove this file and the fork
-   dependency once the tests pass on the upstream version.
+2. Upgrade to upstream `github.com/wind-c/comqtt/v2` once the PRs above are merged.
+3. Run `go test ./...` and the regression tests. Remove this file once the
+   tests pass on the upstream version.
