@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -137,6 +138,32 @@ func TestConnectionsUsesNATSPagination(t *testing.T) {
 	assert.Equal(t, 20, srv.lastOpts.Offset)
 	assert.Equal(t, 10, srv.lastOpts.Limit)
 	assert.Equal(t, server.BySubs, srv.lastOpts.Sort)
+}
+
+func TestConnectionsGuardsOffsetOverflow(t *testing.T) {
+	srv := &fakeServer{conns: []*server.ConnInfo{mqttConn(1, "dev", 0)}}
+	m := New(srv, nil, Options{})
+
+	cases := []struct {
+		name       string
+		page       int
+		wantOffset int
+	}{
+		{name: "max safe page", page: math.MaxInt/20 + 1, wantOffset: (math.MaxInt / 20) * 20},
+		{name: "first overflowing page", page: math.MaxInt/20 + 2, wantOffset: math.MaxInt},
+		{name: "max int page", page: math.MaxInt, wantOffset: math.MaxInt},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			page, err := m.Connections(ConnQuery{Page: tc.page, PageSize: 20})
+			require.NoError(t, err)
+			assert.Equal(t, 1, page.Total)
+			assert.Empty(t, page.Items)
+			require.NotNil(t, srv.lastOpts)
+			assert.Equal(t, tc.wantOffset, srv.lastOpts.Offset)
+			assert.Equal(t, 20, srv.lastOpts.Limit)
+		})
+	}
 }
 
 func TestConnectionsSortPassthrough(t *testing.T) {

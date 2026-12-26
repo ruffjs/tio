@@ -3,6 +3,7 @@ package broker
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -313,10 +314,15 @@ func (m *Monitor) Connections(q ConnQuery) (ConnPage, error) {
 		pageSize = MaxPageSize
 	}
 
+	offset := math.MaxInt
+	if page-1 <= math.MaxInt/pageSize {
+		offset = (page - 1) * pageSize
+	}
+
 	connz, err := m.srv.Connz(&server.ConnzOptions{
 		MQTTClient: q.ClientID,
 		Sort:       connzSort(q.Sort),
-		Offset:     (page - 1) * pageSize,
+		Offset:     offset,
 		Limit:      pageSize,
 	})
 	if err != nil {

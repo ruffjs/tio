@@ -14,6 +14,15 @@ func TestIsConnectedAndPublishBeforeStartReturnError(t *testing.T) {
 	if err == nil || connected {
 		t.Fatalf("expected error and false before start, got connected=%v err=%v", connected, err)
 	}
+	if _, err := c.ClientInfo("any-thing"); err == nil {
+		t.Fatal("expected error from ClientInfo before start")
+	}
+	if _, err := c.AllClientInfo(); err == nil {
+		t.Fatal("expected error from AllClientInfo before start")
+	}
+	if err := c.requestDisconnect(controlDisconnectRequest{ThingId: "any-thing", ServerId: "node-1"}); err == nil {
+		t.Fatal("expected error from requestDisconnect before start")
+	}
 	if err := c.Publish("$tio/internal/shadow/clear", []byte(`{}`)); err == nil {
 		t.Fatal("expected error from Publish before start")
 	}

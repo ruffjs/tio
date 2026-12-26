@@ -723,6 +723,9 @@ func presenceStreamEpochFromServer(srv *NatsServer, js nats.JetStreamContext, si
 }
 
 func presenceStreamEpoch(js nats.JetStreamContext) (int64, error) {
+	if js == nil {
+		return 0, errors.New("jetstream not started")
+	}
 	stream, err := js.StreamInfo("KV_" + presenceKVBucket)
 	if err != nil {
 		return 0, fmt.Errorf("get presence stream: %w", err)

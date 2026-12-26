@@ -46,11 +46,17 @@ func (c *Connector) IsConnected(thingId string) (bool, error) {
 }
 
 func (c *Connector) ClientInfo(thingId string) (connector.ClientInfo, error) {
-	epoch, err := c.presenceStreamEpoch()
+	c.presenceMu.RLock()
+	srv, js, kv := c.natsSvr, c.js, c.kv
+	c.presenceMu.RUnlock()
+	if kv == nil {
+		return connector.ClientInfo{}, errors.New("presence store not started")
+	}
+	epoch, err := presenceStreamEpochFromServer(srv, js, c.isSingleNode())
 	if err != nil {
 		return connector.ClientInfo{}, err
 	}
-	entry, err := c.kv.Get(presenceKeyPrefix + thingId)
+	entry, err := kv.Get(presenceKeyPrefix + thingId)
 	if err == nats.ErrKeyNotFound {
 		return connector.ClientInfo{}, fmt.Errorf("presence not found for %q", thingId)
 	}
@@ -62,7 +68,7 @@ func (c *Connector) ClientInfo(thingId string) (connector.ClientInfo, error) {
 		return connector.ClientInfo{}, fmt.Errorf("unmarshal presence for %q: %w", thingId, err)
 	}
 
-	if err := c.checkPresenceEpoch(epoch); err != nil {
+	if err := c.checkPresenceEpochWith(srv, js, epoch); err != nil {
 		return connector.ClientInfo{}, err
 	}
 	return presenceClientInfo(rec, entry.Revision(), epoch), nil
@@ -87,18 +93,24 @@ func presenceClientInfo(rec PresenceRecord, revision uint64, epoch int64) connec
 }
 
 func (c *Connector) AllClientInfo() ([]connector.ClientInfo, error) {
-	epoch, err := c.presenceStreamEpoch()
+	c.presenceMu.RLock()
+	srv, js, kv := c.natsSvr, c.js, c.kv
+	c.presenceMu.RUnlock()
+	if kv == nil {
+		return nil, errors.New("presence store not started")
+	}
+	epoch, err := presenceStreamEpochFromServer(srv, js, c.isSingleNode())
 	if err != nil {
 		return nil, err
 	}
-	keys, err := c.kv.Keys()
+	keys, err := kv.Keys()
 	if err != nil && err != nats.ErrNoKeysFound {
 		return nil, fmt.Errorf("list presence keys: %w", err)
 	}
 
 	var result []connector.ClientInfo
 	for _, key := range keys {
-		entry, err := c.kv.Get(key)
+		entry, err := kv.Get(key)
 		if err != nil {
 			continue
 		}
@@ -108,11 +120,11 @@ func (c *Connector) AllClientInfo() ([]connector.ClientInfo, error) {
 		}
 		result = append(result, presenceClientInfo(rec, entry.Revision(), epoch))
 	}
-	return result, c.checkPresenceEpoch(epoch)
+	return result, c.checkPresenceEpochWith(srv, js, epoch)
 }
 
-func (c *Connector) checkPresenceEpoch(epoch int64) error {
-	currentEpoch, err := c.presenceStreamEpoch()
+func (c *Connector) checkPresenceEpochWith(srv *NatsServer, js nats.JetStreamContext, epoch int64) error {
+	currentEpoch, err := presenceStreamEpochFromServer(srv, js, c.isSingleNode())
 	if err == nil && currentEpoch != epoch {
 		return errors.New("presence stream changed while reading records")
 	}
@@ -182,6 +194,7 @@ func (c *Connector) Close(thingId string) error {
 	ctx := c.ctx
 	srv := c.natsSvr
 	kv := c.kv
+	nc := c.natsConn
 	c.presenceMu.RUnlock()
 
 	closed, err := c.disconnectLocalWith(ctx, srv, thingId, false)
@@ -191,10 +204,10 @@ func (c *Connector) Close(thingId string) error {
 	if closed {
 		return nil
 	}
-	return c.closeRemoteWith(kv, thingId)
+	return c.closeRemoteWith(kv, nc, thingId)
 }
 
-func (c *Connector) closeRemoteWith(kv nats.KeyValue, thingId string) error {
+func (c *Connector) closeRemoteWith(kv nats.KeyValue, nc *nats.Conn, thingId string) error {
 	if kv == nil {
 		return fmt.Errorf("%w for %q", connector.ErrConnectionNotFound, thingId)
 	}
@@ -214,7 +227,7 @@ func (c *Connector) closeRemoteWith(kv nats.KeyValue, thingId string) error {
 		return fmt.Errorf("%w for %q", connector.ErrConnectionNotFound, thingId)
 	}
 
-	return c.requestDisconnect(controlDisconnectRequest{ThingId: thingId, ServerId: rec.ServerId})
+	return c.requestDisconnectWith(nc, controlDisconnectRequest{ThingId: thingId, ServerId: rec.ServerId})
 }
 
 // CloseAll closes the thing's connections on this node and all routed peers.
@@ -222,6 +235,7 @@ func (c *Connector) CloseAll(thingId string) error {
 	c.presenceMu.RLock()
 	ctx := c.ctx
 	srv := c.natsSvr
+	nc := c.natsConn
 	c.presenceMu.RUnlock()
 	if srv == nil {
 		return server.ErrServerNotRunning
@@ -232,13 +246,15 @@ func (c *Connector) CloseAll(thingId string) error {
 	}
 	peers := make(map[string]struct{})
 	for _, route := range topology.Routes {
-		peers[route.RemoteName] = struct{}{}
+		if route.RemoteName != "" {
+			peers[route.RemoteName] = struct{}{}
+		}
 	}
 
 	results := make(chan error, len(peers))
 	for peer := range peers {
 		go func() {
-			results <- c.requestDisconnect(controlDisconnectRequest{
+			results <- c.requestDisconnectWith(nc, controlDisconnectRequest{
 				ThingId: thingId, ServerId: peer, AllowAbsent: true,
 			})
 		}()
@@ -251,11 +267,21 @@ func (c *Connector) CloseAll(thingId string) error {
 }
 
 func (c *Connector) requestDisconnect(req controlDisconnectRequest) error {
+	c.presenceMu.RLock()
+	nc := c.natsConn
+	c.presenceMu.RUnlock()
+	return c.requestDisconnectWith(nc, req)
+}
+
+func (c *Connector) requestDisconnectWith(nc *nats.Conn, req controlDisconnectRequest) error {
+	if nc == nil {
+		return errors.New("nats connection not started")
+	}
 	payload, err := json.Marshal(req, json.Deterministic(true), json.FormatNilMapAsNull(true), json.FormatNilSliceAsNull(true))
 	if err != nil {
 		return fmt.Errorf("marshal control disconnect: %w", err)
 	}
-	reply, err := c.natsConn.Request(controlDisconnectSubj, payload, systemRequestTimeout)
+	reply, err := nc.Request(controlDisconnectSubj, payload, systemRequestTimeout)
 	if err != nil {
 		return fmt.Errorf("request disconnect of %q from server %q: %w", req.ThingId, req.ServerId, err)
 	}
@@ -280,7 +306,7 @@ func (c *Connector) Remove(thingId string) error {
 	defer c.thingShardMu[idx].Unlock()
 
 	if closed, _ := c.disconnectLocalWith(c.ctx, c.natsSvr, thingId, true); !closed {
-		_ = c.closeRemoteWith(c.kv, thingId)
+		_ = c.closeRemoteWith(c.kv, c.natsConn, thingId)
 	}
 	c.clearPendingPresence(thingId, 0)
 	c.deleteLocalUser(thingId)

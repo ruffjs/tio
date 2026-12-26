@@ -3,6 +3,7 @@ package protocol
 import (
 	"context"
 	"encoding/json/v2"
+	"slices"
 	"testing"
 	"time"
 
@@ -758,9 +759,9 @@ func TestSimpleHandler_ConcurrentInvokes(t *testing.T) {
 	}, time.Second, 10*time.Millisecond)
 	seen := make(map[string]bool)
 	messages := conn.PublishedMessages()
-	for i := len(messages) - 1; i >= 0; i-- {
+	for _, message := range slices.Backward(messages) {
 		var req MethodReq
-		require.NoError(t, c.Unmarshal(messages[i].Payload, &req))
+		require.NoError(t, c.Unmarshal(message.Payload, &req))
 		require.Regexp(t, `^[A-Za-z0-9_-]{16}$`, req.ID)
 		require.False(t, seen[req.ID])
 		seen[req.ID] = true

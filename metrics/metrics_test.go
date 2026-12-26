@@ -3,10 +3,27 @@ package metrics
 import (
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+func scrapeMetricValue(t *testing.T, body, name string) (float64, bool) {
+	t.Helper()
+	prefix := name + " "
+	for line := range strings.SplitSeq(body, "\n") {
+		if val, ok := strings.CutPrefix(line, prefix); ok {
+			fields := strings.Fields(val)
+			require.NotEmpty(t, fields)
+			f, err := strconv.ParseFloat(fields[0], 64)
+			require.NoError(t, err)
+			return f, true
+		}
+	}
+	return 0, false
+}
 
 func TestMetricsEndpointExposesInternalQueueAndRuleSinkMetrics(t *testing.T) {
 	queues := []string{
@@ -26,6 +43,10 @@ func TestMetricsEndpointExposesInternalQueueAndRuleSinkMetrics(t *testing.T) {
 	for _, result := range []string{"sent", "converged", "offline", "deleted", "skipped", "exhausted", "error"} {
 		ShadowDeltaRetryAttempts.WithLabelValues(result).Inc()
 	}
+	beforeRec := httptest.NewRecorder()
+	metricsHandler.ServeHTTP(beforeRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	require.Equal(t, http.StatusOK, beforeRec.Code)
+	beforeDropped, _ := scrapeMetricValue(t, beforeRec.Body.String(), "tio_shadow_delta_retry_dropped_total")
 	ShadowDeltaRetryDropped.Inc()
 
 	rec := httptest.NewRecorder()
@@ -45,5 +66,7 @@ func TestMetricsEndpointExposesInternalQueueAndRuleSinkMetrics(t *testing.T) {
 	for _, result := range []string{"sent", "converged", "offline", "deleted", "skipped", "exhausted", "error"} {
 		require.Contains(t, body, `tio_shadow_delta_retry_attempts_total{result="`+result+`"}`)
 	}
-	require.Contains(t, body, `tio_shadow_delta_retry_dropped_total 1`)
+	afterDropped, ok := scrapeMetricValue(t, body, "tio_shadow_delta_retry_dropped_total")
+	require.True(t, ok)
+	require.Equal(t, beforeDropped+1, afterDropped)
 }
