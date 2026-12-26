@@ -494,7 +494,7 @@ func (s *shadowSvc) setState(
 	s.notifyDeltaState(thingId, sr.ClientToken, &pre, persisted)
 	s.notifyStateUpdate(thingId, sr.ClientToken, &pre, persisted)
 	if isDesired && !changed {
-		s.manualDeltaResync(persisted)
+		s.manualDeltaResync(persisted, sr.State.Desired)
 	}
 
 	return *persisted, updatedMeta, nil

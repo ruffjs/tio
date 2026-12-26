@@ -54,7 +54,7 @@ type deltaRetryConfig struct {
 
 func defaultDeltaRetryConfig() *deltaRetryConfig {
 	return &deltaRetryConfig{
-		delays:         []time.Duration{30 * time.Second, 60 * time.Second, 120 * time.Second},
+		delays:         []time.Duration{30 * time.Second, 90 * time.Second, 270 * time.Second},
 		jitter:         0.2,
 		manualCooldown: 2 * time.Second,
 		getTimeout:     time.Second,
@@ -175,6 +175,9 @@ func (s *shadowSvc) retryDelay(attempt int) time.Duration {
 	delays := s.retryCfg.delays
 	if len(delays) == 0 {
 		return 30 * time.Second
+	}
+	if attempt < 0 {
+		attempt = 0
 	}
 	if attempt >= len(delays) {
 		attempt = len(delays) - 1
@@ -332,12 +335,37 @@ func (s *shadowSvc) handleRetryClear(msg connector.Message) {
 	s.cancelRetry(m.ThingId, m.Version, m.Delete)
 }
 
-func (s *shadowSvc) manualDeltaResync(rs *Shadow) {
+func patchIntersectsDelta(patch, delta map[string]any) bool {
+	for k, pv := range patch {
+		if pv == nil {
+			continue
+		}
+		dv, ok := delta[k]
+		if !ok {
+			continue
+		}
+		pm, pIsMap := pv.(map[string]any)
+		dm, dIsMap := dv.(map[string]any)
+		if pIsMap && dIsMap {
+			if len(pm) == 0 && len(dm) == 0 {
+				return true
+			}
+			if patchIntersectsDelta(pm, dm) {
+				return true
+			}
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func (s *shadowSvc) manualDeltaResync(rs *Shadow, patch StateValue) {
 	if rs == nil || !s.hasRetrySubscribers() {
 		return
 	}
 	delta, _ := DeltaState(rs.State.Desired, rs.State.Reported, rs.Metadata.Desired)
-	if IsStateValueEmpty(delta) {
+	if IsStateValueEmpty(delta) || !patchIntersectsDelta(patch, delta) {
 		return
 	}
 	s.retryMu.Lock()
@@ -370,7 +398,7 @@ func (s *shadowSvc) manualDeltaResync(rs *Shadow) {
 		old.cancelled = true
 		delete(s.retryInFlight, rs.ThingId)
 	}
-	// -1 means the immediate manual send does not consume the 30s/60s/120s retry budget.
+	// -1 means the immediate manual send does not consume the 30s/90s/270s retry budget.
 	ok := s.enqueueRetryLocked(rs.ThingId, rs.Version, -1, now)
 	if ok {
 		s.retryLastManual[rs.ThingId] = now
@@ -458,10 +486,7 @@ func (s *shadowSvc) retryRateWait(ctx context.Context) error {
 }
 
 func (s *shadowSvc) retryLoop(ctx context.Context) {
-	workers := s.retryCfg.workers
-	if workers < 1 {
-		workers = 1
-	}
+	workers := max(s.retryCfg.workers, 1)
 	sem := make(chan struct{}, workers)
 	var wg sync.WaitGroup
 	defer wg.Wait()
@@ -478,12 +503,10 @@ func (s *shadowSvc) retryLoop(ctx context.Context) {
 				<-sem
 				return
 			}
-			wg.Add(1)
-			go func(e *deltaRetryEntry) {
-				defer wg.Done()
+			wg.Go(func() {
 				defer func() { <-sem }()
-				s.executeRetry(ctx, e)
-			}(entry)
+				s.executeRetry(ctx, entry)
+			})
 			continue
 		}
 		if wait > 0 {

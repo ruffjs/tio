@@ -324,7 +324,7 @@ func TestDeltaRetryManualResyncThrottledWithoutVersionBump(t *testing.T) {
 	third, err := svc.SetDesired(ctx, id, StateReq{State: StateDR{Desired: StateValue{"color": "red"}}})
 	require.NoError(t, err)
 	require.Equal(t, first.Version, third.Version)
-	// Manual send + the complete 10s/30s/60s cadence (shortened in test).
+	// Manual send + the complete 30s/90s/270s cadence (shortened in test).
 	require.Eventually(t, func() bool { return calls.Load() == 4 }, time.Second, 5*time.Millisecond)
 	require.Eventually(t, func() bool { return svc.retryPendingCount() == 0 }, time.Second, 5*time.Millisecond)
 	time.Sleep(80 * time.Millisecond)
@@ -332,6 +332,73 @@ func TestDeltaRetryManualResyncThrottledWithoutVersionBump(t *testing.T) {
 	svc.retryMu.Lock()
 	require.Empty(t, svc.retryLastManual)
 	svc.retryMu.Unlock()
+}
+
+func TestDeltaRetryManualResyncIgnoresConvergedPatchKeys(t *testing.T) {
+	ctx := t.Context()
+	conn := &retryTestConnector{}
+	svc, _ := newRetryTestSvc(t, conn)
+	svc.retryCfg.delays = []time.Duration{10 * time.Second, 10 * time.Second, 10 * time.Second}
+	svc.retryCfg.manualCooldown = 50 * time.Millisecond
+	svc.Init(ctx)
+
+	var mu sync.Mutex
+	got := map[string][]DeltaRetryMsg{}
+	svc.SubscribeDeltaRetry(func(_ context.Context, thingId string, msg DeltaRetryMsg) RetryPublishResult {
+		mu.Lock()
+		got[thingId] = append(got[thingId], msg)
+		mu.Unlock()
+		return RetryResultSent
+	})
+
+	// Top-level converged key must not trigger immediate manual resync for unrelated delta key.
+	const id = "retry-manual-top"
+	_, err := svc.Create(ctx, id)
+	require.NoError(t, err)
+	_, err = svc.SetDesired(ctx, id, StateReq{State: StateDR{Desired: StateValue{"color": "blue", "brightness": 50}}})
+	require.NoError(t, err)
+	_, err = svc.SetReported(ctx, id, StateReq{State: StateDR{Reported: StateValue{"color": "blue"}}})
+	require.NoError(t, err)
+	// No-op patch touching only already-converged "color".
+	_, err = svc.SetDesired(ctx, id, StateReq{State: StateDR{Desired: StateValue{"color": "blue"}}})
+	require.NoError(t, err)
+	time.Sleep(100 * time.Millisecond)
+	mu.Lock()
+	require.Empty(t, got[id], "converged top-level patch must not trigger manual resync")
+	mu.Unlock()
+	require.Equal(t, 1, svc.retryPendingCount(), "pending timer for brightness must remain")
+
+	// No-op patch touching unconverged "brightness" must trigger immediate manual resync.
+	_, err = svc.SetDesired(ctx, id, StateReq{State: StateDR{Desired: StateValue{"brightness": 50}}})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(got[id]) == 1
+	}, time.Second, 10*time.Millisecond)
+
+	// Nested map: converged leaf must not trigger resync, unconverged leaf must.
+	const nestedID = "retry-manual-nested"
+	_, err = svc.Create(ctx, nestedID)
+	require.NoError(t, err)
+	_, err = svc.SetDesired(ctx, nestedID, StateReq{State: StateDR{Desired: StateValue{"cfg": map[string]any{"a": 1, "b": 2}}}})
+	require.NoError(t, err)
+	_, err = svc.SetReported(ctx, nestedID, StateReq{State: StateDR{Reported: StateValue{"cfg": map[string]any{"a": 1, "b": 0}}}})
+	require.NoError(t, err)
+	_, err = svc.SetDesired(ctx, nestedID, StateReq{State: StateDR{Desired: StateValue{"cfg": map[string]any{"a": 1}}}})
+	require.NoError(t, err)
+	time.Sleep(100 * time.Millisecond)
+	mu.Lock()
+	require.Empty(t, got[nestedID], "converged nested leaf patch must not trigger manual resync")
+	mu.Unlock()
+
+	_, err = svc.SetDesired(ctx, nestedID, StateReq{State: StateDR{Desired: StateValue{"cfg": map[string]any{"b": 2}}}})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(got[nestedID]) == 1
+	}, time.Second, 10*time.Millisecond)
 }
 
 func TestDeltaRetryInFlightCancelDoesNotResurrect(t *testing.T) {
@@ -483,8 +550,40 @@ func TestDeltaRetryDisabledByConfig(t *testing.T) {
 
 func TestDeltaRetryDefaultDelays(t *testing.T) {
 	cfg := defaultDeltaRetryConfig()
-	require.Equal(t, []time.Duration{30 * time.Second, 60 * time.Second, 120 * time.Second}, cfg.delays)
+	require.Equal(t, []time.Duration{30 * time.Second, 90 * time.Second, 270 * time.Second}, cfg.delays)
 	require.True(t, (Config{}).IsDeltaRetryEnabled())
+}
+
+func TestDeltaRetryDelayBoundsAndJitter(t *testing.T) {
+	db := dbmock.NewSqliteConnTest()
+	require.NoError(t, db.AutoMigrate(&Entity{}, &ConnStatusEntity{}))
+	svc := NewTestSvc(NewShadowRepo(db), &retryTestConnector{}, Config{}).(*shadowSvc)
+	svc.retryCfg.jitter = 0
+
+	cases := []struct {
+		attempt int
+		want    time.Duration
+	}{
+		{attempt: -1, want: 30 * time.Second},
+		{attempt: 0, want: 30 * time.Second},
+		{attempt: 1, want: 90 * time.Second},
+		{attempt: 2, want: 270 * time.Second},
+		{attempt: 3, want: 270 * time.Second},
+	}
+	for _, tc := range cases {
+		require.Equal(t, tc.want, svc.retryDelay(tc.attempt), "attempt=%d", tc.attempt)
+	}
+
+	svc.retryCfg.jitter = 0.2
+	for _, tc := range cases {
+		minDelay := time.Duration(float64(tc.want) * 0.8)
+		maxDelay := time.Duration(float64(tc.want) * 1.2)
+		for range 50 {
+			got := svc.retryDelay(tc.attempt)
+			require.GreaterOrEqual(t, got, minDelay, "attempt=%d", tc.attempt)
+			require.LessOrEqual(t, got, maxDelay, "attempt=%d", tc.attempt)
+		}
+	}
 }
 
 func TestShadowRepoGetHonorsContextAndDoesNotHideErrors(t *testing.T) {
