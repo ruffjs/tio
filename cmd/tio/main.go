@@ -214,6 +214,7 @@ func main() {
 	}
 	brokerMonitor := broker.New(natsConnector.Server().Server(), natsConnector.JetStream(), broker.Options{
 		ServerDefaultMaxConsumers: cfg.Connector.Nats.Server.JetStreamDefaultMaxConsumers,
+		ClusterVarz:               natsConnector,
 	})
 	brokerMonitor.Start(ctx)
 	if cfg.Connector.NatsConfigFile != "" {

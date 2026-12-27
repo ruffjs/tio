@@ -35,8 +35,26 @@
       </div>
       <div class="overview-card">
         <div class="card-label">{{ $t('broker.onlineConnections') }}</div>
-        <div class="card-value">{{ num(overview?.connections) }}</div>
-        <div class="card-note">{{ $t('broker.onlineConnectionsNote') }}</div>
+        <template v-if="isCluster">
+          <div class="card-value">
+            {{ num(overview?.cluster?.connections) }}
+            <span class="card-sub">/ {{ $t('broker.currentNodeCount', { n: num(overview?.connections) }) }}</span>
+          </div>
+          <div class="cluster-nodes">
+            <span
+              v-for="item in overview?.cluster?.nodes || []"
+              :key="item.node"
+              class="node-chip"
+              :class="{ 'is-local': item.local }"
+            >
+              {{ item.node }}: {{ num(item.connections) }}
+            </span>
+          </div>
+        </template>
+        <template v-else>
+          <div class="card-value">{{ num(overview?.connections) }}</div>
+          <div class="card-note">{{ $t('broker.onlineConnectionsNote') }}</div>
+        </template>
       </div>
       <div class="overview-card">
         <div class="card-label">{{ $t('broker.consumer') }}</div>
@@ -499,6 +517,8 @@ const fmtAddr = (ip, port) => {
   return `${ip.includes(":") ? `[${ip}]` : ip}${port ? `:${port}` : ""}`;
 };
 
+const isCluster = computed(() => (overview.value?.cluster?.nodeCount || 0) > 1);
+
 const consumerText = computed(() => {
   const c = overview.value?.consumer;
   if (!c) return "-";
@@ -737,6 +757,35 @@ onBeforeUnmount(() => {
   color: var(--el-text-color-secondary);
   font-size: 12px;
   margin-top: 4px;
+}
+
+.card-sub {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--el-text-color-secondary);
+  margin-left: 4px;
+}
+
+.cluster-nodes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.node-chip {
+  font-size: 11px;
+  line-height: 1.5;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--el-fill-color-light);
+  color: var(--el-text-color-secondary);
+}
+
+.node-chip.is-local {
+  background: var(--el-color-primary-light-9);
+  color: var(--el-color-primary);
+  font-weight: 500;
 }
 
 .charts {

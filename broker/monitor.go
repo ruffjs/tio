@@ -1,15 +1,18 @@
 package broker
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+	"ruff.io/tio/metrics"
 )
 
 const (
@@ -66,11 +69,18 @@ type StreamInfoer interface {
 	StreamInfo(stream string, opts ...nats.JSOpt) (*nats.StreamInfo, error)
 }
 
+// ClusterVarzReader returns Varz snapshots from all reachable cluster nodes.
+type ClusterVarzReader interface {
+	ClusterVarz(ctx context.Context) ([]*server.Varz, error)
+}
+
 type Options struct {
 	Interval time.Duration
 	History  time.Duration
 	// ServerDefaultMaxConsumers is the effective server-level consumer limit (<=0 means unlimited).
 	ServerDefaultMaxConsumers int
+	// ClusterVarz optionally aggregates node connection counts across the cluster.
+	ClusterVarz ClusterVarzReader
 }
 
 type sample struct {
@@ -91,6 +101,7 @@ type Monitor struct {
 	samples []sample
 	node    string
 	version string
+	cluster *ClusterSummary
 }
 
 func New(srv Server, streams StreamInfoer, opt Options) *Monitor {
@@ -105,7 +116,7 @@ func New(srv Server, streams StreamInfoer, opt Options) *Monitor {
 
 // Start samples immediately and then on every interval until ctx is done.
 func (m *Monitor) Start(ctx context.Context) {
-	m.sample()
+	m.sampleCtx(ctx)
 	go func() {
 		ticker := time.NewTicker(m.opt.Interval)
 		defer ticker.Stop()
@@ -114,7 +125,7 @@ func (m *Monitor) Start(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				m.sample()
+				m.sampleCtx(ctx)
 			}
 		}
 	}()
@@ -125,6 +136,10 @@ func (m *Monitor) maxSamples() int {
 }
 
 func (m *Monitor) sample() {
+	m.sampleCtx(context.Background())
+}
+
+func (m *Monitor) sampleCtx(ctx context.Context) {
 	v, err := m.srv.Varz(nil)
 	if err != nil {
 		return
@@ -138,13 +153,66 @@ func (m *Monitor) sample() {
 		Connections: v.Connections,
 	}
 
+	cluster := m.sampleCluster(ctx, v)
+	consumer := m.consumerUsage()
+	metrics.MQTTClusterNodes.Set(float64(cluster.NodeCount))
+	metrics.MQTTClusterConnections.Set(float64(cluster.Connections))
+	switch consumer.State {
+	case "ok":
+		metrics.MQTTJetStreamConsumers.Set(float64(consumer.Usage))
+		metrics.MQTTJetStreamConsumerLimit.Set(float64(consumer.Limit))
+	case "not_created":
+		metrics.MQTTJetStreamConsumers.Set(0)
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.node = v.Name
 	m.version = v.Version
+	m.cluster = cluster
 	m.samples = append(m.samples, s)
 	if over := len(m.samples) - m.maxSamples(); over > 0 {
 		m.samples = m.samples[over:]
+	}
+}
+
+func (m *Monitor) sampleCluster(parent context.Context, local *server.Varz) *ClusterSummary {
+	var all []*server.Varz
+	if m.opt.ClusterVarz != nil {
+		ctx, cancel := context.WithTimeout(parent, time.Second)
+		res, err := m.opt.ClusterVarz.ClusterVarz(ctx)
+		cancel()
+		if err == nil && len(res) > 0 {
+			all = res
+		}
+	}
+	if len(all) == 0 {
+		all = []*server.Varz{local}
+	}
+
+	nodes := make([]NodeSummary, 0, len(all))
+	totalConns := 0
+	for _, v := range all {
+		if v == nil {
+			continue
+		}
+		isLocal := (local.ID != "" && v.ID != "" && v.ID == local.ID) ||
+			((local.ID == "" || v.ID == "") && v.Name == local.Name)
+		totalConns += v.Connections
+		nodes = append(nodes, NodeSummary{
+			Node:        v.Name,
+			Version:     v.Version,
+			Connections: v.Connections,
+			Local:       isLocal,
+		})
+	}
+	slices.SortFunc(nodes, func(a, b NodeSummary) int {
+		return cmp.Compare(a.Node, b.Node)
+	})
+	return &ClusterSummary{
+		NodeCount:   len(nodes),
+		Connections: totalConns,
+		Nodes:       nodes,
 	}
 }
 
@@ -165,24 +233,45 @@ type ConsumerUsage struct {
 	LimitState string `json:"limitState"`
 }
 
-type Overview struct {
-	Node        string        `json:"node"`
-	Version     string        `json:"version"`
-	SampledAt   time.Time     `json:"sampledAt"`
+type NodeSummary struct {
+	Node        string `json:"node"`
+	Version     string `json:"version"`
+	Connections int    `json:"connections"`
+	Local       bool   `json:"local,omitzero"`
+}
+
+type ClusterSummary struct {
+	NodeCount   int           `json:"nodeCount"`
 	Connections int           `json:"connections"`
-	Consumer    ConsumerUsage `json:"consumer"`
-	Series      []SeriesPoint `json:"series"`
+	Nodes       []NodeSummary `json:"nodes"`
+}
+
+type Overview struct {
+	Node        string          `json:"node"`
+	Version     string          `json:"version"`
+	SampledAt   time.Time       `json:"sampledAt"`
+	Connections int             `json:"connections"`
+	Cluster     *ClusterSummary `json:"cluster,omitzero"`
+	Consumer    ConsumerUsage   `json:"consumer"`
+	Series      []SeriesPoint   `json:"series"`
 }
 
 func (m *Monitor) Overview() Overview {
 	m.mu.RLock()
 	samples := append([]sample(nil), m.samples...)
 	node, version := m.node, m.version
+	var cluster *ClusterSummary
+	if m.cluster != nil {
+		cp := *m.cluster
+		cp.Nodes = slices.Clone(m.cluster.Nodes)
+		cluster = &cp
+	}
 	m.mu.RUnlock()
 
 	ov := Overview{
 		Node:     node,
 		Version:  version,
+		Cluster:  cluster,
 		Consumer: m.consumerUsage(),
 		Series:   buildSeries(samples, m.opt.Interval),
 	}

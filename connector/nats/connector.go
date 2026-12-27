@@ -3,9 +3,12 @@ package nats
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -579,6 +582,101 @@ func publishWith(pub *mqttPublisher, topic string, qos byte, retained bool, payl
 
 func (c *Connector) IsCluster() bool {
 	return len(c.cfg.Server.Routes) > 0 || c.cfg.Server.ClusterPort != 0
+}
+
+type sysVarzEnvelope struct {
+	Server struct {
+		Name string `json:"name"`
+		ID   string `json:"id"`
+	} `json:"server"`
+	Data struct {
+		ID          string `json:"server_id"`
+		Name        string `json:"server_name"`
+		Version     string `json:"version"`
+		Connections int    `json:"connections"`
+	} `json:"data"`
+}
+
+// ClusterVarz gathers Varz snapshots from all reachable cluster nodes via the
+// NATS $SYS account. Local server Varz is always included as the fallback/seed.
+func (c *Connector) ClusterVarz(ctx context.Context) ([]*server.Varz, error) {
+	c.presenceMu.RLock()
+	srv, sys := c.natsSvr, c.sysConn
+	c.presenceMu.RUnlock()
+	if srv == nil {
+		return nil, server.ErrServerNotRunning
+	}
+
+	local, err := srv.Server().Varz(nil)
+	if err != nil {
+		return nil, err
+	}
+	if sys == nil || !sys.IsConnected() || c.isSingleNode() {
+		return []*server.Varz{local}, nil
+	}
+	peers := countConnectedRoutePeers(srv.Server())
+	if peers == 0 {
+		return []*server.Varz{local}, nil
+	}
+
+	results := map[string]*server.Varz{
+		local.ID: local,
+	}
+	inbox := nats.NewInbox()
+	sub, err := sys.SubscribeSync(inbox)
+	if err != nil {
+		return []*server.Varz{local}, nil
+	}
+	defer func() { _ = sub.Unsubscribe() }()
+
+	if err := sys.PublishRequest("$SYS.REQ.SERVER.PING.VARZ", inbox, []byte("{}")); err != nil {
+		return []*server.Varz{local}, nil
+	}
+	_ = sys.FlushTimeout(200 * time.Millisecond)
+
+	reqCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+
+	expected := 1 + peers
+	for len(results) < expected {
+		msg, err := sub.NextMsgWithContext(reqCtx)
+		if err != nil {
+			break
+		}
+		var env sysVarzEnvelope
+		if err := json.Unmarshal(msg.Data, &env); err != nil {
+			continue
+		}
+		id := env.Data.ID
+		if id == "" {
+			id = env.Server.ID
+		}
+		if id == "" || id == local.ID {
+			continue
+		}
+		name := env.Data.Name
+		if name == "" {
+			name = env.Server.Name
+		}
+		results[id] = &server.Varz{
+			ID:          id,
+			Name:        name,
+			Version:     env.Data.Version,
+			Connections: env.Data.Connections,
+		}
+	}
+
+	out := make([]*server.Varz, 0, len(results))
+	for _, v := range results {
+		out = append(out, v)
+	}
+	slices.SortFunc(out, func(a, b *server.Varz) int {
+		if c := strings.Compare(a.Name, b.Name); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	return out, nil
 }
 
 func (c *Connector) Server() *NatsServer              { return c.natsSvr }

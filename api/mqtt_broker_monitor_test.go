@@ -46,6 +46,14 @@ func doGet(t *testing.T, c *restful.Container, url string) *httptest.ResponseRec
 func TestMonitorOverview(t *testing.T) {
 	c := newMonitorContainer(fakeBrokerMonitor{overview: broker.Overview{
 		Node: "node-1", Connections: 3,
+		Cluster: &broker.ClusterSummary{
+			NodeCount:   2,
+			Connections: 8,
+			Nodes: []broker.NodeSummary{
+				{Node: "node-1", Version: "2.15.3", Connections: 3, Local: true},
+				{Node: "node-2", Version: "2.15.3", Connections: 5},
+			},
+		},
 		Consumer: broker.ConsumerUsage{Stream: broker.StreamName, State: "ok", Usage: 1, Limit: 10, LimitState: "limited"},
 	}})
 
@@ -59,6 +67,12 @@ func TestMonitorOverview(t *testing.T) {
 	assert.Equal(t, 200, body.Code)
 	assert.Equal(t, "node-1", body.Data.Node)
 	assert.Equal(t, 3, body.Data.Connections)
+	require.NotNil(t, body.Data.Cluster)
+	assert.Equal(t, 2, body.Data.Cluster.NodeCount)
+	assert.Equal(t, 8, body.Data.Cluster.Connections)
+	require.Len(t, body.Data.Cluster.Nodes, 2)
+	assert.True(t, body.Data.Cluster.Nodes[0].Local)
+	assert.Equal(t, "node-2", body.Data.Cluster.Nodes[1].Node)
 }
 
 func TestMonitorConnectionsValidatesQuery(t *testing.T) {

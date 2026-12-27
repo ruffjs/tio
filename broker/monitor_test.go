@@ -1,12 +1,14 @@
 package broker
 
 import (
+	"context"
 	"math"
 	"testing"
 	"time"
 
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -290,4 +292,69 @@ func TestConsumerUsage(t *testing.T) {
 	unknown := New(&fakeServer{}, &fakeStreams{err: assert.AnError}, Options{}).consumerUsage()
 	assert.Equal(t, "unknown", unknown.State)
 	assert.Equal(t, "unknown", unknown.LimitState)
+}
+
+type fakeClusterVarz struct {
+	varz []*server.Varz
+	err  error
+}
+
+func (f *fakeClusterVarz) ClusterVarz(context.Context) ([]*server.Varz, error) {
+	return f.varz, f.err
+}
+
+func gaugeValue(t *testing.T, name string) float64 {
+	t.Helper()
+	mfs, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+	for _, mf := range mfs {
+		if mf.GetName() == name && len(mf.GetMetric()) > 0 {
+			return mf.GetMetric()[0].GetGauge().GetValue()
+		}
+	}
+	return 0
+}
+
+func TestClusterOverviewAndFallback(t *testing.T) {
+	local := &server.Varz{ID: "srv-1", Name: "tio-1", Version: "2.15.3", Connections: 12}
+	srv := &fakeServer{varz: local}
+	cluster := &fakeClusterVarz{varz: []*server.Varz{
+		{ID: "srv-2", Name: "tio-2", Version: "2.15.3", Connections: 15},
+		local,
+		{ID: "srv-0", Name: "tio-0", Version: "2.15.3", Connections: 10},
+		// Same name as local, different ID: must NOT be marked Local.
+		{ID: "srv-1-dup", Name: "tio-1", Version: "2.15.3", Connections: 3},
+	}}
+	streams := &fakeStreams{info: &nats.StreamInfo{
+		Config: nats.StreamConfig{MaxConsumers: 80000},
+		State:  nats.StreamState{Consumers: 5},
+	}}
+	m := New(srv, streams, Options{ClusterVarz: cluster})
+	m.sampleCtx(t.Context())
+
+	ov := m.Overview()
+	require.NotNil(t, ov.Cluster)
+	assert.Equal(t, 4, ov.Cluster.NodeCount)
+	assert.Equal(t, 40, ov.Cluster.Connections)
+	require.Len(t, ov.Cluster.Nodes, 4)
+	assert.Equal(t, []NodeSummary{
+		{Node: "tio-0", Version: "2.15.3", Connections: 10},
+		{Node: "tio-1", Version: "2.15.3", Connections: 12, Local: true},
+		{Node: "tio-1", Version: "2.15.3", Connections: 3, Local: false},
+		{Node: "tio-2", Version: "2.15.3", Connections: 15},
+	}, ov.Cluster.Nodes)
+	assert.Equal(t, float64(5), gaugeValue(t, "tio_mqtt_jetstream_consumers"))
+	assert.Equal(t, float64(80000), gaugeValue(t, "tio_mqtt_jetstream_consumer_limit"))
+
+	// Error falls back cleanly to local node summary; not_created resets consumer gauge to 0.
+	cluster.err = assert.AnError
+	streams.info = nil
+	streams.err = nats.ErrStreamNotFound
+	m.sampleCtx(t.Context())
+	ov = m.Overview()
+	require.NotNil(t, ov.Cluster)
+	assert.Equal(t, 1, ov.Cluster.NodeCount)
+	assert.Equal(t, 12, ov.Cluster.Connections)
+	assert.True(t, ov.Cluster.Nodes[0].Local)
+	assert.Equal(t, float64(0), gaugeValue(t, "tio_mqtt_jetstream_consumers"))
 }

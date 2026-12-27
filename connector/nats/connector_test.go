@@ -402,4 +402,36 @@ func TestClusterConcurrentStart(t *testing.T) {
 			t.Fatalf("node %d MQTT publisher not initialized", i)
 		}
 	}
+
+	varzList, err := connectors[0].ClusterVarz(ctx)
+	if err != nil {
+		t.Fatalf("ClusterVarz failed: %v", err)
+	}
+	if len(varzList) != nodeCount {
+		t.Fatalf("ClusterVarz returned %d nodes, want %d", len(varzList), nodeCount)
+	}
+	seen := make(map[string]bool, nodeCount)
+	for _, v := range varzList {
+		if v.Version == "" || v.Connections < 0 {
+			t.Fatalf("ClusterVarz returned invalid varz for %q: version=%q conns=%d", v.Name, v.Version, v.Connections)
+		}
+		seen[v.Name] = true
+	}
+	for i := range nodeCount {
+		name := fmt.Sprintf("concurrent-node-%d", i)
+		if !seen[name] {
+			t.Fatalf("ClusterVarz missing node %q (got %v)", name, seen)
+		}
+	}
+}
+
+func TestClusterVarzSingleNode(t *testing.T) {
+	c := newTestConnector(t)
+	varzList, err := c.ClusterVarz(t.Context())
+	if err != nil {
+		t.Fatalf("ClusterVarz failed: %v", err)
+	}
+	if len(varzList) != 1 || varzList[0].ID == "" || varzList[0].Name == "" {
+		t.Fatalf("ClusterVarz unexpected single-node result: %+v", varzList)
+	}
 }

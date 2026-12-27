@@ -222,6 +222,42 @@ var (
 			Help: "Total number of shadow delta retry entries dropped due to pending limit",
 		},
 	)
+
+	// Embedded NATS cluster and JetStream consumer metrics.
+	MQTTClusterNodes = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "tio_mqtt_cluster_nodes",
+			Help: "Number of nodes observed in the embedded NATS cluster",
+		},
+	)
+
+	MQTTClusterConnections = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "tio_mqtt_cluster_connections",
+			Help: "Total number of client connections across observed NATS cluster nodes",
+		},
+	)
+
+	MQTTJetStreamConsumers = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "tio_mqtt_jetstream_consumers",
+			Help: "Current number of JetStream consumers on the $MQTT_msgs stream",
+		},
+	)
+
+	MQTTJetStreamConsumerLimit = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "tio_mqtt_jetstream_consumer_limit",
+			Help: "Effective consumer limit on the $MQTT_msgs stream (-1 means unlimited)",
+		},
+	)
+
+	MQTTConsumerCreateErrors = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Name: "tio_mqtt_consumer_create_errors_total",
+			Help: "Total number of embedded NATS errors when creating MQTT JetStream consumers",
+		},
+	)
 )
 
 func init() {
@@ -262,6 +298,13 @@ func init() {
 		ShadowDeltaRetryPending,
 		ShadowDeltaRetryAttempts,
 		ShadowDeltaRetryDropped,
+
+		// Embedded NATS cluster and JetStream consumer metrics
+		MQTTClusterNodes,
+		MQTTClusterConnections,
+		MQTTJetStreamConsumers,
+		MQTTJetStreamConsumerLimit,
+		MQTTConsumerCreateErrors,
 	)
 }
 

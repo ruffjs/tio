@@ -49,6 +49,13 @@ func TestMetricsEndpointExposesInternalQueueAndRuleSinkMetrics(t *testing.T) {
 	beforeDropped, _ := scrapeMetricValue(t, beforeRec.Body.String(), "tio_shadow_delta_retry_dropped_total")
 	ShadowDeltaRetryDropped.Inc()
 
+	MQTTClusterNodes.Set(3)
+	MQTTClusterConnections.Set(500)
+	MQTTJetStreamConsumers.Set(12)
+	MQTTJetStreamConsumerLimit.Set(80000)
+	beforeConsumerErrs, _ := scrapeMetricValue(t, beforeRec.Body.String(), "tio_mqtt_consumer_create_errors_total")
+	MQTTConsumerCreateErrors.Inc()
+
 	rec := httptest.NewRecorder()
 	metricsHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	require.Equal(t, http.StatusOK, rec.Code)
@@ -69,4 +76,12 @@ func TestMetricsEndpointExposesInternalQueueAndRuleSinkMetrics(t *testing.T) {
 	afterDropped, ok := scrapeMetricValue(t, body, "tio_shadow_delta_retry_dropped_total")
 	require.True(t, ok)
 	require.Equal(t, beforeDropped+1, afterDropped)
+
+	require.Contains(t, body, "tio_mqtt_cluster_nodes 3")
+	require.Contains(t, body, "tio_mqtt_cluster_connections 500")
+	require.Contains(t, body, "tio_mqtt_jetstream_consumers 12")
+	require.Contains(t, body, "tio_mqtt_jetstream_consumer_limit 80000")
+	afterConsumerErrs, ok := scrapeMetricValue(t, body, "tio_mqtt_consumer_create_errors_total")
+	require.True(t, ok)
+	require.Equal(t, beforeConsumerErrs+1, afterConsumerErrs)
 }

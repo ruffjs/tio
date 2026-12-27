@@ -172,6 +172,7 @@
     "sampledAt": "Sampled at",
     "onlineConnections": "Online connections",
     "onlineConnectionsNote": "Includes MQTT and NATS clients",
+    "currentNodeCount": "current {n}",
     "consumer": "$MQTT_msgs consumers",
     "notCreated": "Not created",
     "unlimited": "Unlimited",

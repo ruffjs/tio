@@ -177,6 +177,7 @@
     "sampledAt": "采样时间",
     "onlineConnections": "在线连接",
     "onlineConnectionsNote": "含 MQTT 与 NATS 客户端",
+    "currentNodeCount": "当前节点 {n}",
     "consumer": "$MQTT_msgs Consumer",
     "notCreated": "尚未创建",
     "unlimited": "不限",

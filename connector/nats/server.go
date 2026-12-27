@@ -9,9 +9,11 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"ruff.io/tio/config"
+	"ruff.io/tio/metrics"
 
 	server "github.com/nats-io/nats-server/v2/server"
 )
@@ -33,7 +35,11 @@ func (l brokerLogger) Warnf(format string, args ...any) {
 }
 
 func (l brokerLogger) Errorf(format string, args ...any) {
-	l.Error(fmt.Sprintf(format, args...))
+	msg := fmt.Sprintf(format, args...)
+	if strings.Contains(msg, "Unable to add JetStream consumer") {
+		metrics.MQTTConsumerCreateErrors.Inc()
+	}
+	l.Error(msg)
 }
 
 func (l brokerLogger) Fatalf(format string, args ...any) {

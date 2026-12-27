@@ -15,6 +15,7 @@ import (
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 	"github.com/nats-io/nats.go"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"ruff.io/tio/config"
 )
@@ -295,6 +296,32 @@ func TestMqttConsumerMemoryStorageOption(t *testing.T) {
 	opts, err = buildServerOptions(cfg, nil)
 	require.NoError(t, err)
 	require.False(t, opts.MQTT.ConsumerMemoryStorage)
+}
+
+func consumerCreateErrorCount(t *testing.T) float64 {
+	t.Helper()
+	mfs, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+	for _, mf := range mfs {
+		if mf.GetName() == "tio_mqtt_consumer_create_errors_total" {
+			if len(mf.GetMetric()) > 0 {
+				return mf.GetMetric()[0].GetCounter().GetValue()
+			}
+		}
+	}
+	return 0
+}
+
+func TestBrokerLoggerCountsConsumerCreateErrors(t *testing.T) {
+	var buf bytes.Buffer
+	logger := brokerLogger{Logger: slog.New(slog.NewTextHandler(&buf, nil))}
+	before := consumerCreateErrorCount(t)
+
+	logger.Errorf("unrelated broker error: %s", "boom")
+	require.Equal(t, before, consumerCreateErrorCount(t))
+
+	logger.Errorf("Unable to add JetStream consumer for subscription on %q: timeout", "tio.dev-1.down.*")
+	require.Equal(t, before+1, consumerCreateErrorCount(t))
 }
 
 func TestStoreDirUsed(t *testing.T) {
