@@ -20,7 +20,9 @@ import (
 
 const (
 	clusterRoutesTimeout  = 30 * time.Second
-	jetStreamReadyTimeout = 10 * time.Second
+	jetStreamReadyTimeout = 30 * time.Second
+	startupRetryTimeout   = 15 * time.Second
+	startupRetryInterval  = 500 * time.Millisecond
 	clusterPollInterval   = 200 * time.Millisecond
 )
 
@@ -187,7 +189,9 @@ func (c *Connector) waitForClusterReady(ctx context.Context) error {
 		slog.Warn("NATS cluster routes not formed before timeout, continuing",
 			"peers", countConnectedRoutePeers(srv), "routes", srv.NumRoutes(), "want", want)
 	}
-	ok, err = waitReady(ctx, jetStreamReadyTimeout, srv.JetStreamIsCurrent)
+	ok, err = waitReady(ctx, jetStreamReadyTimeout, func() bool {
+		return jetStreamClusterReady(srv)
+	})
 	if err != nil {
 		return err
 	}
@@ -195,6 +199,46 @@ func (c *Connector) waitForClusterReady(ctx context.Context) error {
 		slog.Warn("JetStream meta leader not current before timeout, continuing")
 	}
 	return nil
+}
+
+// jetStreamClusterReady verifies both that the local meta Raft node is
+// current and that a JetStream meta cluster leader is known. Checking Jsz
+// avoids a false positive during early startup when nats-server's
+// JetStreamIsCurrent returns true while js.cluster is still nil.
+func jetStreamClusterReady(srv *server.Server) bool {
+	if !srv.JetStreamIsCurrent() {
+		return false
+	}
+	jsz, err := srv.Jsz(nil)
+	return err == nil && jsz != nil && jsz.Meta != nil && jsz.Meta.Leader != ""
+}
+
+func retryStartup(ctx context.Context, timeout, interval time.Duration, op func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	lastErr := op()
+	if lastErr == nil {
+		return nil
+	}
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			return lastErr
+		case <-ticker.C:
+			if err := op(); err == nil {
+				return nil
+			} else {
+				lastErr = err
+			}
+		}
+	}
 }
 
 // countConnectedRoutePeers counts unique remote servers connected via routes.
@@ -403,7 +447,13 @@ func (c *Connector) startMqttPublisher(ctx context.Context) error {
 		c.cfg.MqttPublisher.Password,
 		pubTLS,
 	)
-	if err := pub.Connect(ctx); err != nil {
+	if err := retryStartup(ctx, startupRetryTimeout, startupRetryInterval, func() error {
+		err := pub.Connect(ctx)
+		if err != nil && ctx.Err() == nil {
+			slog.Warn("MQTT publisher connect failed, retrying", "error", err)
+		}
+		return err
+	}); err != nil {
 		return fmt.Errorf("connect mqtt publisher: %w", err)
 	}
 	c.mqttPub = pub

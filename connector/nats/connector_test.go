@@ -3,6 +3,7 @@ package nats
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"testing"
@@ -268,5 +269,137 @@ loop:
 	}
 	if got == 0 {
 		t.Fatal("no messages received")
+	}
+}
+
+func TestRetryStartup(t *testing.T) {
+	t.Run("immediate success", func(t *testing.T) {
+		calls := 0
+		err := retryStartup(t.Context(), time.Second, 10*time.Millisecond, func() error {
+			calls++
+			return nil
+		})
+		if err != nil || calls != 1 {
+			t.Fatalf("got err=%v calls=%d, want nil and 1", err, calls)
+		}
+	})
+
+	t.Run("transient then success", func(t *testing.T) {
+		calls := 0
+		transient := errors.New("temporary unavailable")
+		err := retryStartup(t.Context(), time.Second, 10*time.Millisecond, func() error {
+			calls++
+			if calls < 3 {
+				return transient
+			}
+			return nil
+		})
+		if err != nil || calls != 3 {
+			t.Fatalf("got err=%v calls=%d, want nil and 3", err, calls)
+		}
+	})
+
+	t.Run("timeout returns last error", func(t *testing.T) {
+		want := errors.New("still unavailable")
+		err := retryStartup(t.Context(), 50*time.Millisecond, 10*time.Millisecond, func() error {
+			return want
+		})
+		if !errors.Is(err, want) {
+			t.Fatalf("got err=%v, want %v", err, want)
+		}
+	})
+
+	t.Run("canceled context", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		calls := 0
+		err := retryStartup(ctx, time.Second, 10*time.Millisecond, func() error {
+			calls++
+			return errors.New("boom")
+		})
+		if !errors.Is(err, context.Canceled) || calls != 0 {
+			t.Fatalf("got err=%v calls=%d, want context.Canceled and 0", err, calls)
+		}
+	})
+}
+
+func TestClusterConcurrentStart(t *testing.T) {
+	const nodeCount = 3
+	ports := make([]int, nodeCount)
+	listeners := make([]net.Listener, nodeCount)
+	for i := range nodeCount {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen node %d: %v", i, err)
+		}
+		listeners[i] = ln
+		ports[i] = ln.Addr().(*net.TCPAddr).Port
+	}
+	for _, ln := range listeners {
+		_ = ln.Close()
+	}
+
+	connectors := make([]*Connector, nodeCount)
+	for i := range nodeCount {
+		cfg := testConnectorConfig(t)
+		cfg.Server.ServerName = fmt.Sprintf("concurrent-node-%d", i)
+		cfg.Server.ClusterName = "tio-concurrent-start-test"
+		cfg.Server.ClusterPort = ports[i]
+		cfg.Server.ClusterAdvertise = fmt.Sprintf("127.0.0.1:%d", ports[i])
+		cfg.Server.ClusterUser = "$tio-route"
+		cfg.Server.ClusterPassword = "route-secret"
+		cfg.Server.MqttStreamReplicas = nodeCount
+		cfg.Server.PresenceReplicas = nodeCount
+		cfg.Server.Routes = nil
+		for j := range nodeCount {
+			if j == i {
+				continue
+			}
+			cfg.Server.Routes = append(cfg.Server.Routes, fmt.Sprintf("nats://127.0.0.1:%d", ports[j]))
+		}
+		c, err := NewConnector(cfg, testDeviceCodec(t), "dual")
+		if err != nil {
+			t.Fatalf("NewConnector node %d: %v", i, err)
+		}
+		if err := c.ConfigureAuth(allowAllAuthzFn, nil); err != nil {
+			t.Fatalf("ConfigureAuth node %d: %v", i, err)
+		}
+		connectors[i] = c
+	}
+	t.Cleanup(func() {
+		for _, c := range connectors {
+			_ = c.Shutdown()
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	errs := make([]error, nodeCount)
+	var wg sync.WaitGroup
+	for i := range nodeCount {
+		wg.Go(func() {
+			errs[i] = connectors[i].Start(ctx)
+		})
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("node %d Start failed: %v", i, err)
+		}
+		srv := connectors[i].Server().Server()
+		if peers := countConnectedRoutePeers(srv); peers != nodeCount-1 {
+			t.Fatalf("node %d connected peers = %d, want %d", i, peers, nodeCount-1)
+		}
+		if !jetStreamClusterReady(srv) {
+			t.Fatalf("node %d JetStream cluster not ready after Start", i)
+		}
+		if connectors[i].kv == nil {
+			t.Fatalf("node %d presence KV not initialized", i)
+		}
+		if connectors[i].mqttPub == nil {
+			t.Fatalf("node %d MQTT publisher not initialized", i)
+		}
 	}
 }

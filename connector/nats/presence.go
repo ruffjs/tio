@@ -114,12 +114,19 @@ type sysDisconnectEvent struct {
 }
 
 func (c *Connector) initPresence() error {
-	kv, err := c.js.CreateKeyValue(&nats.KeyValueConfig{
-		Bucket:   presenceKVBucket,
-		History:  5,
-		Replicas: c.cfg.Server.PresenceReplicas,
-	})
-	if err != nil {
+	var kv nats.KeyValue
+	if err := retryStartup(c.ctx, startupRetryTimeout, startupRetryInterval, func() error {
+		var err error
+		kv, err = c.js.CreateKeyValue(&nats.KeyValueConfig{
+			Bucket:   presenceKVBucket,
+			History:  5,
+			Replicas: c.cfg.Server.PresenceReplicas,
+		})
+		if err != nil && c.ctx.Err() == nil {
+			slog.Warn("create presence KV bucket failed, retrying", "error", err)
+		}
+		return err
+	}); err != nil {
 		return fmt.Errorf("create presence KV bucket: %w", err)
 	}
 	c.kv = kv

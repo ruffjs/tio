@@ -11,6 +11,7 @@ import (
 )
 
 const (
+	mqttConnectTimeout = 5 * time.Second
 	mqttPublishTimeout = 5 * time.Second
 	mqttQuiesceMs      = 250
 )
@@ -48,6 +49,8 @@ func (p *mqttPublisher) Connect(ctx context.Context) error {
 
 	opts := mqtt.NewClientOptions().
 		AddBroker(brokerURL).
+		SetProtocolVersion(4).
+		SetConnectTimeout(mqttConnectTimeout).
 		SetClientID(clientID).
 		SetUsername(p.user).
 		SetPassword(p.password).
@@ -67,6 +70,7 @@ func (p *mqttPublisher) Connect(ctx context.Context) error {
 		return ctx.Err()
 	case <-token.Done():
 		if token.Error() != nil {
+			c.Disconnect(0)
 			return fmt.Errorf("mqtt publisher connect: %w", token.Error())
 		}
 	}
