@@ -269,14 +269,14 @@ func parseRoutes(routes []string, clusterUser, clusterPassword string) ([]*url.U
 }
 
 func buildTLSConfig(cfg config.NatsTLSConfig) (*tls.Config, error) {
-	cert, err := tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
+	reloader, err := newCertReloader(cfg.CertFile, cfg.KeyFile, defaultTLSCertCheckInterval)
 	if err != nil {
-		return nil, fmt.Errorf("load key pair: %w", err)
+		return nil, err
 	}
 
 	tlsCfg := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS12,
+		GetCertificate: reloader.GetCertificate,
+		MinVersion:     tls.VersionTLS12,
 	}
 
 	if cfg.CAFile != "" {
@@ -350,11 +350,11 @@ func buildMqttPublisherTLSConfig(cfg config.NatsTLSConfig) (*tls.Config, error) 
 	}
 
 	if cfg.CertFile != "" && cfg.KeyFile != "" {
-		cert, err := tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
+		reloader, err := newCertReloader(cfg.CertFile, cfg.KeyFile, defaultTLSCertCheckInterval)
 		if err != nil {
 			return nil, fmt.Errorf("load client cert/key: %w", err)
 		}
-		tlsCfg.Certificates = []tls.Certificate{cert}
+		tlsCfg.GetClientCertificate = reloader.GetClientCertificate
 	}
 
 	return tlsCfg, nil
