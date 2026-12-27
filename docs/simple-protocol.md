@@ -39,7 +39,7 @@ tio/{thingId}/data           设备 -> 消费者
 | 方向 | MQTT Topic | QoS | NATS Subject |
 |---|---|---:|---|
 | 设备 -> Tio | `tio/{thingId}/up/{type}` | 1 | `tio.{thingId}.up.{type}` |
-| Tio -> 设备 | `tio/{thingId}/down/{type}` | 1 | `tio.{thingId}.down.{type}` |
+| Tio -> 设备 | `tio/{thingId}/down/{type}` | 0 / 1 | `tio.{thingId}.down.{type}` |
 | 设备 -> 消费者 | `tio/{thingId}/event` | 1 | `tio.{thingId}.event` |
 | 设备 -> 消费者 | `tio/{thingId}/data` | 0 | `tio.{thingId}.data` |
 
@@ -57,7 +57,9 @@ subscribe:
 
 网关只能按相同方向访问已绑定设备的 Topic。
 
-控制消息使用 QoS 1，不使用 Retain；`{type}` 使用小写下划线命名，每种类型对应固定的 Payload 格式。转发、存储和诊断时应同时保留 Topic 或 type 与 Payload。
+控制消息不使用 Retain；`{type}` 使用小写下划线命名，每种类型对应固定的 Payload 格式。转发、存储和诊断时应同时保留 Topic 或 type 与 Payload。
+
+> **集群部署订阅 QoS 建议**：服务端向 `tio/{thingId}/down/{type}` 发布时使用 QoS 1，但在内嵌 NATS JetStream 集群部署下，**推荐设备端以 QoS 0 订阅 `tio/{thingId}/down/+`**，并在断线重连时加入随机退避抖动（jitter）。原因是 NATS 内嵌 MQTT 会为每个 QoS 1 订阅在 `$MQTT_msgs` 上创建一个经过 Raft 复制的持久化消费者；当节点故障引发大量设备同时重连订阅时，并发创建消费者可能触发超时并静默丢失下行订阅（`SUBACK` 未必返回失败）。改为 QoS 0 订阅后，下行消息走纯内存 NATS pub/sub 路由，零消费者开销，可靠性由协议应用层保障（`shadow_desired` 的 `30s/90s/270s` 重试与重连 `shadow_get` 对账、`method_req` 同步超时重试、`shadow_get`/`shadow_update`/`ntp_req` 请求-响应）。设备事件上行 `tio/{thingId}/event` 仍应使用 **QoS 1**。
 
 ## Presence
 
@@ -186,7 +188,7 @@ Topic：`tio/{thingId}/down/shadow_desired`
 
 在线设备首次 `shadow_desired` 丢失时，服务端会按退避（默认开启，可通过 `shadow.deltaRetryEnabled` 关闭；首次约 30s，随后 90s、270s，最多 3 次）重发当前仍未收敛（`desired != reported`）的顶层属性，重发使用 Shadow 文档的最新 `version` 和完整顶层 `desired[name]`。设备端需按属性维度 `(name, version)` 幂等处理：仅忽略该 `name` 严格更旧的版本；重复收到相同 `(name, version, value)` 时幂等应用并重新上报；同一 `version` 下的新 `name` 必须正常处理。
 
-通知使用 QoS 1、Retain=false。设备上线或重连后通过 `shadow_get` 获取完整 desired 和 reported。设备上报继续使用 `shadow_update` 的增量合并规则；删除嵌套 reported 字段需显式传 `null`。
+服务端以 QoS 1、Retain=false 发布该通知；当设备端以 QoS 0 订阅 `tio/{thingId}/down/+` 时，仍由上述 delta 重试退避与上线/重连后的 `shadow_get` 保证最终收敛。设备上线或重连后通过 `shadow_get` 获取完整 desired 和 reported。设备上报继续使用 `shadow_update` 的增量合并规则；删除嵌套 reported 字段需显式传 `null`。
 
 ## Method
 
