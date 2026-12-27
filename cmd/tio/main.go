@@ -333,39 +333,56 @@ const mysqlMigrateLockName = "tio_auto_migrate"
 const mysqlMigrateLockTimeoutSec = 60
 
 func autoMigrate(conn *gorm.DB) {
-	run := func(tx *gorm.DB) error {
-		return tx.AutoMigrate(
-			&thing.Entity{},
-			&shadow.Entity{},
-			&shadow.ConnStatusEntity{},
-		)
-	}
-	var err error
-	if conn.Dialector.Name() == "mysql" {
-		// Serialize schema migration across simultaneously starting cluster nodes
-		// using a session-scoped MySQL advisory lock on a single pinned connection.
-		err = conn.Connection(func(tx *gorm.DB) error {
-			var locked sql.NullInt64
-			if err := tx.Raw("SELECT GET_LOCK(?, ?)", mysqlMigrateLockName, mysqlMigrateLockTimeoutSec).Scan(&locked).Error; err != nil {
-				return fmt.Errorf("acquire mysql migration lock: %w", err)
-			}
-			if !locked.Valid || locked.Int64 != 1 {
-				return fmt.Errorf("timed out acquiring mysql migration lock %q", mysqlMigrateLockName)
-			}
-			defer func() {
-				if err := tx.Exec("SELECT RELEASE_LOCK(?)", mysqlMigrateLockName).Error; err != nil {
-					slog.Warn("release mysql migration lock", "error", err)
-				}
-			}()
-			return run(tx)
-		})
-	} else {
-		err = run(conn)
-	}
-	if err != nil {
+	if err := autoMigrateDB(conn); err != nil {
 		log.Fatalf("auto migrate db error: %v", err)
 	}
 	time.Sleep(time.Millisecond * 100)
+}
+
+func autoMigrateDB(conn *gorm.DB) error {
+	if conn.Dialector.Name() == "mysql" {
+		// Serialize schema migration across simultaneously starting cluster nodes
+		// using a session-scoped MySQL advisory lock on a single pinned connection.
+		return runAutoMigrateWithLock(
+			conn,
+			"SELECT GET_LOCK(?, ?)",
+			[]any{mysqlMigrateLockName, mysqlMigrateLockTimeoutSec},
+			"SELECT RELEASE_LOCK(?)",
+			[]any{mysqlMigrateLockName},
+		)
+	}
+	return runAutoMigrateModels(conn)
+}
+
+func runAutoMigrateModels(tx *gorm.DB) error {
+	return tx.AutoMigrate(
+		&thing.Entity{},
+		&shadow.Entity{},
+		&shadow.ConnStatusEntity{},
+	)
+}
+
+func runAutoMigrateWithLock(conn *gorm.DB, acquireSQL string, acquireArgs []any, releaseSQL string, releaseArgs []any) error {
+	return conn.Connection(func(tx *gorm.DB) error {
+		// Connection passes a single-use *gorm.DB (clone == 0). Without NewDB,
+		// Scan(&locked) mutates tx.Statement.Table to "null_int64" and pollutes
+		// subsequent AutoMigrate calls on tx. NewDB (clone == 1) gives each call
+		// a clean Statement while keeping the same pinned *sql.Conn.
+		tx = tx.Session(&gorm.Session{NewDB: true})
+		var locked sql.NullInt64
+		if err := tx.Raw(acquireSQL, acquireArgs...).Scan(&locked).Error; err != nil {
+			return fmt.Errorf("acquire mysql migration lock: %w", err)
+		}
+		if !locked.Valid || locked.Int64 != 1 {
+			return fmt.Errorf("timed out acquiring mysql migration lock %q", mysqlMigrateLockName)
+		}
+		defer func() {
+			if err := tx.Exec(releaseSQL, releaseArgs...).Error; err != nil {
+				slog.Warn("release mysql migration lock", "error", err)
+			}
+		}()
+		return runAutoMigrateModels(tx)
+	})
 }
 
 func newDb(cfg config.Config) *gorm.DB {
