@@ -42,6 +42,10 @@ const (
 	ConnectorMqttEmbed = "embed"
 	// ConnectorNats NATS connector
 	ConnectorNats = "nats"
+
+	// NATS connector modes
+	NatsModeEmbedded = "embedded"
+	NatsModeExternal = "external"
 )
 
 type UserPassword struct {
@@ -243,11 +247,37 @@ type EmqxAdapterConfig struct {
 }
 
 type NatsConfig struct {
-	Server        NatsServerConfig `json:"server"`
-	AppClient     NatsClientConfig `json:"appClient"`
-	SystemClient  NatsClientConfig `json:"systemClient"`
-	MqttPublisher NatsClientConfig `json:"mqttPublisher"`
-	SuperUsers    []UserPassword   `json:"superUsers"`
+	Mode          string             `json:"mode"`
+	Server        NatsServerConfig   `json:"server"`
+	External      NatsExternalConfig `json:"external"`
+	AppClient     NatsClientConfig   `json:"appClient"`
+	SystemClient  NatsClientConfig   `json:"systemClient"`
+	AuthClient    NatsClientConfig   `json:"authClient"`
+	MqttPublisher NatsClientConfig   `json:"mqttPublisher"`
+	SuperUsers    []UserPassword     `json:"superUsers"`
+}
+
+func (c NatsConfig) IsExternal() bool {
+	return c.Mode == NatsModeExternal
+}
+
+func (c NatsConfig) EffectiveDefaultMaxConsumers() int {
+	if c.IsExternal() {
+		return c.External.JetStreamDefaultMaxConsumers
+	}
+	return c.Server.JetStreamDefaultMaxConsumers
+}
+
+type NatsExternalConfig struct {
+	URLs                         []string `json:"urls"`
+	MqttURL                      string   `json:"mqttUrl"`
+	AuthIssuerSeed               string   `json:"-"`
+	AuthIssuerSeedFile           string   `json:"authIssuerSeedFile"`
+	AuthXKeySeed                 string   `json:"-"`
+	AuthXKeySeedFile             string   `json:"authXKeySeedFile"`
+	PresenceReplicas             int      `json:"presenceReplicas"`
+	JetStreamDefaultMaxConsumers int      `json:"jetStreamDefaultMaxConsumers"`
+	InstanceID                   string   `json:"instanceId"`
 }
 
 type NatsServerConfig struct {
@@ -290,12 +320,71 @@ type NatsClientConfig struct {
 }
 
 type NatsTLSClientConfig struct {
-	CAFile   string `json:"caFile"`
-	CertFile string `json:"certFile"`
-	KeyFile  string `json:"keyFile"`
+	CAFile     string `json:"caFile"`
+	CertFile   string `json:"certFile"`
+	KeyFile    string `json:"keyFile"`
+	ServerName string `json:"serverName"`
 }
 
 func ValidateNatsConfig(cfg NatsConfig, dbType string) error {
+	switch cfg.Mode {
+	case "", NatsModeEmbedded:
+		return validateEmbeddedNatsConfig(cfg, dbType)
+	case NatsModeExternal:
+		return validateExternalNatsConfig(cfg)
+	default:
+		return fmt.Errorf("nats mode must be %q or %q, got %q", NatsModeEmbedded, NatsModeExternal, cfg.Mode)
+	}
+}
+
+func validateExternalNatsConfig(cfg NatsConfig) error {
+	ext := cfg.External
+	if len(ext.URLs) == 0 {
+		return fmt.Errorf("nats external.urls must not be empty")
+	}
+	for i, u := range ext.URLs {
+		if u == "" {
+			return fmt.Errorf("nats external.urls[%d] must not be empty", i)
+		}
+	}
+	if ext.MqttURL == "" {
+		return fmt.Errorf("nats external.mqttUrl must not be empty")
+	}
+	if ext.AuthIssuerSeed == "" && ext.AuthIssuerSeedFile == "" {
+		return fmt.Errorf("nats external requires authIssuerSeed or authIssuerSeedFile")
+	}
+	switch ext.PresenceReplicas {
+	case 0, 1, 3:
+	default:
+		return fmt.Errorf("nats external.presenceReplicas must be 1 or 3, got %d", ext.PresenceReplicas)
+	}
+	if ext.JetStreamDefaultMaxConsumers < -1 {
+		return fmt.Errorf("nats external.jetStreamDefaultMaxConsumers must be -1, 0, or positive")
+	}
+	if cfg.AppClient.User == "" || cfg.AppClient.Password == "" {
+		return fmt.Errorf("nats appClient user and password must not be empty")
+	}
+	if cfg.SystemClient.User == "" || cfg.SystemClient.Password == "" {
+		return fmt.Errorf("nats systemClient user and password must not be empty")
+	}
+	if cfg.AuthClient.User == "" || cfg.AuthClient.Password == "" {
+		return fmt.Errorf("nats authClient user and password must not be empty")
+	}
+	if cfg.MqttPublisher.User == "" || cfg.MqttPublisher.Password == "" {
+		return fmt.Errorf("nats mqttPublisher user and password must not be empty")
+	}
+	for _, u := range cfg.SuperUsers {
+		if u.Name == "" {
+			return fmt.Errorf("nats superUsers[].name must not be empty")
+		}
+		if u.Password == "" {
+			return fmt.Errorf("nats superUsers[%q].password must not be empty", u.Name)
+		}
+	}
+	return nil
+}
+
+func validateEmbeddedNatsConfig(cfg NatsConfig, dbType string) error {
 	s := cfg.Server
 	isMultiNode := len(s.Routes) > 0
 

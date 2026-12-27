@@ -1,12 +1,15 @@
 package nats
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -19,6 +22,7 @@ import (
 
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nkeys"
 )
 
 const (
@@ -30,11 +34,13 @@ const (
 )
 
 type Connector struct {
-	cfg        config.NatsConfig
-	natsSvr    *NatsServer
-	auth       *NatsAuthenticator
-	mqttPub    *mqttPublisher
-	mqttPubPtr atomic.Pointer[mqttPublisher]
+	cfg         config.NatsConfig
+	natsSvr     *NatsServer
+	auth        *NatsAuthenticator
+	authCallout *authCalloutService
+	mqttPub     *mqttPublisher
+	mqttPubPtr  atomic.Pointer[mqttPublisher]
+	instanceID  string
 
 	natsConn         *nats.Conn
 	sysConn          *nats.Conn
@@ -134,6 +140,9 @@ func (c *Connector) Start(ctx context.Context) error {
 	}
 	if c.started {
 		return errors.New("connector already started")
+	}
+	if c.cfg.IsExternal() {
+		return c.startExternal(ctx)
 	}
 	if c.natsSvr != nil {
 		return errors.New("server already started: use StartClients to continue")
@@ -369,6 +378,181 @@ func (c *Connector) startServerAndClients(ctx context.Context) error {
 	return nil
 }
 
+func (c *Connector) startExternal(ctx context.Context) error {
+	hostname, _ := os.Hostname()
+	c.instanceID = cmp.Or(c.cfg.External.InstanceID, hostname, "tio-external")
+
+	if err := c.connectExternalClients(); err != nil {
+		c.cleanupLocked()
+		return err
+	}
+
+	if err := retryStartup(ctx, startupRetryTimeout, startupRetryInterval, func() error {
+		_, err := c.js.AccountInfo()
+		if err != nil && ctx.Err() == nil {
+			slog.Warn("waiting for external JetStream readiness", "error", err)
+		}
+		return err
+	}); err != nil {
+		c.cleanupLocked()
+		return fmt.Errorf("wait for external JetStream ready: %w", err)
+	}
+
+	issuerKP, err := loadNKeySeed(c.cfg.External.AuthIssuerSeed, c.cfg.External.AuthIssuerSeedFile, 'A')
+	if err != nil {
+		c.cleanupLocked()
+		return fmt.Errorf("load auth callout issuer seed: %w", err)
+	}
+	var xkp nkeys.KeyPair
+	if c.cfg.External.AuthXKeySeed != "" || c.cfg.External.AuthXKeySeedFile != "" {
+		xkp, err = loadNKeySeed(c.cfg.External.AuthXKeySeed, c.cfg.External.AuthXKeySeedFile, 'X')
+		if err != nil {
+			c.cleanupLocked()
+			return fmt.Errorf("load auth callout xkey seed: %w", err)
+		}
+	}
+
+	callout, err := startAuthCallout(ctx, c.cfg.External.URLs, c.cfg.AuthClient, issuerKP, xkp, c.auth)
+	if err != nil {
+		c.cleanupLocked()
+		return fmt.Errorf("start auth callout service: %w", err)
+	}
+	c.authCallout = callout
+
+	if err := c.startExternalMqttPublisher(ctx); err != nil {
+		c.cleanupLocked()
+		return err
+	}
+
+	c.ctx, c.cancel = context.WithCancel(ctx)
+	if err := c.initPresence(); err != nil {
+		c.cleanupLocked()
+		return err
+	}
+
+	c.started = true
+	slog.Info("External NATS connector ready",
+		"instanceId", c.instanceID,
+		"urls", c.cfg.External.URLs,
+		"mqttUrl", c.cfg.External.MqttURL,
+		"presenceReplicas", c.presenceReplicas(),
+	)
+	return nil
+}
+
+func (c *Connector) connectExternalClients() error {
+	urls := strings.Join(c.cfg.External.URLs, ",")
+
+	appOpts := []nats.Option{
+		nats.Name("tio-app-" + c.instanceID),
+		nats.UserInfo(c.cfg.AppClient.User, c.cfg.AppClient.Password),
+		nats.MaxReconnects(-1),
+		nats.ReconnectWait(500 * time.Millisecond),
+		nats.Timeout(5 * time.Second),
+	}
+	if tlsOpt, err := natsClientTLSOptions(c.cfg.AppClient.TLS); err != nil {
+		return fmt.Errorf("build app client TLS: %w", err)
+	} else if tlsOpt != nil {
+		appOpts = append(appOpts, tlsOpt)
+	}
+	appConn, err := nats.Connect(urls, appOpts...)
+	if err != nil {
+		return fmt.Errorf("connect external app client: %w", err)
+	}
+	c.natsConn = appConn
+
+	sysOpts := []nats.Option{
+		nats.Name("tio-sys-" + c.instanceID),
+		nats.UserInfo(c.cfg.SystemClient.User, c.cfg.SystemClient.Password),
+		nats.MaxReconnects(-1),
+		nats.ReconnectWait(500 * time.Millisecond),
+		nats.Timeout(5 * time.Second),
+		nats.ReconnectHandler(func(nc *nats.Conn) {
+			if err := nc.FlushTimeout(2 * time.Second); err != nil {
+				slog.Error("restore presence subscriptions", "error", err)
+				return
+			}
+			select {
+			case c.presenceReconnect <- struct{}{}:
+			default:
+			}
+		}),
+	}
+	if tlsOpt, err := natsClientTLSOptions(c.cfg.SystemClient.TLS); err != nil {
+		appConn.Close()
+		return fmt.Errorf("build sys client TLS: %w", err)
+	} else if tlsOpt != nil {
+		sysOpts = append(sysOpts, tlsOpt)
+	}
+	sysConn, err := nats.Connect(urls, sysOpts...)
+	if err != nil {
+		appConn.Close()
+		return fmt.Errorf("connect external sys client: %w", err)
+	}
+	c.sysConn = sysConn
+
+	js, err := appConn.JetStream()
+	if err != nil {
+		sysConn.Close()
+		appConn.Close()
+		return fmt.Errorf("get external jetstream context: %w", err)
+	}
+	c.js = js
+	return nil
+}
+
+func (c *Connector) startExternalMqttPublisher(ctx context.Context) error {
+	var pubTLS *tls.Config
+	tlsCfg := c.cfg.MqttPublisher.TLS
+	if tlsCfg.CAFile != "" || tlsCfg.CertFile != "" || tlsCfg.KeyFile != "" || tlsCfg.ServerName != "" {
+		tc := &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			ServerName: tlsCfg.ServerName,
+		}
+		if tlsCfg.CAFile != "" {
+			caPEM, err := os.ReadFile(tlsCfg.CAFile)
+			if err != nil {
+				return fmt.Errorf("read MQTT publisher CA file %q: %w", tlsCfg.CAFile, err)
+			}
+			pool := x509.NewCertPool()
+			if !pool.AppendCertsFromPEM(caPEM) {
+				return fmt.Errorf("invalid MQTT publisher CA PEM in %q", tlsCfg.CAFile)
+			}
+			tc.RootCAs = pool
+		}
+		if tlsCfg.CertFile != "" || tlsCfg.KeyFile != "" {
+			cert, err := tls.LoadX509KeyPair(tlsCfg.CertFile, tlsCfg.KeyFile)
+			if err != nil {
+				return fmt.Errorf("load MQTT publisher client cert: %w", err)
+			}
+			tc.Certificates = []tls.Certificate{cert}
+		}
+		pubTLS = tc
+	} else if strings.HasPrefix(c.cfg.External.MqttURL, "ssl://") || strings.HasPrefix(c.cfg.External.MqttURL, "tls://") || strings.HasPrefix(c.cfg.External.MqttURL, "tcps://") {
+		pubTLS = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+
+	pub := newMqttPublisherURL(
+		c.instanceID,
+		c.cfg.External.MqttURL,
+		c.cfg.MqttPublisher.User,
+		c.cfg.MqttPublisher.Password,
+		pubTLS,
+	)
+	if err := retryStartup(ctx, startupRetryTimeout, startupRetryInterval, func() error {
+		err := pub.Connect(ctx)
+		if err != nil && ctx.Err() == nil {
+			slog.Warn("external MQTT publisher connect failed, retrying", "error", err)
+		}
+		return err
+	}); err != nil {
+		return fmt.Errorf("connect external mqtt publisher: %w", err)
+	}
+	c.mqttPub = pub
+	c.mqttPubPtr.Store(pub)
+	return nil
+}
+
 func (c *Connector) startServer() (*server.Account, error) {
 	svr, err := StartNatsServer(c.cfg.Server, c.auth)
 	if err != nil {
@@ -484,6 +668,10 @@ func (c *Connector) cleanupLocked() error {
 		c.cancel()
 		c.cancel = nil
 	}
+	if c.authCallout != nil {
+		c.authCallout.Close()
+		c.authCallout = nil
+	}
 	if c.mqttPub != nil {
 		c.mqttPub.Disconnect()
 		c.mqttPubPtr.Store(nil)
@@ -580,21 +768,29 @@ func publishWith(pub *mqttPublisher, topic string, qos byte, retained bool, payl
 	return pub.Publish(topic, qos, retained, payload)
 }
 
+func (c *Connector) isExternal() bool {
+	return c.cfg.IsExternal()
+}
+
 func (c *Connector) IsCluster() bool {
+	if c.isExternal() {
+		return len(c.cfg.External.URLs) > 1 || c.cfg.External.PresenceReplicas > 1
+	}
 	return len(c.cfg.Server.Routes) > 0 || c.cfg.Server.ClusterPort != 0
 }
 
-type sysVarzEnvelope struct {
-	Server struct {
-		Name string `json:"name"`
-		ID   string `json:"id"`
-	} `json:"server"`
-	Data struct {
-		ID          string `json:"server_id"`
-		Name        string `json:"server_name"`
-		Version     string `json:"version"`
-		Connections int    `json:"connections"`
-	} `json:"data"`
+// MonitorServer returns the broker.Server backend for either embedded or external mode.
+func (c *Connector) MonitorServer() interface {
+	Varz(opts *server.VarzOptions) (*server.Varz, error)
+	Connz(opts *server.ConnzOptions) (*server.Connz, error)
+} {
+	if c.isExternal() {
+		return &externalMonitorBackend{connector: c}
+	}
+	if c.natsSvr == nil {
+		return nil
+	}
+	return c.natsSvr.Server()
 }
 
 // ClusterVarz gathers Varz snapshots from all reachable cluster nodes via the
@@ -603,6 +799,9 @@ func (c *Connector) ClusterVarz(ctx context.Context) ([]*server.Varz, error) {
 	c.presenceMu.RLock()
 	srv, sys := c.natsSvr, c.sysConn
 	c.presenceMu.RUnlock()
+	if c.isExternal() {
+		return sysPingVarz(ctx, sys)
+	}
 	if srv == nil {
 		return nil, server.ErrServerNotRunning
 	}
@@ -643,7 +842,7 @@ func (c *Connector) ClusterVarz(ctx context.Context) ([]*server.Varz, error) {
 		if err != nil {
 			break
 		}
-		var env sysVarzEnvelope
+		var env sysVarzFullEnvelope
 		if err := json.Unmarshal(msg.Data, &env); err != nil {
 			continue
 		}

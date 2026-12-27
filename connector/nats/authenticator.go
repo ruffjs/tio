@@ -136,6 +136,23 @@ func (a *NatsAuthenticator) registerInternalMqttPublisher(c server.ClientAuthent
 	return true
 }
 
+func (a *NatsAuthenticator) authenticateDynamicThing(authCtx connector.AuthContext) (connector.AuthResult, bool) {
+	if authCtx.Username == "" && authCtx.Password == "" && !authCtx.HasClientCert {
+		slog.Debug("NATS anonymous connection rejected")
+		return connector.AuthResult{}, false
+	}
+	if a.authzFn == nil {
+		return connector.AuthResult{}, false
+	}
+	result, ok := a.authzFn(authCtx)
+	if !ok {
+		slog.Info("NATS dynamic thing auth failed", "user", authCtx.Username)
+		return connector.AuthResult{}, false
+	}
+	slog.Info("NATS dynamic thing authenticated", "thingId", result.Principal, "method", result.AuthMethod)
+	return result, true
+}
+
 func (a *NatsAuthenticator) registerDynamicThing(c server.ClientAuthentication, username, password string) bool {
 	if username == "" && password == "" {
 		slog.Debug("NATS anonymous connection rejected")
@@ -153,15 +170,12 @@ func (a *NatsAuthenticator) registerDynamicThing(c server.ClientAuthentication, 
 		CertCN:           certCN,
 	}
 
-	result, ok := a.authzFn(authCtx)
+	result, ok := a.authenticateDynamicThing(authCtx)
 	if !ok {
-		slog.Info("NATS dynamic thing auth failed", "user", username)
 		return false
 	}
 
 	thingId := result.Principal
-	slog.Info("NATS dynamic thing authenticated", "thingId", thingId, "method", result.AuthMethod)
-
 	perms := a.thingPermissions(thingId, result.AuthMethod == "superuser-password")
 	user := &server.User{
 		Username:    thingId,

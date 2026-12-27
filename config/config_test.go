@@ -74,6 +74,12 @@ func TestLoadConfigErrors(t *testing.T) {
 		{"unknown NATS option", "connector:\n  natsConfigFile: nats.yaml\n", "server:\n  mqttPrt: 1884\n", "decode NATS config"},
 		{"invalid consumer limit", "connector:\n  natsConfigFile: nats.yaml\n", "server:\n  jetStreamDefaultMaxConsumers: -2\n", "jetStreamDefaultMaxConsumers"},
 		{"invalid single-node replicas", "connector:\n  natsConfigFile: nats.yaml\n", "server:\n  mqttStreamReplicas: 3\n", "single-node mqttStreamReplicas"},
+		{"invalid nats mode", "connector:\n  natsConfigFile: nats.yaml\n", "mode: bogus\n", "nats mode must be"},
+		{"external missing urls", "connector:\n  natsConfigFile: nats.yaml\n", "mode: external\n", "external.urls"},
+		{"external missing mqttUrl", "connector:\n  natsConfigFile: nats.yaml\n", "mode: external\nexternal:\n  urls: [nats://127.0.0.1:4222]\n", "external.mqttUrl"},
+		{"external missing issuer seed", "connector:\n  natsConfigFile: nats.yaml\n", "mode: external\nexternal:\n  urls: [nats://127.0.0.1:4222]\n  mqttUrl: tcp://127.0.0.1:1883\n", "authIssuerSeed"},
+		{"external missing authClient", "connector:\n  natsConfigFile: nats.yaml\n", "mode: external\nexternal:\n  urls: [nats://127.0.0.1:4222]\n  mqttUrl: tcp://127.0.0.1:1883\n  authIssuerSeed: SAAEXAMPLE\n", "authClient"},
+		{"external invalid replicas", "connector:\n  natsConfigFile: nats.yaml\n", "mode: external\nexternal:\n  urls: [nats://127.0.0.1:4222]\n  mqttUrl: tcp://127.0.0.1:1883\n  authIssuerSeed: SAAEXAMPLE\n  presenceReplicas: 2\nauthClient:\n  user: $tio-auth\n  password: secret\n", "presenceReplicas"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -115,6 +121,37 @@ func TestLoadNatsDefaultsFile(t *testing.T) {
 	defaults, err := LoadConfigFile("../config.yaml")
 	require.NoError(t, err)
 	require.Equal(t, defaults.Connector.Nats, cfg.Connector.Nats)
+}
+
+func TestLoadExternalNatsConfig(t *testing.T) {
+	dir := t.TempDir()
+	main := filepath.Join(dir, "config.yaml")
+	nats := filepath.Join(dir, "nats.yaml")
+	require.NoError(t, os.WriteFile(main, []byte("connector:\n  type: nats\n  natsConfigFile: ./nats.yaml\n"), 0600))
+	require.NoError(t, os.WriteFile(nats, []byte(`mode: external
+external:
+  urls:
+    - nats://127.0.0.1:4222
+    - nats://127.0.0.1:4223
+  mqttUrl: tcp://127.0.0.1:1883
+  authIssuerSeed: SAAEXAMPLE
+  presenceReplicas: 3
+  jetStreamDefaultMaxConsumers: 50000
+  instanceId: tio-stateless-1
+authClient:
+  user: $tio-auth
+  password: auth-password
+mqttPublisher:
+  tls:
+    serverName: mqtt.example.test
+`), 0600))
+	cfg, err := LoadConfigFile(main)
+	require.NoError(t, err)
+	require.True(t, cfg.Connector.Nats.IsExternal())
+	require.Equal(t, 50000, cfg.Connector.Nats.EffectiveDefaultMaxConsumers())
+	require.Equal(t, 3, cfg.Connector.Nats.External.PresenceReplicas)
+	require.Equal(t, "tio-stateless-1", cfg.Connector.Nats.External.InstanceID)
+	require.Equal(t, "mqtt.example.test", cfg.Connector.Nats.MqttPublisher.TLS.ServerName)
 }
 
 func TestConfigMarshalOmitsSecrets(t *testing.T) {

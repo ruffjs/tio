@@ -10,7 +10,7 @@ RUN CGO_ENABLED=1 go build -ldflags "-X main.Version=${version} -X main.GitCommi
 FROM ubuntu:22.04
 
 RUN apt update && \
-  apt install -y tzdata && \
+  apt install -y tzdata ca-certificates && \
   rm -rf /var/lib/apt/lists/*
 ENV TZ=Asia/Shanghai
 

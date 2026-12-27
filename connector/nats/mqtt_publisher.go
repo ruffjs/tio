@@ -19,6 +19,7 @@ const (
 type mqttPublisher struct {
 	client     mqtt.Client
 	serverName string
+	brokerURL  string
 	mqttPort   int
 	user       string
 	password   string
@@ -28,9 +29,19 @@ type mqttPublisher struct {
 }
 
 func newMqttPublisher(serverName string, mqttPort int, user, password string, tlsConfig *tls.Config) *mqttPublisher {
+	var brokerURL string
+	if tlsConfig != nil {
+		brokerURL = fmt.Sprintf("ssl://127.0.0.1:%d", mqttPort)
+	} else {
+		brokerURL = fmt.Sprintf("tcp://127.0.0.1:%d", mqttPort)
+	}
+	return newMqttPublisherURL(serverName, brokerURL, user, password, tlsConfig)
+}
+
+func newMqttPublisherURL(instanceID, brokerURL, user, password string, tlsConfig *tls.Config) *mqttPublisher {
 	return &mqttPublisher{
-		serverName: serverName,
-		mqttPort:   mqttPort,
+		serverName: instanceID,
+		brokerURL:  brokerURL,
 		user:       user,
 		password:   password,
 		tlsConfig:  tlsConfig,
@@ -40,15 +51,8 @@ func newMqttPublisher(serverName string, mqttPort int, user, password string, tl
 func (p *mqttPublisher) Connect(ctx context.Context) error {
 	clientID := fmt.Sprintf("$tio-mqtt-pub-%s", p.serverName)
 
-	var brokerURL string
-	if p.tlsConfig != nil {
-		brokerURL = fmt.Sprintf("ssl://127.0.0.1:%d", p.mqttPort)
-	} else {
-		brokerURL = fmt.Sprintf("tcp://127.0.0.1:%d", p.mqttPort)
-	}
-
 	opts := mqtt.NewClientOptions().
-		AddBroker(brokerURL).
+		AddBroker(p.brokerURL).
 		SetProtocolVersion(4).
 		SetConnectTimeout(mqttConnectTimeout).
 		SetClientID(clientID).

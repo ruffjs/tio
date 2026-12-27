@@ -2,6 +2,7 @@ package nats
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -51,10 +52,12 @@ type pendingPresenceEntry struct {
 }
 
 type presenceEventJob struct {
-	thingId   string
-	reason    string
-	client    sysClientInfo
-	isConnect bool
+	thingId    string
+	reason     string
+	client     sysClientInfo
+	serverName string
+	serverID   string
+	isConnect  bool
 }
 
 type presencePublishJob struct {
@@ -113,6 +116,13 @@ type sysDisconnectEvent struct {
 	Reason string        `json:"reason"`
 }
 
+func (c *Connector) presenceReplicas() int {
+	if c.isExternal() {
+		return max(1, c.cfg.External.PresenceReplicas)
+	}
+	return c.cfg.Server.PresenceReplicas
+}
+
 func (c *Connector) initPresence() error {
 	var kv nats.KeyValue
 	if err := retryStartup(c.ctx, startupRetryTimeout, startupRetryInterval, func() error {
@@ -120,7 +130,7 @@ func (c *Connector) initPresence() error {
 		kv, err = c.js.CreateKeyValue(&nats.KeyValueConfig{
 			Bucket:   presenceKVBucket,
 			History:  5,
-			Replicas: c.cfg.Server.PresenceReplicas,
+			Replicas: c.presenceReplicas(),
 		})
 		if err != nil && c.ctx.Err() == nil {
 			slog.Warn("create presence KV bucket failed, retrying", "error", err)
@@ -143,7 +153,11 @@ func (c *Connector) initPresence() error {
 				case <-ctx.Done():
 					return
 				case job := <-ch:
-					c.processPresenceEvent(job)
+					if c.isExternal() {
+						c.processExternalPresenceEvent(job)
+					} else {
+						c.processPresenceEvent(job)
+					}
 				}
 			}
 		})
@@ -189,15 +203,33 @@ func (c *Connector) initPresence() error {
 		})
 	}
 
-	connectSub, err := c.sysConn.Subscribe(sysConnectSubj, c.enqueueConnectEvent)
-	if err != nil {
-		return fmt.Errorf("subscribe connect events: %w", err)
+	var (
+		connectSub    *nats.Subscription
+		disconnectSub *nats.Subscription
+		err           error
+	)
+	if c.isExternal() {
+		connectSub, err = c.sysConn.QueueSubscribe(sysConnectSubj, "tio-presence", c.enqueueExternalConnectEvent)
+		if err != nil {
+			return fmt.Errorf("queue-subscribe connect events: %w", err)
+		}
+		disconnectSub, err = c.sysConn.QueueSubscribe(sysDisconnectSubj, "tio-presence", c.enqueueExternalDisconnectEvent)
+		if err != nil {
+			_ = connectSub.Unsubscribe()
+			return fmt.Errorf("queue-subscribe disconnect events: %w", err)
+		}
+	} else {
+		connectSub, err = c.sysConn.Subscribe(sysConnectSubj, c.enqueueConnectEvent)
+		if err != nil {
+			return fmt.Errorf("subscribe connect events: %w", err)
+		}
+		disconnectSub, err = c.sysConn.Subscribe(sysDisconnectSubj, c.enqueueDisconnectEvent)
+		if err != nil {
+			_ = connectSub.Unsubscribe()
+			return fmt.Errorf("subscribe disconnect events: %w", err)
+		}
 	}
 	c.sysConnectSub = connectSub
-	disconnectSub, err := c.sysConn.Subscribe(sysDisconnectSubj, c.enqueueDisconnectEvent)
-	if err != nil {
-		return fmt.Errorf("subscribe disconnect events: %w", err)
-	}
 	c.sysDisconnectSub = disconnectSub
 	if err := c.sysConn.Flush(); err != nil {
 		return fmt.Errorf("flush presence subscriptions: %w", err)
@@ -208,6 +240,47 @@ func (c *Connector) initPresence() error {
 	})
 
 	return nil
+}
+
+func (c *Connector) enqueueExternalConnectEvent(msg *nats.Msg) {
+	var evt sysConnectEvent
+	if err := json.Unmarshal(msg.Data, &evt); err != nil {
+		slog.Error("parse external connect event", "error", err)
+		return
+	}
+	thingId := evt.Client.User
+	if thingId == "" || strings.HasPrefix(thingId, "$") {
+		return
+	}
+	evt.Client.Server = evt.Server.Name
+	c.enqueuePresenceEvent(presenceEventJob{
+		thingId:    thingId,
+		client:     evt.Client,
+		serverName: evt.Server.Name,
+		serverID:   evt.Server.ID,
+		isConnect:  true,
+	})
+}
+
+func (c *Connector) enqueueExternalDisconnectEvent(msg *nats.Msg) {
+	var evt sysDisconnectEvent
+	if err := json.Unmarshal(msg.Data, &evt); err != nil {
+		slog.Error("parse external disconnect event", "error", err)
+		return
+	}
+	thingId := evt.Client.User
+	if thingId == "" || strings.HasPrefix(thingId, "$") {
+		return
+	}
+	evt.Client.Server = evt.Server.Name
+	c.enqueuePresenceEvent(presenceEventJob{
+		thingId:    thingId,
+		reason:     evt.Reason,
+		client:     evt.Client,
+		serverName: evt.Server.Name,
+		serverID:   evt.Server.ID,
+		isConnect:  false,
+	})
 }
 
 func (c *Connector) initControl() error {
@@ -907,13 +980,246 @@ func (c *Connector) startReconciliation(ctx context.Context) {
 			return
 		case <-c.presenceReconnect:
 			if ctx.Err() == nil {
-				c.compensatePresence(true)
+				if c.isExternal() {
+					c.reconcileExternal()
+				} else {
+					c.compensatePresence(true)
+				}
 			}
 		case <-ticker.C:
 			if ctx.Err() == nil {
-				c.reconcile()
+				if c.isExternal() {
+					c.reconcileExternal()
+				} else {
+					c.reconcile()
+				}
 			}
 		}
+	}
+}
+
+func (c *Connector) processExternalPresenceEvent(job presenceEventJob) {
+	c.presenceMu.RLock()
+	if c.ctx == nil || c.ctx.Err() != nil || c.kv == nil {
+		c.presenceMu.RUnlock()
+		return
+	}
+	kv := c.kv
+	js := c.js
+	c.presenceMu.RUnlock()
+
+	idx := presenceShardIndex(job.thingId, presenceEventShards)
+	c.thingShardMu[idx].Lock()
+	defer c.thingShardMu[idx].Unlock()
+
+	key := presenceKeyPrefix + job.thingId
+	now := time.Now()
+	rec := PresenceRecord{
+		ThingId:     job.thingId,
+		Connected:   job.isConnect,
+		ServerId:    cmp.Or(job.serverName, job.client.Server),
+		InstanceId:  job.serverID,
+		ConnId:      job.client.ID,
+		ClientId:    cmp.Or(job.client.MQTTClient, job.thingId),
+		RemoteAddr:  job.client.Host,
+		TimestampUs: now.UnixMicro(),
+	}
+
+	const maxCASRetries = 5
+	for range maxCASRetries {
+		epoch, err := presenceStreamEpoch(js)
+		if err != nil {
+			slog.Warn("external presence: get stream epoch failed", "thingId", job.thingId, "error", err)
+			return
+		}
+		var rev uint64
+		existing, getErr := kv.Get(key)
+		if getErr == nil {
+			rev = existing.Revision()
+			var cur PresenceRecord
+			if json.Unmarshal(existing.Value(), &cur) == nil && !job.isConnect && cur.Connected {
+				// Ignore stale disconnect if a newer connection on the same or
+				// another NATS server already owns this thingId.
+				if cur.InstanceId != "" && rec.InstanceId != "" && cur.InstanceId != rec.InstanceId {
+					return
+				}
+				if cur.ConnId != 0 && rec.ConnId != 0 && cur.ConnId != rec.ConnId {
+					return
+				}
+			}
+		} else if !errors.Is(getErr, nats.ErrKeyNotFound) {
+			slog.Warn("external presence: get key failed", "thingId", job.thingId, "error", getErr)
+			return
+		}
+
+		data, err := json.Marshal(rec, json.Deterministic(true), json.FormatNilMapAsNull(true), json.FormatNilSliceAsNull(true))
+		if err != nil {
+			return
+		}
+		newRev, finalEpoch, writeErr := c.writePresence(key, data, rev, epoch)
+		if isPresenceCASConflict(writeErr) {
+			continue
+		}
+		if writeErr != nil {
+			slog.Error("external presence: write failed", "thingId", job.thingId, "error", writeErr)
+			return
+		}
+
+		eventType := connector.EventDisconnected
+		if job.isConnect {
+			eventType = connector.EventConnected
+		}
+		c.publishMqttPresence(job.thingId, now, eventType, rec)
+		if c.presenceHandler != nil {
+			ci := presenceClientInfo(rec, newRev, finalEpoch)
+			if !job.isConnect {
+				ci.DisconnectReason = job.reason
+			}
+			c.presenceHandler(ci)
+		}
+		return
+	}
+	slog.Warn("external presence: CAS retries exhausted", "thingId", job.thingId)
+}
+
+type liveExternalConn struct {
+	serverName string
+	serverID   string
+	cid        uint64
+	mqttClient string
+	ip         string
+	start      time.Time
+}
+
+func (c *Connector) reconcileExternal() {
+	c.presenceMu.RLock()
+	if c.ctx == nil || c.ctx.Err() != nil || c.sysConn == nil || c.kv == nil {
+		c.presenceMu.RUnlock()
+		return
+	}
+	ctx := c.ctx
+	sysConn := c.sysConn
+	js := c.js
+	kv := c.kv
+	c.presenceMu.RUnlock()
+
+	rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	varzList, err := sysPingVarz(rctx, sysConn)
+	if err != nil || len(varzList) == 0 {
+		return
+	}
+
+	perServer, err := sysPingConnz(rctx, sysConn, &server.ConnzOptions{
+		Account:  AppAccountName,
+		Username: true,
+	})
+	if err != nil {
+		return
+	}
+	type connKey struct {
+		serverID string
+		cid      uint64
+	}
+	liveByKey := make(map[connKey]bool)
+	liveByUser := make(map[string]liveExternalConn)
+	for _, sc := range perServer {
+		for _, ci := range sc.Conns {
+			user := ci.AuthorizedUser
+			if user == "" || strings.HasPrefix(user, "$") {
+				continue
+			}
+			liveByKey[connKey{serverID: sc.ServerID, cid: ci.Cid}] = true
+			cand := liveExternalConn{
+				serverName: sc.ServerName,
+				serverID:   sc.ServerID,
+				cid:        ci.Cid,
+				mqttClient: ci.MQTTClient,
+				ip:         ci.IP,
+				start:      ci.Start,
+			}
+			if prev, exists := liveByUser[user]; !exists || cand.start.After(prev.start) || (cand.start.Equal(prev.start) && cand.cid > prev.cid) {
+				liveByUser[user] = cand
+			}
+		}
+	}
+
+	epoch, err := presenceStreamEpoch(js)
+	if err != nil {
+		return
+	}
+	entries, err := snapshotPresenceEntries(rctx, kv)
+	if err != nil {
+		return
+	}
+	seen := make(map[string]presenceSnapshotEntry, len(entries))
+	for _, e := range entries {
+		seen[e.rec.ThingId] = e
+		if !e.rec.Connected {
+			continue
+		}
+		if _, alive := liveByUser[e.rec.ThingId]; alive {
+			continue
+		}
+		if e.rec.InstanceId != "" && e.rec.ConnId != 0 && liveByKey[connKey{serverID: e.rec.InstanceId, cid: e.rec.ConnId}] {
+			continue
+		}
+		c.reconcileDeadServerEntry(e, epoch)
+	}
+	for user, live := range liveByUser {
+		if ctx.Err() != nil {
+			return
+		}
+		existing, ok := seen[user]
+		if ok && existing.rec.Connected {
+			continue
+		}
+		c.reconcileLiveExternalEntry(user, live, existing, ok, epoch)
+	}
+}
+
+func (c *Connector) reconcileLiveExternalEntry(thingId string, live liveExternalConn, existing presenceSnapshotEntry, hasExisting bool, epoch int64) {
+	c.presenceMu.RLock()
+	defer c.presenceMu.RUnlock()
+	if c.ctx == nil || c.ctx.Err() != nil || c.kv == nil {
+		return
+	}
+	idx := presenceShardIndex(thingId, presenceEventShards)
+	c.thingShardMu[idx].Lock()
+	defer c.thingShardMu[idx].Unlock()
+
+	now := time.Now()
+	rec := PresenceRecord{
+		ThingId:     thingId,
+		Connected:   true,
+		ServerId:    live.serverName,
+		InstanceId:  live.serverID,
+		ConnId:      live.cid,
+		ClientId:    cmp.Or(live.mqttClient, thingId),
+		RemoteAddr:  live.ip,
+		TimestampUs: now.UnixMicro(),
+	}
+	key := presenceKeyPrefix + thingId
+	var rev uint64
+	if hasExisting {
+		rev = existing.revision
+	}
+	data, err := json.Marshal(rec, json.Deterministic(true), json.FormatNilMapAsNull(true), json.FormatNilSliceAsNull(true))
+	if err != nil {
+		return
+	}
+	newRev, finalEpoch, err := c.writePresence(key, data, rev, epoch)
+	if isPresenceCASConflict(err) {
+		return
+	}
+	if err != nil {
+		slog.Error("reconcile: heal missed external presence", "key", key, "error", err)
+		return
+	}
+	c.publishMqttPresence(thingId, now, connector.EventConnected, rec)
+	if c.presenceHandler != nil {
+		c.presenceHandler(presenceClientInfo(rec, newRev, finalEpoch))
 	}
 }
 
@@ -1074,7 +1380,7 @@ func (c *Connector) reconcile() {
 func (c *Connector) reconcileDeadServerEntry(e presenceSnapshotEntry, epoch int64) {
 	c.presenceMu.RLock()
 	defer c.presenceMu.RUnlock()
-	if c.ctx == nil || c.ctx.Err() != nil || c.natsSvr == nil || c.kv == nil {
+	if c.ctx == nil || c.ctx.Err() != nil || (!c.isExternal() && c.natsSvr == nil) || c.kv == nil {
 		return
 	}
 	idx := presenceShardIndex(e.rec.ThingId, presenceEventShards)
@@ -1108,6 +1414,9 @@ func (c *Connector) reconcileDeadServerEntry(e presenceSnapshotEntry, epoch int6
 // isSingleNode uses static config, not the momentary route count: a seed node
 // may have no routes while still being part of a cluster.
 func (c *Connector) isSingleNode() bool {
+	if c.isExternal() {
+		return false
+	}
 	return len(c.cfg.Server.Routes) == 0 && c.cfg.Server.ClusterPort == 0
 }
 

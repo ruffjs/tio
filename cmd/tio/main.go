@@ -212,8 +212,8 @@ func main() {
 	if err := natsConnector.Start(ctx); err != nil {
 		log.Fatalf("NATS connector start error: %v", err)
 	}
-	brokerMonitor := broker.New(natsConnector.Server().Server(), natsConnector.JetStream(), broker.Options{
-		ServerDefaultMaxConsumers: cfg.Connector.Nats.Server.JetStreamDefaultMaxConsumers,
+	brokerMonitor := broker.New(natsConnector.MonitorServer(), natsConnector.JetStream(), broker.Options{
+		ServerDefaultMaxConsumers: cfg.Connector.Nats.EffectiveDefaultMaxConsumers(),
 		ClusterVarz:               natsConnector,
 	})
 	brokerMonitor.Start(ctx)

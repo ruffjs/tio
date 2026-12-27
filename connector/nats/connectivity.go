@@ -195,7 +195,12 @@ func (c *Connector) Close(thingId string) error {
 	srv := c.natsSvr
 	kv := c.kv
 	nc := c.natsConn
+	sys := c.sysConn
 	c.presenceMu.RUnlock()
+
+	if c.isExternal() {
+		return c.closeExternalWith(ctx, sys, thingId, false)
+	}
 
 	closed, err := c.disconnectLocalWith(ctx, srv, thingId, false)
 	if err != nil {
@@ -205,6 +210,44 @@ func (c *Connector) Close(thingId string) error {
 		return nil
 	}
 	return c.closeRemoteWith(kv, nc, thingId)
+}
+
+func (c *Connector) closeExternalWith(ctx context.Context, sys *nats.Conn, thingId string, allowAbsent bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	perServer, err := sysPingConnz(qctx, sys, &server.ConnzOptions{
+		Account:  AppAccountName,
+		User:     thingId,
+		Username: true,
+	})
+	if err != nil {
+		return fmt.Errorf("query external connections for %q: %w", thingId, err)
+	}
+	kicked := 0
+	var kickErr error
+	for _, sc := range perServer {
+		for _, ci := range sc.Conns {
+			if ci.AuthorizedUser != thingId {
+				continue
+			}
+			if err := sysKickClient(qctx, sys, sc.ServerID, ci.Cid); err != nil {
+				kickErr = errors.Join(kickErr, err)
+			} else {
+				kicked++
+			}
+		}
+	}
+	if kickErr != nil {
+		return kickErr
+	}
+	if kicked == 0 && !allowAbsent {
+		return fmt.Errorf("%w for %q", connector.ErrConnectionNotFound, thingId)
+	}
+	return nil
 }
 
 func (c *Connector) closeRemoteWith(kv nats.KeyValue, nc *nats.Conn, thingId string) error {
@@ -236,7 +279,11 @@ func (c *Connector) CloseAll(thingId string) error {
 	ctx := c.ctx
 	srv := c.natsSvr
 	nc := c.natsConn
+	sys := c.sysConn
 	c.presenceMu.RUnlock()
+	if c.isExternal() {
+		return c.closeExternalWith(ctx, sys, thingId, true)
+	}
 	if srv == nil {
 		return server.ErrServerNotRunning
 	}
@@ -305,11 +352,15 @@ func (c *Connector) Remove(thingId string) error {
 	c.thingShardMu[idx].Lock()
 	defer c.thingShardMu[idx].Unlock()
 
-	if closed, _ := c.disconnectLocalWith(c.ctx, c.natsSvr, thingId, true); !closed {
+	if c.isExternal() {
+		_ = c.closeExternalWith(c.ctx, c.sysConn, thingId, true)
+	} else if closed, _ := c.disconnectLocalWith(c.ctx, c.natsSvr, thingId, true); !closed {
 		_ = c.closeRemoteWith(c.kv, c.natsConn, thingId)
 	}
 	c.clearPendingPresence(thingId, 0)
-	c.deleteLocalUser(thingId)
+	if !c.isExternal() {
+		c.deleteLocalUser(thingId)
+	}
 
 	key := presenceKeyPrefix + thingId
 	if c.kv != nil {
