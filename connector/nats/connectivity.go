@@ -5,6 +5,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"ruff.io/tio/connector"
@@ -110,6 +111,9 @@ func (c *Connector) AllClientInfo() ([]connector.ClientInfo, error) {
 
 	var result []connector.ClientInfo
 	for _, key := range keys {
+		if !strings.HasPrefix(key, presenceKeyPrefix) {
+			continue
+		}
 		entry, err := kv.Get(key)
 		if err != nil {
 			continue

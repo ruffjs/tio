@@ -412,7 +412,7 @@ func (c *Connector) startExternal(ctx context.Context) error {
 		}
 	}
 
-	callout, err := startAuthCallout(ctx, c.cfg.External.URLs, c.cfg.AuthClient, issuerKP, xkp, c.auth)
+	callout, err := startAuthCallout(ctx, c.cfg.External.URLs, c.cfg.AuthClient, issuerKP, xkp, c.auth, c.cfg.External.AuthConcurrency)
 	if err != nil {
 		c.cleanupLocked()
 		return fmt.Errorf("start auth callout service: %w", err)

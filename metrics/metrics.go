@@ -258,6 +258,31 @@ var (
 			Help: "Total number of embedded NATS errors when creating MQTT JetStream consumers",
 		},
 	)
+
+	// External NATS Auth Callout metrics.
+	AuthCalloutDuration = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name:    "tio_auth_callout_duration_seconds",
+			Help:    "Duration of NATS Auth Callout request handling in seconds",
+			Buckets: []float64{0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5},
+		},
+		[]string{"result"},
+	)
+
+	AuthCalloutRequests = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "tio_auth_callout_requests_total",
+			Help: "Total number of NATS Auth Callout requests by outcome",
+		},
+		[]string{"result"},
+	)
+
+	AuthCalloutInFlight = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "tio_auth_callout_inflight",
+			Help: "Current number of in-flight NATS Auth Callout requests",
+		},
+	)
 )
 
 func init() {
@@ -305,6 +330,11 @@ func init() {
 		MQTTJetStreamConsumers,
 		MQTTJetStreamConsumerLimit,
 		MQTTConsumerCreateErrors,
+
+		// External NATS Auth Callout metrics
+		AuthCalloutDuration,
+		AuthCalloutRequests,
+		AuthCalloutInFlight,
 	)
 }
 

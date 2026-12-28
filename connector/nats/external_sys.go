@@ -11,6 +11,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nats-io/nats-server/v2/server"
@@ -19,17 +20,20 @@ import (
 )
 
 const (
-	sysPingVarzSubj    = "$SYS.REQ.SERVER.PING.VARZ"
-	sysPingConnzSubj   = "$SYS.REQ.SERVER.PING.CONNZ"
-	sysKickSubjFormat  = "$SYS.REQ.SERVER.%s.KICK"
-	sysGatherTimeout   = 800 * time.Millisecond
-	sysGatherQuietTime = 150 * time.Millisecond
+	sysPingVarzSubj      = "$SYS.REQ.SERVER.PING.VARZ"
+	sysPingConnzSubj     = "$SYS.REQ.SERVER.PING.CONNZ"
+	sysServerConnzSubFmt = "$SYS.REQ.SERVER.%s.CONNZ"
+	sysKickSubjFormat    = "$SYS.REQ.SERVER.%s.KICK"
+	sysConnzPageSize     = 5000
+	sysGatherTimeout     = 800 * time.Millisecond
+	sysGatherQuietTime   = 150 * time.Millisecond
 )
 
 type externalServerConnz struct {
 	ServerID   string
 	ServerName string
 	Conns      []*server.ConnInfo
+	Complete   bool
 }
 
 type sysVarzFullEnvelope struct {
@@ -55,7 +59,10 @@ type sysConnzEnvelope struct {
 		ID   string `json:"id"`
 	} `json:"server"`
 	Data struct {
-		Conns []*server.ConnInfo `json:"connections"`
+		Conns  []*server.ConnInfo `json:"connections"`
+		Total  int                `json:"total"`
+		Offset int                `json:"offset"`
+		Limit  int                `json:"limit"`
 	} `json:"data"`
 	Error struct {
 		Code        int    `json:"code"`
@@ -174,14 +181,42 @@ func sysPingVarz(ctx context.Context, sys *nats.Conn) ([]*server.Varz, error) {
 }
 
 func sysPingConnz(ctx context.Context, sys *nats.Conn, opts *server.ConnzOptions) ([]externalServerConnz, error) {
+	targeted := opts != nil && (opts.CID != 0 || opts.MQTTClient != "" || opts.User != "")
+	if targeted {
+		return sysPingConnzScatter(ctx, sys, opts, sysConnzPageSize)
+	}
+	nodes, err := sysPingVarz(ctx, sys)
+	if err != nil {
+		return nil, err
+	}
+	if len(nodes) == 0 {
+		return nil, nil
+	}
+
+	out := make([]externalServerConnz, len(nodes))
+	var wg sync.WaitGroup
+	for i, n := range nodes {
+		wg.Go(func() {
+			out[i] = sysFetchServerConnz(ctx, sys, n.ID, n.Name, opts, sysConnzPageSize)
+		})
+	}
+	wg.Wait()
+	slices.SortFunc(out, func(a, b externalServerConnz) int {
+		if c := cmp.Compare(a.ServerName, b.ServerName); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ServerID, b.ServerID)
+	})
+	return out, nil
+}
+
+func sysPingConnzScatter(ctx context.Context, sys *nats.Conn, opts *server.ConnzOptions, pageSize int) ([]externalServerConnz, error) {
 	reqOpts := server.ConnzEventOptions{}
 	if opts != nil {
 		reqOpts.ConnzOptions = *opts
 	}
-	// Gather full matching sets from each server so merging/sorting/paging is exact.
-	// NATS caps limit=0 at 1024 entries, so request an explicit high ceiling.
 	reqOpts.Offset = 0
-	reqOpts.Limit = 10000
+	reqOpts.Limit = pageSize
 
 	payload, err := json.Marshal(reqOpts)
 	if err != nil {
@@ -191,16 +226,15 @@ func sysPingConnz(ctx context.Context, sys *nats.Conn, opts *server.ConnzOptions
 	byServer := make(map[string]externalServerConnz)
 	err = sysScatterGather(ctx, sys, sysPingConnzSubj, payload, func(data []byte) {
 		var env sysConnzEnvelope
-		if json.Unmarshal(data, &env) != nil || env.Server.ID == "" {
+		if json.Unmarshal(data, &env) != nil || env.Server.ID == "" || env.Error.Code != 0 {
 			return
 		}
-		if env.Error.Code != 0 {
-			return
-		}
+		complete := len(env.Data.Conns) >= env.Data.Total || len(env.Data.Conns) < pageSize
 		byServer[env.Server.ID] = externalServerConnz{
 			ServerID:   env.Server.ID,
 			ServerName: env.Server.Name,
 			Conns:      env.Data.Conns,
+			Complete:   complete,
 		}
 	})
 	if err != nil {
@@ -218,6 +252,50 @@ func sysPingConnz(ctx context.Context, sys *nats.Conn, opts *server.ConnzOptions
 		return cmp.Compare(a.ServerID, b.ServerID)
 	})
 	return out, nil
+}
+
+func sysFetchServerConnz(ctx context.Context, sys *nats.Conn, serverID, serverName string, opts *server.ConnzOptions, pageSize int) externalServerConnz {
+	res := externalServerConnz{
+		ServerID:   serverID,
+		ServerName: serverName,
+	}
+	if sys == nil || !sys.IsConnected() || pageSize <= 0 {
+		return res
+	}
+	subj := fmt.Sprintf(sysServerConnzSubFmt, serverID)
+	offset := 0
+	for {
+		if ctx.Err() != nil {
+			return res
+		}
+		reqOpts := server.ConnzEventOptions{}
+		if opts != nil {
+			reqOpts.ConnzOptions = *opts
+		}
+		reqOpts.Offset = offset
+		reqOpts.Limit = pageSize
+
+		payload, err := json.Marshal(reqOpts)
+		if err != nil {
+			return res
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		reply, err := sys.RequestWithContext(reqCtx, subj, payload)
+		cancel()
+		if err != nil {
+			return res
+		}
+		var env sysConnzEnvelope
+		if json.Unmarshal(reply.Data, &env) != nil || env.Error.Code != 0 {
+			return res
+		}
+		res.Conns = append(res.Conns, env.Data.Conns...)
+		offset += len(env.Data.Conns)
+		if len(env.Data.Conns) == 0 || (env.Data.Total > 0 && offset >= env.Data.Total) || len(env.Data.Conns) < pageSize {
+			res.Complete = true
+			return res
+		}
+	}
 }
 
 func sysKickClient(ctx context.Context, sys *nats.Conn, serverID string, cid uint64) error {

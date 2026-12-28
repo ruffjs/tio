@@ -19,11 +19,12 @@ import (
 	"github.com/nats-io/nkeys"
 	"ruff.io/tio/config"
 	"ruff.io/tio/connector"
+	"ruff.io/tio/metrics"
 )
 
 const (
-	authCalloutQueueGroup     = "tio-auth"
-	authCalloutMaxConcurrency = 64
+	authCalloutQueueGroup            = "tio-auth"
+	defaultAuthCalloutMaxConcurrency = 128
 )
 
 type authCalloutService struct {
@@ -80,12 +81,16 @@ func startAuthCallout(
 	issuerKP nkeys.KeyPair,
 	xkp nkeys.KeyPair,
 	auth *NatsAuthenticator,
+	maxConcurrency int,
 ) (*authCalloutService, error) {
 	if issuerKP == nil {
 		return nil, errors.New("auth callout issuer key pair is required")
 	}
 	if auth == nil {
 		return nil, errors.New("authenticator is required")
+	}
+	if maxConcurrency <= 0 {
+		maxConcurrency = defaultAuthCalloutMaxConcurrency
 	}
 
 	opts := []nats.Option{
@@ -112,7 +117,7 @@ func startAuthCallout(
 		auth:     auth,
 		issuerKP: issuerKP,
 		xkp:      xkp,
-		sem:      make(chan struct{}, authCalloutMaxConcurrency),
+		sem:      make(chan struct{}, maxConcurrency),
 		ctx:      ctx,
 		cancel:   cancel,
 	}
@@ -138,14 +143,28 @@ func (s *authCalloutService) handleMessage(msg *nats.Msg) {
 	case s.sem <- struct{}{}:
 	case <-s.ctx.Done():
 		return
+	default:
+		metrics.AuthCalloutRequests.WithLabelValues("dropped").Inc()
+		return
 	}
+	metrics.AuthCalloutInFlight.Inc()
 	s.wg.Go(func() {
-		defer func() { <-s.sem }()
+		defer func() {
+			metrics.AuthCalloutInFlight.Dec()
+			<-s.sem
+		}()
 		s.process(msg)
 	})
 }
 
 func (s *authCalloutService) process(msg *nats.Msg) {
+	start := time.Now()
+	outcome := "error"
+	defer func() {
+		metrics.AuthCalloutRequests.WithLabelValues(outcome).Inc()
+		metrics.AuthCalloutDuration.WithLabelValues(outcome).Observe(time.Since(start).Seconds())
+	}()
+
 	if s.ctx.Err() != nil {
 		return
 	}
@@ -192,12 +211,13 @@ func (s *authCalloutService) process(msg *nats.Msg) {
 		CertCN:           certCN,
 	})
 	if !ok {
+		outcome = "deny"
 		resp.Error = "authorization failed"
 	} else {
 		uc := jwt.NewUserClaims(reqClaims.UserNkey)
 		uc.Audience = AppAccountName
 		uc.Name = result.Principal
-		perms := s.auth.thingPermissions(result.Principal, result.AuthMethod == "superuser-password")
+		perms := s.auth.thingPermissions(result.Principal, result.AuthMethod == "superuser-password", result.IsGateway)
 		if perms != nil {
 			if perms.Publish != nil {
 				uc.Permissions.Pub.Allow = perms.Publish.Allow
@@ -213,6 +233,7 @@ func (s *authCalloutService) process(msg *nats.Msg) {
 			slog.Error("auth callout encode user jwt failed", "thingId", result.Principal, "error", err)
 			resp.Error = "internal authorization error"
 		} else {
+			outcome = "allow"
 			resp.Jwt = userJWT
 		}
 	}

@@ -277,6 +277,8 @@ type NatsExternalConfig struct {
 	AuthXKeySeedFile             string   `json:"authXKeySeedFile"`
 	PresenceReplicas             int      `json:"presenceReplicas"`
 	JetStreamDefaultMaxConsumers int      `json:"jetStreamDefaultMaxConsumers"`
+	AuthConcurrency              int      `json:"authConcurrency"`
+	ReconcileIntervalSec         int      `json:"reconcileIntervalSec"`
 	InstanceID                   string   `json:"instanceId"`
 }
 
@@ -360,6 +362,12 @@ func validateExternalNatsConfig(cfg NatsConfig) error {
 	}
 	if ext.JetStreamDefaultMaxConsumers < -1 {
 		return fmt.Errorf("nats external.jetStreamDefaultMaxConsumers must be -1, 0, or positive")
+	}
+	if ext.AuthConcurrency < 0 {
+		return fmt.Errorf("nats external.authConcurrency must be 0 (default) or positive, got %d", ext.AuthConcurrency)
+	}
+	if ext.ReconcileIntervalSec < 0 {
+		return fmt.Errorf("nats external.reconcileIntervalSec must be 0 (default) or positive, got %d", ext.ReconcileIntervalSec)
 	}
 	if cfg.AppClient.User == "" || cfg.AppClient.Password == "" {
 		return fmt.Errorf("nats appClient user and password must not be empty")

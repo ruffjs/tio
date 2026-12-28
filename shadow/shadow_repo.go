@@ -1,14 +1,18 @@
 package shadow
 
 import (
+	"cmp"
 	"context"
+	stderrors "errors"
 	"log/slog"
+	"slices"
 	"time"
 
 	"ruff.io/tio/connector"
 
 	"ruff.io/tio/pkg/model"
 
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/pkg/errors"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -103,55 +107,90 @@ func (r shadowRepo) UpdateTags(ctx context.Context, thingId string, tags TagsVal
 	return nil
 }
 
-// UpdateConnStatus batch update in a transaction
+func isTransientMySQLLockError(err error) bool {
+	mysqlErr, ok := stderrors.AsType[*mysqldriver.MySQLError](err)
+	return ok && (mysqlErr.Number == 1213 || mysqlErr.Number == 1205)
+}
+
+// UpdateConnStatus batch update in a transaction with deterministic row lock
+// ordering and short retry on transient MySQL deadlock/lock-wait errors.
 func (r shadowRepo) UpdateConnStatus(ctx context.Context, s []connector.ClientInfo, restore bool) error {
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		for _, c := range s {
-			ex := tx.Model(&ConnStatusEntity{ThingId: c.ClientId})
-			ts := c.ConnectedAt
-			if c.DisconnectedAt != nil && (c.ConnectedAt == nil || c.ConnectedAt.Before(*c.DisconnectedAt)) {
-				ts = c.DisconnectedAt
-			}
-			var up map[string]any
-			if c.Connected {
-				up = map[string]any{
-					"connected":    1,
-					"connected_at": c.ConnectedAt,
-					"remote_addr":  c.RemoteAddr,
-				}
-			} else {
-				up = map[string]any{
-					"connected":       0,
-					"disconnected_at": c.DisconnectedAt,
-					"remote_addr":     c.RemoteAddr,
-				}
-				if !restore || c.DisconnectReason != "" {
-					up["disconnect_reason"] = c.DisconnectReason
-				}
-			}
-			if c.PresenceRevision != 0 {
-				revisionComparison := "presence_revision < ?"
-				if restore {
-					// Refresh rows present in the startup snapshot before clearing stale rows.
-					revisionComparison = "presence_revision <= ?"
-				}
-				ex = ex.Where("presence_epoch < ? OR (presence_epoch = ? AND "+revisionComparison+")",
-					c.PresenceEpoch, c.PresenceEpoch, c.PresenceRevision)
-				up["presence_epoch"] = c.PresenceEpoch
-				up["presence_revision"] = c.PresenceRevision
-			} else {
-				ex = ex.Where("presence_revision = 0")
-				if ts != nil {
-					ex = ex.Where("(connected_at IS NULL OR connected_at <= ?) "+
-						"AND (disconnected_at IS NULL OR disconnected_at <= ?)", ts, ts)
-				}
-			}
-			if err := ex.Updates(up).Error; err != nil {
-				return err
-			}
-		}
+	if len(s) == 0 {
 		return nil
+	}
+	sorted := slices.Clone(s)
+	slices.SortFunc(sorted, func(a, b connector.ClientInfo) int {
+		if c := cmp.Compare(a.ClientId, b.ClientId); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.PresenceEpoch, b.PresenceEpoch); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.PresenceRevision, b.PresenceRevision)
 	})
+
+	backoffs := [...]time.Duration{20 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond}
+	var err error
+	for attempt := range len(backoffs) + 1 {
+		err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			for _, c := range sorted {
+				ex := tx.Model(&ConnStatusEntity{ThingId: c.ClientId})
+				ts := c.ConnectedAt
+				if c.DisconnectedAt != nil && (c.ConnectedAt == nil || c.ConnectedAt.Before(*c.DisconnectedAt)) {
+					ts = c.DisconnectedAt
+				}
+				var up map[string]any
+				if c.Connected {
+					up = map[string]any{
+						"connected":    1,
+						"connected_at": c.ConnectedAt,
+						"remote_addr":  c.RemoteAddr,
+					}
+				} else {
+					up = map[string]any{
+						"connected":       0,
+						"disconnected_at": c.DisconnectedAt,
+						"remote_addr":     c.RemoteAddr,
+					}
+					if !restore || c.DisconnectReason != "" {
+						up["disconnect_reason"] = c.DisconnectReason
+					}
+				}
+				if c.PresenceRevision != 0 {
+					revisionComparison := "presence_revision < ?"
+					if restore {
+						// Refresh rows present in the startup snapshot before clearing stale rows.
+						revisionComparison = "presence_revision <= ?"
+					}
+					ex = ex.Where("presence_epoch < ? OR (presence_epoch = ? AND "+revisionComparison+")",
+						c.PresenceEpoch, c.PresenceEpoch, c.PresenceRevision)
+					up["presence_epoch"] = c.PresenceEpoch
+					up["presence_revision"] = c.PresenceRevision
+				} else {
+					ex = ex.Where("presence_revision = 0")
+					if ts != nil {
+						ex = ex.Where("(connected_at IS NULL OR connected_at <= ?) "+
+							"AND (disconnected_at IS NULL OR disconnected_at <= ?)", ts, ts)
+					}
+				}
+				if err := ex.Updates(up).Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err == nil || !isTransientMySQLLockError(err) || attempt == len(backoffs) {
+			return err
+		}
+		timer := time.NewTimer(backoffs[attempt])
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return err
 }
 
 func (r shadowRepo) UpdateAllConnStatusDisconnect(ctx context.Context, updateTimeBefore time.Time) error {

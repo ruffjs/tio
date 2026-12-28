@@ -176,7 +176,7 @@ func (a *NatsAuthenticator) registerDynamicThing(c server.ClientAuthentication, 
 	}
 
 	thingId := result.Principal
-	perms := a.thingPermissions(thingId, result.AuthMethod == "superuser-password")
+	perms := a.thingPermissions(thingId, result.AuthMethod == "superuser-password", result.IsGateway)
 	user := &server.User{
 		Username:    thingId,
 		Password:    password,
@@ -199,7 +199,7 @@ func (a *NatsAuthenticator) extractCertCN(c server.ClientAuthentication) string 
 	return cert.Subject.CommonName
 }
 
-func (a *NatsAuthenticator) thingPermissions(thingId string, isSuperUser bool) *server.Permissions {
+func (a *NatsAuthenticator) thingPermissions(thingId string, isSuperUser bool, isGateway *bool) *server.Permissions {
 	for _, su := range a.superUsers {
 		if isSuperUser && su.Name == thingId {
 			return &server.Permissions{
@@ -220,7 +220,7 @@ func (a *NatsAuthenticator) thingPermissions(thingId string, isSuperUser bool) *
 		subAllow = append(subAllow, "$iothub.events.things.>")
 	}
 
-	if a.bindingGetter != nil {
+	if a.bindingGetter != nil && (isGateway == nil || *isGateway) {
 		boundIds, err := a.bindingGetter.GetBoundThingIds(context.Background(), thingId)
 		if err != nil {
 			slog.Error("get bound things for gateway permissions", "gateway", thingId, "error", err)

@@ -13,6 +13,9 @@ type AuthContext struct {
 type AuthResult struct {
 	Principal  string
 	AuthMethod string
+	// IsGateway indicates whether the authenticated thing is a gateway.
+	// Nil means unknown (legacy/custom authzFn), so callers still query bindings.
+	IsGateway *bool
 }
 
 type AuthzFn func(authCtx AuthContext) (AuthResult, bool)

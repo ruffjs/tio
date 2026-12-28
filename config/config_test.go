@@ -80,6 +80,8 @@ func TestLoadConfigErrors(t *testing.T) {
 		{"external missing issuer seed", "connector:\n  natsConfigFile: nats.yaml\n", "mode: external\nexternal:\n  urls: [nats://127.0.0.1:4222]\n  mqttUrl: tcp://127.0.0.1:1883\n", "authIssuerSeed"},
 		{"external missing authClient", "connector:\n  natsConfigFile: nats.yaml\n", "mode: external\nexternal:\n  urls: [nats://127.0.0.1:4222]\n  mqttUrl: tcp://127.0.0.1:1883\n  authIssuerSeed: SAAEXAMPLE\n", "authClient"},
 		{"external invalid replicas", "connector:\n  natsConfigFile: nats.yaml\n", "mode: external\nexternal:\n  urls: [nats://127.0.0.1:4222]\n  mqttUrl: tcp://127.0.0.1:1883\n  authIssuerSeed: SAAEXAMPLE\n  presenceReplicas: 2\nauthClient:\n  user: $tio-auth\n  password: secret\n", "presenceReplicas"},
+		{"external negative authConcurrency", "connector:\n  natsConfigFile: nats.yaml\n", "mode: external\nexternal:\n  urls: [nats://127.0.0.1:4222]\n  mqttUrl: tcp://127.0.0.1:1883\n  authIssuerSeed: SAAEXAMPLE\n  authConcurrency: -1\nauthClient:\n  user: $tio-auth\n  password: secret\n", "authConcurrency"},
+		{"external negative reconcileIntervalSec", "connector:\n  natsConfigFile: nats.yaml\n", "mode: external\nexternal:\n  urls: [nats://127.0.0.1:4222]\n  mqttUrl: tcp://127.0.0.1:1883\n  authIssuerSeed: SAAEXAMPLE\n  reconcileIntervalSec: -5\nauthClient:\n  user: $tio-auth\n  password: secret\n", "reconcileIntervalSec"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -137,6 +139,8 @@ external:
   authIssuerSeed: SAAEXAMPLE
   presenceReplicas: 3
   jetStreamDefaultMaxConsumers: 50000
+  authConcurrency: 256
+  reconcileIntervalSec: 45
   instanceId: tio-stateless-1
 authClient:
   user: $tio-auth
@@ -150,6 +154,8 @@ mqttPublisher:
 	require.True(t, cfg.Connector.Nats.IsExternal())
 	require.Equal(t, 50000, cfg.Connector.Nats.EffectiveDefaultMaxConsumers())
 	require.Equal(t, 3, cfg.Connector.Nats.External.PresenceReplicas)
+	require.Equal(t, 256, cfg.Connector.Nats.External.AuthConcurrency)
+	require.Equal(t, 45, cfg.Connector.Nats.External.ReconcileIntervalSec)
 	require.Equal(t, "tio-stateless-1", cfg.Connector.Nats.External.InstanceID)
 	require.Equal(t, "mqtt.example.test", cfg.Connector.Nats.MqttPublisher.TLS.ServerName)
 }

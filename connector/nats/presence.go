@@ -20,9 +20,11 @@ import (
 )
 
 const (
-	presenceKVBucket      = "TIO_PRESENCE"
-	presenceKeyPrefix     = "presence."
-	reconcileInterval     = 10 * time.Second
+	presenceKVBucket                 = "TIO_PRESENCE"
+	presenceKeyPrefix                = "presence."
+	externalReconcileLeaseKey        = "leader.reconcile"
+	reconcileInterval                = 10 * time.Second
+	defaultExternalReconcileInterval = 30 * time.Second
 	systemRequestTimeout  = 2 * time.Second
 	systemResponseQuiet   = 200 * time.Millisecond
 	sysConnectSubj        = "$SYS.ACCOUNT." + AppAccountName + ".CONNECT"
@@ -971,8 +973,65 @@ func (c *Connector) publishMqttPresence(thingId string, ts time.Time, eventType 
 	}
 }
 
+type reconcileLease struct {
+	InstanceID      string `json:"instanceId"`
+	ExpiresAtUnixMs int64  `json:"expiresAtUnixMs"`
+}
+
+func (c *Connector) externalReconcileInterval() time.Duration {
+	if c.cfg.External.ReconcileIntervalSec > 0 {
+		return time.Duration(c.cfg.External.ReconcileIntervalSec) * time.Second
+	}
+	return defaultExternalReconcileInterval
+}
+
+func (c *Connector) tryAcquireExternalReconcileLease(kv nats.KeyValue, ttl time.Duration) bool {
+	if kv == nil || c.instanceID == "" {
+		return false
+	}
+	now := time.Now().UnixMilli()
+	next := reconcileLease{
+		InstanceID:      c.instanceID,
+		ExpiresAtUnixMs: now + ttl.Milliseconds(),
+	}
+	payload, err := json.Marshal(next, json.Deterministic(true), json.FormatNilMapAsNull(true), json.FormatNilSliceAsNull(true))
+	if err != nil {
+		return false
+	}
+	entry, err := kv.Get(externalReconcileLeaseKey)
+	if errors.Is(err, nats.ErrKeyNotFound) {
+		_, err = kv.Create(externalReconcileLeaseKey, payload)
+		return err == nil
+	}
+	if err != nil {
+		return false
+	}
+	var cur reconcileLease
+	if json.Unmarshal(entry.Value(), &cur) == nil && cur.InstanceID != c.instanceID && now < cur.ExpiresAtUnixMs {
+		return false
+	}
+	_, err = kv.Update(externalReconcileLeaseKey, payload, entry.Revision())
+	return err == nil
+}
+
 func (c *Connector) startReconciliation(ctx context.Context) {
-	ticker := time.NewTicker(reconcileInterval)
+	interval := reconcileInterval
+	if c.isExternal() {
+		interval = c.externalReconcileInterval()
+		// Spread startup ticks slightly across replicas.
+		jitter := min(3*time.Second, interval/4)
+		if jitter > 0 {
+			delay := time.Duration(presenceShardIndex(c.instanceID, 1000)) * jitter / 1000
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -989,7 +1048,12 @@ func (c *Connector) startReconciliation(ctx context.Context) {
 		case <-ticker.C:
 			if ctx.Err() == nil {
 				if c.isExternal() {
-					c.reconcileExternal()
+					c.presenceMu.RLock()
+					kv := c.kv
+					c.presenceMu.RUnlock()
+					if c.tryAcquireExternalReconcileLease(kv, interval+5*time.Second) {
+						c.reconcileExternal()
+					}
 				} else {
 					c.reconcile()
 				}
@@ -1103,7 +1167,7 @@ func (c *Connector) reconcileExternal() {
 	kv := c.kv
 	c.presenceMu.RUnlock()
 
-	rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
 	varzList, err := sysPingVarz(rctx, sysConn)
@@ -1117,6 +1181,17 @@ func (c *Connector) reconcileExternal() {
 	})
 	if err != nil {
 		return
+	}
+	allComplete := len(perServer) == len(varzList)
+	for _, sc := range perServer {
+		if !sc.Complete {
+			allComplete = false
+			break
+		}
+	}
+	if !allComplete {
+		slog.Warn("reconcile: incomplete cluster connz snapshot; skipping stale-offline marking",
+			"varzNodes", len(varzList), "connzNodes", len(perServer))
 	}
 	type connKey struct {
 		serverID string
@@ -1156,7 +1231,7 @@ func (c *Connector) reconcileExternal() {
 	seen := make(map[string]presenceSnapshotEntry, len(entries))
 	for _, e := range entries {
 		seen[e.rec.ThingId] = e
-		if !e.rec.Connected {
+		if !e.rec.Connected || !allComplete {
 			continue
 		}
 		if _, alive := liveByUser[e.rec.ThingId]; alive {

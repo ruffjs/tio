@@ -24,6 +24,7 @@ import (
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nkeys"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"ruff.io/tio/broker"
 	"ruff.io/tio/config"
@@ -394,6 +395,46 @@ func TestExternalNatsAuthCalloutRestartPresenceKickAndMonitor(t *testing.T) {
 		ok, err := c2.IsConnected("dev-1")
 		return err == nil && !ok
 	}, 5*time.Second, 100*time.Millisecond)
+
+	// 10. Paginated sysFetchServerConnz fetches every connection across small pages.
+	varzList, err := sysPingVarz(t.Context(), c2.sysConn)
+	require.NoError(t, err)
+	totalFetched := 0
+	for _, v := range varzList {
+		sc := sysFetchServerConnz(t.Context(), c2.sysConn, v.ID, v.Name, &server.ConnzOptions{Account: AppAccountName, Username: true}, 1)
+		require.True(t, sc.Complete)
+		totalFetched += len(sc.Conns)
+	}
+	require.GreaterOrEqual(t, totalFetched, 2)
+
+	// 11. Reconcile KV lease allows only one instance until expiry.
+	require.True(t, c2.tryAcquireExternalReconcileLease(c2.kv, 200*time.Millisecond))
+	other := &Connector{instanceID: "tio-stateless-other"}
+	require.False(t, other.tryAcquireExternalReconcileLease(c2.kv, 200*time.Millisecond))
+	time.Sleep(250 * time.Millisecond)
+	require.True(t, other.tryAcquireExternalReconcileLease(c2.kv, 200*time.Millisecond))
+
+	// 12. Auth Callout Prometheus metrics recorded allow & deny.
+	mfs, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+	var allowCnt, denyCnt float64
+	for _, mf := range mfs {
+		if mf.GetName() != "tio_auth_callout_requests_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == "result" && lp.GetValue() == "allow" {
+					allowCnt += m.GetCounter().GetValue()
+				}
+				if lp.GetName() == "result" && lp.GetValue() == "deny" {
+					denyCnt += m.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	require.GreaterOrEqual(t, allowCnt, float64(3))
+	require.GreaterOrEqual(t, denyCnt, float64(1))
 }
 
 func TestExtractPEMCertCNRequiresVerifiedChain(t *testing.T) {

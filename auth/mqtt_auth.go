@@ -79,6 +79,7 @@ func authenticateByCertificate(ctx context.Context, authCtx connector.AuthContex
 	return connector.AuthResult{
 		Principal:  thingID,
 		AuthMethod: "certificate",
+		IsGateway:  new(th.IsGateway),
 	}, true
 }
 
@@ -112,6 +113,7 @@ func handleGetThingError(ctx context.Context, authCtx connector.AuthContext, err
 			return connector.AuthResult{
 				Principal:  authCtx.Username,
 				AuthMethod: "password-provision",
+				IsGateway:  new(false),
 			}, true
 		}
 	}
@@ -135,12 +137,14 @@ func authenticateWithThing(ctx context.Context, authCtx connector.AuthContext, t
 		return connector.AuthResult{
 			Principal:  user,
 			AuthMethod: "password-bootstrap",
+			IsGateway:  new(th.IsGateway),
 		}, true
 	case password != "" && th.AuthValue == password:
 		slog.Info("Mqtt client authorized", "user", user, "clientId", clientID)
 		return connector.AuthResult{
 			Principal:  user,
 			AuthMethod: "password",
+			IsGateway:  new(th.IsGateway),
 		}, true
 	default:
 		logFailure("password is wrong", user, clientID)

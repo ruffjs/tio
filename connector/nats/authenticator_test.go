@@ -247,7 +247,7 @@ func TestNatsAuthenticator_ThingCannotAccessSysSubjects(t *testing.T) {
 
 func TestNatsAuthenticator_ThingPermissions(t *testing.T) {
 	authn := &NatsAuthenticator{protocolMode: "legacy"}
-	perms := authn.thingPermissions("test-thing", false)
+	perms := authn.thingPermissions("test-thing", false, nil)
 
 	require.NotNil(t, perms)
 	require.NotNil(t, perms.Publish)
@@ -321,7 +321,7 @@ func TestNatsAuthenticator_MqttThingWildcardSubscriptions(t *testing.T) {
 
 func TestNatsAuthenticator_SimpleThingPermissionsExcludeLegacy(t *testing.T) {
 	authn := &NatsAuthenticator{protocolMode: "simple"}
-	perms := authn.thingPermissions("test-thing", false)
+	perms := authn.thingPermissions("test-thing", false, nil)
 
 	require.Equal(t, []string{
 		"tio.test-thing.>",
@@ -344,12 +344,12 @@ func TestNatsAuthenticator_SuperUserPermissions(t *testing.T) {
 	for _, mode := range []string{"legacy", "simple", "dual"} {
 		t.Run(mode, func(t *testing.T) {
 			authn := &NatsAuthenticator{protocolMode: mode, superUsers: []config.UserPassword{{Name: "admin"}}}
-			perms := authn.thingPermissions("admin", true)
+			perms := authn.thingPermissions("admin", true, nil)
 			require.Equal(t, []string{">"}, perms.Publish.Allow)
 			require.Equal(t, []string{">"}, perms.Subscribe.Allow)
 			require.Empty(t, perms.Publish.Deny)
 			require.Empty(t, perms.Subscribe.Deny)
-			ordinary := authn.thingPermissions("admin", false)
+			ordinary := authn.thingPermissions("admin", false, nil)
 			require.NotContains(t, ordinary.Publish.Allow, ">", "a matching name must not grant superuser access")
 			require.NotContains(t, ordinary.Subscribe.Allow, ">")
 		})
@@ -433,7 +433,7 @@ func TestNatsAuthenticator_SuperUserAllTopics(t *testing.T) {
 
 func TestNatsAuthenticator_DualThingPermissions(t *testing.T) {
 	authn := &NatsAuthenticator{protocolMode: "dual"}
-	perms := authn.thingPermissions("test-thing", false)
+	perms := authn.thingPermissions("test-thing", false, nil)
 
 	require.Equal(t, []string{
 		"tio.test-thing.>",
@@ -473,7 +473,7 @@ func TestThingPermissionsForGatewayIncludesBoundThings(t *testing.T) {
 	bg := &stubBindingGetter{boundThings: []string{"device-a", "device-b"}}
 	authn := NewNatsAuthenticator(nil, bg, nil, appClient, sysClient, mqttPub, "legacy")
 
-	perms := authn.thingPermissions("gateway-1", false)
+	perms := authn.thingPermissions("gateway-1", false, nil)
 
 	expectedPublish := []string{
 		"$iothub.things.gateway-1.>",
@@ -511,7 +511,7 @@ func TestDualThingPermissionsForGatewayIncludesBoundThings(t *testing.T) {
 		config.NatsClientConfig{User: "sys", Password: "sys"},
 		config.NatsClientConfig{User: "mqtt", Password: "mqtt"}, "dual")
 
-	perms := authn.thingPermissions("gateway-1", false)
+	perms := authn.thingPermissions("gateway-1", false, nil)
 
 	require.Equal(t, []string{
 		"tio.gateway-1.>",
@@ -553,4 +553,34 @@ func TestNatsAuthenticator_SystemAccountRequired(t *testing.T) {
 		nc.Close()
 	}
 	require.ErrorIs(t, err, nats.ErrAuthorization)
+}
+
+type countingBindingGetter struct {
+	calls int
+}
+
+func (g *countingBindingGetter) IsBoundGateway(context.Context, string, string) (bool, error) {
+	return false, nil
+}
+
+func (g *countingBindingGetter) GetBoundThingIds(context.Context, string) ([]string, error) {
+	g.calls++
+	return []string{"sub-1"}, nil
+}
+
+func TestNatsAuthenticator_SkipsBindingQueryForNonGateway(t *testing.T) {
+	bg := &countingBindingGetter{}
+	authn := NewNatsAuthenticator(nil, bg, nil,
+		config.NatsClientConfig{User: "app", Password: "app"},
+		config.NatsClientConfig{User: "sys", Password: "sys"},
+		config.NatsClientConfig{User: "mqtt", Password: "mqtt"}, "dual")
+
+	_ = authn.thingPermissions("dev-1", false, new(false))
+	require.Zero(t, bg.calls, "non-gateway must skip GetBoundThingIds query")
+
+	_ = authn.thingPermissions("gw-1", false, new(true))
+	require.Equal(t, 1, bg.calls, "gateway must query GetBoundThingIds")
+
+	_ = authn.thingPermissions("legacy-1", false, nil)
+	require.Equal(t, 2, bg.calls, "unknown gateway flag must preserve GetBoundThingIds query")
 }
