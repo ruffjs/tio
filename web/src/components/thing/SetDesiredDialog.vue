@@ -95,6 +95,10 @@ const props = defineProps({
     type: Object,
     default: null,
   },
+  initialDesired: {
+    type: Object,
+    default: null,
+  },
   currentReported: {
     type: Object,
     default: null,
@@ -131,10 +135,12 @@ const insertExample = () => {
 };
 
 watch(
-  () => props.visible,
-  (visible) => {
+  () => [props.visible, props.initialDesired],
+  ([visible]) => {
     if (!visible) return;
-    desiredText.value = "{}";
+    desiredText.value = props.initialDesired
+      ? JSON.stringify(props.initialDesired, null, 2)
+      : "{}";
     hasJSONError.value = false;
     checkVersion.value = false;
   },

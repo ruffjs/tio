@@ -119,7 +119,7 @@
           @delete="handleDeleteTag"
         />
         <div class="thing-shadow-state">
-          <ShadowData @call="desiredVisible = true" />
+          <ShadowData @call="openDesiredDialog" />
         </div>
       </main>
     </div>
@@ -144,10 +144,11 @@
     :visible="desiredVisible"
     :thing-id="thingId"
     :current-desired="shadow?.state?.desired"
+    :initial-desired="desiredInitial"
     :current-reported="shadow?.state?.reported"
     :current-version="shadow?.version || 0"
     @done="updateCurrentShadow"
-    @close="desiredVisible = false"
+    @close="closeDesiredDialog"
   />
   <EditThingForm v-if="editVisible" :visible="editVisible" :model="thing" @close="editVisible = false" @save="handleSaveThing" />
 </template>
@@ -203,6 +204,7 @@ const invokeVisible = ref(false);
 const tagsVisible = ref(false);
 const editingTag = ref(null);
 const desiredVisible = ref(false);
+const desiredInitial = ref(null);
 const editVisible = ref(false);
 const metaFields = computed(() => createMetaFields(t));
 // 设备级协议/编码为空时跟随部署配置
@@ -225,6 +227,16 @@ const openEditTag = (tag) => {
 const closeTagsDialog = () => {
   tagsVisible.value = false;
   editingTag.value = null;
+};
+
+const openDesiredDialog = (initial = null) => {
+  desiredInitial.value = initial && typeof initial === "object" ? initial : null;
+  desiredVisible.value = true;
+};
+
+const closeDesiredDialog = () => {
+  desiredVisible.value = false;
+  desiredInitial.value = null;
 };
 
 const handleDeleteTag = async (key) => {
