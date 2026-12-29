@@ -340,23 +340,80 @@ func TestExternalNatsAuthCalloutRestartPresenceKickAndMonitor(t *testing.T) {
 
 	// 6. Cluster-wide Broker Monitor reads all 3 standalone NATS nodes.
 	mon := broker.New(c1.MonitorServer(), c1.JetStream(), broker.Options{
-		ClusterVarz: c1,
+		ClusterVarz:  c1,
+		ClusterConnz: c1,
+		External:     true,
 	})
 	mon.Start(t.Context())
-	ov := mon.Overview()
+	ov := mon.Overview("")
+	require.Equal(t, broker.ModeExternalCluster, ov.Mode)
+	require.Equal(t, "cluster", ov.Scope)
 	require.NotNil(t, ov.Cluster)
 	require.Equal(t, 3, ov.Cluster.NodeCount)
 	require.GreaterOrEqual(t, ov.Cluster.Connections, 3)
+	for _, n := range ov.Cluster.Nodes {
+		require.False(t, n.Local)
+		require.Greater(t, n.Mem, int64(0))
+		require.NotEmpty(t, n.Uptime)
+	}
 
 	page, err := mon.Connections(broker.ConnQuery{ClientID: "dev-2", Page: 1, PageSize: 10})
 	require.NoError(t, err)
 	require.Equal(t, 1, page.Total)
 	require.Equal(t, "dev-2", page.Items[0].ClientID)
+	require.NotEmpty(t, page.Items[0].Node)
 
-	detail, err := mon.Connection(page.Items[0].CID)
+	ownerNode := page.Items[0].Node
+	ownerCID := page.Items[0].CID
+
+	nodeOv := mon.Overview(ownerNode)
+	require.Equal(t, ownerNode, nodeOv.SelectedNode)
+	require.Equal(t, "node", nodeOv.Scope)
+
+	mqttPage, err := mon.Connections(broker.ConnQuery{Type: "mqtt", Page: 1, PageSize: 20})
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, mqttPage.Total, 3)
+	mqttIDs := make([]string, 0, len(mqttPage.Items))
+	for _, item := range mqttPage.Items {
+		require.Equal(t, "mqtt", item.Type)
+		require.NotEmpty(t, item.Node)
+		mqttIDs = append(mqttIDs, item.ClientID)
+	}
+	require.Contains(t, mqttIDs, "dev-1")
+	require.Contains(t, mqttIDs, "dev-2")
+	require.Contains(t, mqttIDs, "dev-3")
+
+	nodePage, err := mon.Connections(broker.ConnQuery{Node: ownerNode, Page: 1, PageSize: 20})
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, nodePage.Total, 1)
+	for _, item := range nodePage.Items {
+		require.Equal(t, ownerNode, item.Node)
+	}
+
+	detail, err := mon.Connection(ownerCID, ownerNode)
 	require.NoError(t, err)
 	require.Equal(t, "dev-2", detail.ClientID)
+	require.Equal(t, ownerNode, detail.Node)
 	require.NotEmpty(t, detail.Subscriptions)
+	require.NotEmpty(t, detail.SubscriptionQoS, "MQTT QoS should be resolved from $MQTT_sess")
+	for _, q := range detail.SubscriptionQoS {
+		require.Equal(t, 0, q)
+	}
+
+	// Querying another node for dev-2's CID must not return dev-2.
+	for _, n := range ov.Cluster.Nodes {
+		if n.Node == ownerNode {
+			continue
+		}
+		other, otherErr := mon.Connection(ownerCID, n.Node)
+		if otherErr == nil {
+			require.NotEqual(t, "dev-2", other.ClientID)
+			require.Equal(t, n.Node, other.Node)
+		} else {
+			require.ErrorIs(t, otherErr, broker.ErrConnectionNotFound)
+		}
+		break
+	}
 
 	// 7. Stateless tio full restart: device MUST stay connected (zero disconnect)!
 	require.NoError(t, c1.Shutdown())
@@ -435,6 +492,20 @@ func TestExternalNatsAuthCalloutRestartPresenceKickAndMonitor(t *testing.T) {
 	}
 	require.GreaterOrEqual(t, allowCnt, float64(3))
 	require.GreaterOrEqual(t, denyCnt, float64(1))
+
+	// 13. Remove actively connected dev-3: purges KV key and history/tombstone,
+	// and delayed async $SYS disconnect must not resurrect it.
+	require.True(t, d3.IsConnected())
+	require.NoError(t, c2.Remove("dev-3"))
+	require.Eventually(t, func() bool {
+		return !d3.IsConnected()
+	}, 5*time.Second, 50*time.Millisecond)
+	time.Sleep(300 * time.Millisecond)
+
+	_, err = c2.kv.Get(presenceKeyPrefix + "dev-3")
+	require.ErrorIs(t, err, nats.ErrKeyNotFound)
+	_, err = c2.js.GetLastMsg("KV_"+presenceKVBucket, "$KV."+presenceKVBucket+"."+presenceKeyPrefix+"dev-3")
+	require.ErrorIs(t, err, nats.ErrMsgNotFound)
 }
 
 func TestExtractPEMCertCNRequiresVerifiedChain(t *testing.T) {

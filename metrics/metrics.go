@@ -259,6 +259,79 @@ var (
 		},
 	)
 
+	// Per-node NATS metrics sampled from ClusterVarz.
+	NATSNodeConnections = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "tio_nats_node_connections",
+			Help: "Current number of client connections on a NATS cluster node",
+		},
+		[]string{"node"},
+	)
+
+	NATSNodeSubscriptions = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "tio_nats_node_subscriptions",
+			Help: "Current number of active subscriptions on a NATS cluster node",
+		},
+		[]string{"node"},
+	)
+
+	NATSNodeMemBytes = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "tio_nats_node_mem_bytes",
+			Help: "Resident memory bytes used by a NATS cluster node",
+		},
+		[]string{"node"},
+	)
+
+	NATSNodeCPUPercent = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "tio_nats_node_cpu_percent",
+			Help: "CPU usage percentage reported by a NATS cluster node",
+		},
+		[]string{"node"},
+	)
+
+	NATSNodeSlowConsumers = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "tio_nats_node_slow_consumers",
+			Help: "Cumulative slow consumer disconnects reported by a NATS cluster node",
+		},
+		[]string{"node"},
+	)
+
+	NATSNodeInMsgs = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "tio_nats_node_in_msgs",
+			Help: "Cumulative client messages received by a NATS cluster node",
+		},
+		[]string{"node"},
+	)
+
+	NATSNodeOutMsgs = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "tio_nats_node_out_msgs",
+			Help: "Cumulative client messages sent by a NATS cluster node",
+		},
+		[]string{"node"},
+	)
+
+	NATSNodeInBytes = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "tio_nats_node_in_bytes",
+			Help: "Cumulative client bytes received by a NATS cluster node",
+		},
+		[]string{"node"},
+	)
+
+	NATSNodeOutBytes = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "tio_nats_node_out_bytes",
+			Help: "Cumulative client bytes sent by a NATS cluster node",
+		},
+		[]string{"node"},
+	)
+
 	// External NATS Auth Callout metrics.
 	AuthCalloutDuration = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
@@ -331,6 +404,17 @@ func init() {
 		MQTTJetStreamConsumerLimit,
 		MQTTConsumerCreateErrors,
 
+		// Per-node NATS metrics
+		NATSNodeConnections,
+		NATSNodeSubscriptions,
+		NATSNodeMemBytes,
+		NATSNodeCPUPercent,
+		NATSNodeSlowConsumers,
+		NATSNodeInMsgs,
+		NATSNodeOutMsgs,
+		NATSNodeInBytes,
+		NATSNodeOutBytes,
+
 		// External NATS Auth Callout metrics
 		AuthCalloutDuration,
 		AuthCalloutRequests,
@@ -339,6 +423,19 @@ func init() {
 }
 
 var metricsHandler = promhttp.Handler()
+
+// DeleteNATSNodeMetrics removes all per-node GaugeVec series for a vanished node label.
+func DeleteNATSNodeMetrics(node string) {
+	NATSNodeConnections.DeleteLabelValues(node)
+	NATSNodeSubscriptions.DeleteLabelValues(node)
+	NATSNodeMemBytes.DeleteLabelValues(node)
+	NATSNodeCPUPercent.DeleteLabelValues(node)
+	NATSNodeSlowConsumers.DeleteLabelValues(node)
+	NATSNodeInMsgs.DeleteLabelValues(node)
+	NATSNodeOutMsgs.DeleteLabelValues(node)
+	NATSNodeInBytes.DeleteLabelValues(node)
+	NATSNodeOutBytes.DeleteLabelValues(node)
+}
 
 func Service() *restful.WebService {
 	ws := new(restful.WebService)

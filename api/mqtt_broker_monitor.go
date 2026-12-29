@@ -11,11 +11,11 @@ import (
 	rest "ruff.io/tio/pkg/restapi"
 )
 
-// BrokerMonitor is the read-only view of the embedded NATS broker.
+// BrokerMonitor is the read-only view of the NATS broker.
 type BrokerMonitor interface {
-	Overview() broker.Overview
+	Overview(node string) broker.Overview
 	Connections(broker.ConnQuery) (broker.ConnPage, error)
-	Connection(cid uint64) (broker.ConnDetail, error)
+	Connection(cid uint64, node string) (broker.ConnDetail, error)
 }
 
 func addMonitorRoutes(ws *restful.WebService, monitor BrokerMonitor) {
@@ -25,11 +25,12 @@ func addMonitorRoutes(ws *restful.WebService, monitor BrokerMonitor) {
 				sendBrokerErr(resp, http.StatusServiceUnavailable, "broker monitoring is not available")
 				return
 			}
-			rest.SendRespOK(resp, monitor.Overview())
+			rest.SendRespOK(resp, monitor.Overview(req.QueryParameter("node")))
 		}).
 		Operation("broker-overview").
-		Doc("Embedded NATS node overview and the last hour of message/byte rates").
+		Doc("NATS broker overview and the last hour of message/byte rates (cluster-wide or scoped to one node)").
 		Metadata(restfulspec.KeyOpenAPITags, []string{"mqttBroker"}).
+		Param(ws.QueryParameter("node", "Optional NATS node name or ID to scope rate series to one node").DataType("string")).
 		Returns(http.StatusOK, "OK", rest.RespOK(broker.Overview{})))
 
 	ws.Route(ws.GET("/monitor/connections").
@@ -51,8 +52,10 @@ func addMonitorRoutes(ws *restful.WebService, monitor BrokerMonitor) {
 			rest.SendRespOK(resp, page)
 		}).
 		Operation("broker-connections").
-		Doc("Online connections of the current node, filtered, sorted and paged by NATS").
+		Doc("Online connections across the broker or a selected node, filtered, sorted and paged").
 		Metadata(restfulspec.KeyOpenAPITags, []string{"mqttBroker"}).
+		Param(ws.QueryParameter("node", "Filter by NATS node name or ID").DataType("string")).
+		Param(ws.QueryParameter("type", "Filter by connection type: mqtt or nats").DataType("string")).
 		Param(ws.QueryParameter("clientId", "Exact MQTT client ID").DataType("string")).
 		Param(ws.QueryParameter("sort", "NATS connection sort: cid, start, subs, pending, msgs_to, msgs_from, bytes_to, bytes_from, last, idle, uptime or rtt").DataType("string")).
 		Param(ws.QueryParameter("page", "Page number, starting at 1").DataType("integer")).
@@ -70,7 +73,7 @@ func addMonitorRoutes(ws *restful.WebService, monitor BrokerMonitor) {
 				sendBrokerErr(resp, http.StatusBadRequest, "invalid connection ID")
 				return
 			}
-			detail, err := monitor.Connection(cid)
+			detail, err := monitor.Connection(cid, req.QueryParameter("node"))
 			if errors.Is(err, broker.ErrConnectionNotFound) {
 				sendBrokerErr(resp, http.StatusNotFound, "connection closed")
 				return
@@ -85,14 +88,20 @@ func addMonitorRoutes(ws *restful.WebService, monitor BrokerMonitor) {
 		Doc("Subscriptions of one online connection").
 		Metadata(restfulspec.KeyOpenAPITags, []string{"mqttBroker"}).
 		Param(ws.PathParameter("cid", "NATS connection ID").DataType("integer")).
+		Param(ws.QueryParameter("node", "Optional NATS node name or ID to disambiguate CID across cluster nodes").DataType("string")).
 		Returns(http.StatusOK, "OK", rest.RespOK(broker.ConnDetail{})))
 
 }
 
 func parseConnQuery(req *restful.Request) (broker.ConnQuery, error) {
 	q := broker.ConnQuery{
+		Node:     req.QueryParameter("node"),
+		Type:     req.QueryParameter("type"),
 		ClientID: req.QueryParameter("clientId"),
 		Sort:     req.QueryParameter("sort"),
+	}
+	if !broker.ValidConnType(q.Type) {
+		return q, errors.New("invalid connection type")
 	}
 	if q.Sort == "" {
 		q.Sort = "subs"

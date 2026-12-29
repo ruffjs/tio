@@ -1101,17 +1101,28 @@ func (c *Connector) processExternalPresenceEvent(job presenceEventJob) {
 		if getErr == nil {
 			rev = existing.Revision()
 			var cur PresenceRecord
-			if json.Unmarshal(existing.Value(), &cur) == nil && !job.isConnect && cur.Connected {
-				// Ignore stale disconnect if a newer connection on the same or
-				// another NATS server already owns this thingId.
-				if cur.InstanceId != "" && rec.InstanceId != "" && cur.InstanceId != rec.InstanceId {
-					return
-				}
-				if cur.ConnId != 0 && rec.ConnId != 0 && cur.ConnId != rec.ConnId {
+			if json.Unmarshal(existing.Value(), &cur) == nil {
+				if !job.isConnect {
+					if !cur.Connected {
+						return
+					}
+					// Ignore stale disconnect if a newer connection on the same or
+					// another NATS server already owns this thingId.
+					if cur.InstanceId != "" && rec.InstanceId != "" && cur.InstanceId != rec.InstanceId {
+						return
+					}
+					if cur.ConnId != 0 && rec.ConnId != 0 && cur.ConnId != rec.ConnId {
+						return
+					}
+				} else if cur.Connected && cur.InstanceId != "" && cur.InstanceId == rec.InstanceId && cur.ConnId != 0 && cur.ConnId == rec.ConnId {
 					return
 				}
 			}
-		} else if !errors.Is(getErr, nats.ErrKeyNotFound) {
+		} else if errors.Is(getErr, nats.ErrKeyNotFound) {
+			if !job.isConnect {
+				return
+			}
+		} else {
 			slog.Warn("external presence: get key failed", "thingId", job.thingId, "error", getErr)
 			return
 		}

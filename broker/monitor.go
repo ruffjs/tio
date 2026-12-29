@@ -3,6 +3,8 @@ package broker
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/json/v2"
 	"errors"
 	"math"
 	"slices"
@@ -14,6 +16,62 @@ import (
 	"github.com/nats-io/nats.go"
 	"ruff.io/tio/metrics"
 )
+
+const (
+	mqttSessionStreamName  = "$MQTT_sess"
+	mqttSessionSubjectPref = "$MQTT.sess."
+	mqttSessionHashDigits  = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	mqttSessionHashLen     = 8
+)
+
+// lastMsgGetter is implemented by nats.JetStreamContext; it is optional so tests and
+// minimal StreamInfoer implementations keep working.
+type lastMsgGetter interface {
+	GetLastMsg(stream, subject string, opts ...nats.JSOpt) (*nats.RawStreamMsg, error)
+}
+
+// mqttSessionHash mirrors nats-server's getHash used for $MQTT.sess.<hash> subjects.
+func mqttSessionHash(clientID string) string {
+	sum := sha256.Sum256([]byte(clientID))
+	out := make([]byte, mqttSessionHashLen)
+	for i := range mqttSessionHashLen {
+		out[i] = mqttSessionHashDigits[int(sum[i])%len(mqttSessionHashDigits)]
+	}
+	return string(out)
+}
+
+// lookupMQTTSubQoS reads the per-subscription QoS recorded in the NATS $MQTT_sess stream.
+// It is best-effort: any failure returns nil so the detail view still works.
+func (m *Monitor) lookupMQTTSubQoS(clientID string, subs []string) map[string]int {
+	if clientID == "" || len(subs) == 0 || m.streams == nil {
+		return nil
+	}
+	getter, ok := m.streams.(lastMsgGetter)
+	if !ok {
+		return nil
+	}
+	msg, err := getter.GetLastMsg(mqttSessionStreamName, mqttSessionSubjectPref+mqttSessionHash(clientID), nats.MaxWait(500*time.Millisecond))
+	if err != nil || msg == nil {
+		return nil
+	}
+	var sess struct {
+		ID   string         `json:"id"`
+		Subs map[string]int `json:"subs"`
+	}
+	if json.Unmarshal(msg.Data, &sess) != nil || sess.ID != clientID || len(sess.Subs) == 0 {
+		return nil
+	}
+	out := make(map[string]int, len(subs))
+	for _, s := range subs {
+		if q, ok := sess.Subs[s]; ok && q >= 0 && q <= 2 {
+			out[s] = q
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
 
 const (
 	// StreamName is the JetStream stream the embedded MQTT broker uses.
@@ -74,6 +132,50 @@ type ClusterVarzReader interface {
 	ClusterVarz(ctx context.Context) ([]*server.Varz, error)
 }
 
+// Mode describes how the monitored NATS broker is deployed.
+type Mode string
+
+const (
+	ModeStandalone      Mode = "standalone"
+	ModeEmbeddedCluster Mode = "embedded_cluster"
+	ModeExternalCluster Mode = "external_cluster"
+)
+
+// ValidConnType reports whether typ is an allowed connection type filter.
+func ValidConnType(typ string) bool {
+	return typ == "" || typ == "mqtt" || typ == "nats"
+}
+
+// NodeConnInfo pairs a NATS connection snapshot with the server node that owns it.
+type NodeConnInfo struct {
+	Node     string
+	ServerID string
+	Conn     *server.ConnInfo
+}
+
+// NodeConnzResult holds a page of cluster-aware connection snapshots.
+type NodeConnzResult struct {
+	Conns []NodeConnInfo
+	Total int
+}
+
+// ClusterConnzQuery specifies filters, sort and pagination for ClusterConnz.
+type ClusterConnzQuery struct {
+	Node          string
+	Type          string
+	CID           uint64
+	ClientID      string
+	Sort          server.SortOpt
+	Offset        int
+	Limit         int
+	Subscriptions bool
+}
+
+// ClusterConnzReader returns connection snapshots across cluster nodes with node attribution.
+type ClusterConnzReader interface {
+	ClusterConnz(ctx context.Context, q ClusterConnzQuery) (NodeConnzResult, error)
+}
+
 type Options struct {
 	Interval time.Duration
 	History  time.Duration
@@ -81,6 +183,18 @@ type Options struct {
 	ServerDefaultMaxConsumers int
 	// ClusterVarz optionally aggregates node connection counts across the cluster.
 	ClusterVarz ClusterVarzReader
+	// ClusterConnz optionally queries connections across cluster nodes with node attribution.
+	ClusterConnz ClusterConnzReader
+	// External reports whether the broker is an external standalone NATS cluster.
+	External bool
+}
+
+type nodeCounters struct {
+	Name     string
+	InMsgs   int64
+	OutMsgs  int64
+	InBytes  int64
+	OutBytes int64
 }
 
 type sample struct {
@@ -90,6 +204,7 @@ type sample struct {
 	InBytes     int64
 	OutBytes    int64
 	Connections int
+	Nodes       map[string]nodeCounters
 }
 
 type Monitor struct {
@@ -97,11 +212,12 @@ type Monitor struct {
 	streams StreamInfoer
 	opt     Options
 
-	mu      sync.RWMutex
-	samples []sample
-	node    string
-	version string
-	cluster *ClusterSummary
+	mu               sync.RWMutex
+	samples          []sample
+	node             string
+	version          string
+	cluster          *ClusterSummary
+	knownMetricNodes map[string]struct{}
 }
 
 func New(srv Server, streams StreamInfoer, opt Options) *Monitor {
@@ -153,10 +269,34 @@ func (m *Monitor) sampleCtx(ctx context.Context) {
 		Connections: v.Connections,
 	}
 
-	cluster := m.sampleCluster(ctx, v)
+	cluster, nodeMap, allVarz := m.sampleCluster(ctx, v)
+	s.Nodes = nodeMap
+	s.Connections = cluster.Connections
 	consumer := m.consumerUsage()
 	metrics.MQTTClusterNodes.Set(float64(cluster.NodeCount))
 	metrics.MQTTClusterConnections.Set(float64(cluster.Connections))
+
+	seenNodes := make(map[string]struct{}, len(allVarz))
+	for _, nv := range allVarz {
+		if nv == nil {
+			continue
+		}
+		label := cmp.Or(nv.Name, nv.ID)
+		if label == "" {
+			continue
+		}
+		seenNodes[label] = struct{}{}
+		metrics.NATSNodeConnections.WithLabelValues(label).Set(float64(nv.Connections))
+		metrics.NATSNodeSubscriptions.WithLabelValues(label).Set(float64(nv.Subscriptions))
+		metrics.NATSNodeMemBytes.WithLabelValues(label).Set(float64(nv.Mem))
+		metrics.NATSNodeCPUPercent.WithLabelValues(label).Set(nv.CPU)
+		metrics.NATSNodeSlowConsumers.WithLabelValues(label).Set(float64(nv.SlowConsumers))
+		metrics.NATSNodeInMsgs.WithLabelValues(label).Set(float64(nv.InClientMsgs))
+		metrics.NATSNodeOutMsgs.WithLabelValues(label).Set(float64(nv.OutClientMsgs))
+		metrics.NATSNodeInBytes.WithLabelValues(label).Set(float64(nv.InClientBytes))
+		metrics.NATSNodeOutBytes.WithLabelValues(label).Set(float64(nv.OutClientBytes))
+	}
+
 	switch consumer.State {
 	case "ok":
 		metrics.MQTTJetStreamConsumers.Set(float64(consumer.Usage))
@@ -167,6 +307,12 @@ func (m *Monitor) sampleCtx(ctx context.Context) {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	for oldNode := range m.knownMetricNodes {
+		if _, ok := seenNodes[oldNode]; !ok {
+			metrics.DeleteNATSNodeMetrics(oldNode)
+		}
+	}
+	m.knownMetricNodes = seenNodes
 	m.node = v.Name
 	m.version = v.Version
 	m.cluster = cluster
@@ -176,7 +322,7 @@ func (m *Monitor) sampleCtx(ctx context.Context) {
 	}
 }
 
-func (m *Monitor) sampleCluster(parent context.Context, local *server.Varz) *ClusterSummary {
+func (m *Monitor) sampleCluster(parent context.Context, local *server.Varz) (*ClusterSummary, map[string]nodeCounters, []*server.Varz) {
 	var all []*server.Varz
 	if m.opt.ClusterVarz != nil {
 		ctx, cancel := context.WithTimeout(parent, time.Second)
@@ -191,19 +337,38 @@ func (m *Monitor) sampleCluster(parent context.Context, local *server.Varz) *Clu
 	}
 
 	nodes := make([]NodeSummary, 0, len(all))
+	nodeMap := make(map[string]nodeCounters, len(all))
 	totalConns := 0
 	for _, v := range all {
 		if v == nil {
 			continue
 		}
-		isLocal := (local.ID != "" && v.ID != "" && v.ID == local.ID) ||
-			((local.ID == "" || v.ID == "") && v.Name == local.Name)
+		isLocal := !m.opt.External && (
+			(local.ID != "" && v.ID != "" && v.ID == local.ID) ||
+				((local.ID == "" || v.ID == "") && v.Name == local.Name))
 		totalConns += v.Connections
+		if key := cmp.Or(v.ID, v.Name); key != "" {
+			nodeMap[key] = nodeCounters{
+				Name:     v.Name,
+				InMsgs:   v.InClientMsgs,
+				OutMsgs:  v.OutClientMsgs,
+				InBytes:  v.InClientBytes,
+				OutBytes: v.OutClientBytes,
+			}
+		}
 		nodes = append(nodes, NodeSummary{
-			Node:        v.Name,
-			Version:     v.Version,
-			Connections: v.Connections,
-			Local:       isLocal,
+			Node:          v.Name,
+			ServerID:      v.ID,
+			Version:       v.Version,
+			Connections:   v.Connections,
+			Subscriptions: v.Subscriptions,
+			Mem:           v.Mem,
+			CPU:           v.CPU,
+			Uptime:        v.Uptime,
+			SlowConsumers: v.SlowConsumers,
+			InMsgs:        v.InClientMsgs,
+			OutMsgs:       v.OutClientMsgs,
+			Local:         isLocal,
 		})
 	}
 	slices.SortFunc(nodes, func(a, b NodeSummary) int {
@@ -213,7 +378,7 @@ func (m *Monitor) sampleCluster(parent context.Context, local *server.Varz) *Clu
 		NodeCount:   len(nodes),
 		Connections: totalConns,
 		Nodes:       nodes,
-	}
+	}, nodeMap, all
 }
 
 type SeriesPoint struct {
@@ -234,10 +399,18 @@ type ConsumerUsage struct {
 }
 
 type NodeSummary struct {
-	Node        string `json:"node"`
-	Version     string `json:"version"`
-	Connections int    `json:"connections"`
-	Local       bool   `json:"local,omitzero"`
+	Node          string  `json:"node"`
+	ServerID      string  `json:"serverId,omitempty"`
+	Version       string  `json:"version"`
+	Connections   int     `json:"connections"`
+	Subscriptions uint32  `json:"subscriptions,omitzero"`
+	Mem           int64   `json:"mem,omitzero"`
+	CPU           float64 `json:"cpu,omitzero"`
+	Uptime        string  `json:"uptime,omitempty"`
+	SlowConsumers int64   `json:"slowConsumers,omitzero"`
+	InMsgs        int64   `json:"inMsgs,omitzero"`
+	OutMsgs       int64   `json:"outMsgs,omitzero"`
+	Local         bool    `json:"local,omitzero"`
 }
 
 type ClusterSummary struct {
@@ -247,16 +420,19 @@ type ClusterSummary struct {
 }
 
 type Overview struct {
-	Node        string          `json:"node"`
-	Version     string          `json:"version"`
-	SampledAt   time.Time       `json:"sampledAt"`
-	Connections int             `json:"connections"`
-	Cluster     *ClusterSummary `json:"cluster,omitzero"`
-	Consumer    ConsumerUsage   `json:"consumer"`
-	Series      []SeriesPoint   `json:"series"`
+	Mode         Mode            `json:"mode"`
+	Scope        string          `json:"scope"`
+	SelectedNode string          `json:"selectedNode,omitempty"`
+	Node         string          `json:"node"`
+	Version      string          `json:"version"`
+	SampledAt    time.Time       `json:"sampledAt"`
+	Connections  int             `json:"connections"`
+	Cluster      *ClusterSummary `json:"cluster,omitzero"`
+	Consumer     ConsumerUsage   `json:"consumer"`
+	Series       []SeriesPoint   `json:"series"`
 }
 
-func (m *Monitor) Overview() Overview {
+func (m *Monitor) Overview(nodeFilter string) Overview {
 	m.mu.RLock()
 	samples := append([]sample(nil), m.samples...)
 	node, version := m.node, m.version
@@ -268,12 +444,28 @@ func (m *Monitor) Overview() Overview {
 	}
 	m.mu.RUnlock()
 
+	mode := ModeStandalone
+	scope := "node"
+	if m.opt.External {
+		mode = ModeExternalCluster
+		scope = "cluster"
+	} else if cluster != nil && cluster.NodeCount > 1 {
+		mode = ModeEmbeddedCluster
+		scope = "cluster"
+	}
+	if nodeFilter != "" {
+		scope = "node"
+	}
+
 	ov := Overview{
-		Node:     node,
-		Version:  version,
-		Cluster:  cluster,
-		Consumer: m.consumerUsage(),
-		Series:   buildSeries(samples, m.opt.Interval),
+		Mode:         mode,
+		Scope:        scope,
+		SelectedNode: nodeFilter,
+		Node:         node,
+		Version:      version,
+		Cluster:      cluster,
+		Consumer:     m.consumerUsage(),
+		Series:       buildSeries(samples, m.opt.Interval, nodeFilter),
 	}
 	if n := len(samples); n > 0 {
 		ov.SampledAt = samples[n-1].Time
@@ -282,8 +474,23 @@ func (m *Monitor) Overview() Overview {
 	return ov
 }
 
-// buildSeries converts cumulative samples to per-second rates. Counter resets and missing samples leave a gap (null).
-func buildSeries(samples []sample, interval time.Duration) []SeriesPoint {
+func findNodeCounters(nodes map[string]nodeCounters, target string) (nodeCounters, bool) {
+	if nc, ok := nodes[target]; ok {
+		return nc, true
+	}
+	for _, nc := range nodes {
+		if nc.Name == target {
+			return nc, true
+		}
+	}
+	return nodeCounters{}, false
+}
+
+// buildSeries converts cumulative samples to per-second rates.
+// When targetNode is non-empty, only that node's counters are used.
+// Otherwise, when per-node snapshots are available, deltas are summed across monotonic
+// nodes so a single-node restart or transient timeout does not blank out the cluster series.
+func buildSeries(samples []sample, interval time.Duration, targetNode string) []SeriesPoint {
 	maxGap := interval*7/4 + time.Second
 	out := make([]SeriesPoint, 0, len(samples))
 	for i := 1; i < len(samples); i++ {
@@ -291,12 +498,48 @@ func buildSeries(samples []sample, interval time.Duration) []SeriesPoint {
 		dt := cur.Time.Sub(prev.Time).Seconds()
 		p := SeriesPoint{Time: cur.Time}
 		if dt > 0 && cur.Time.Sub(prev.Time) <= maxGap {
-			inMsgs, outMsgs := cur.InMsgs-prev.InMsgs, cur.OutMsgs-prev.OutMsgs
-			inBytes, outBytes := cur.InBytes-prev.InBytes, cur.OutBytes-prev.OutBytes
-			if inMsgs >= 0 && outMsgs >= 0 && inBytes >= 0 && outBytes >= 0 {
-				msgRate := float64(inMsgs+outMsgs) / dt
-				byteRate := float64(inBytes+outBytes) / dt
-				p.MsgRate, p.ByteRate = &msgRate, &byteRate
+			if targetNode != "" {
+				pn, okPrev := findNodeCounters(prev.Nodes, targetNode)
+				cn, okCur := findNodeCounters(cur.Nodes, targetNode)
+				if okPrev && okCur {
+					inMsgs, outMsgs := cn.InMsgs-pn.InMsgs, cn.OutMsgs-pn.OutMsgs
+					inBytes, outBytes := cn.InBytes-pn.InBytes, cn.OutBytes-pn.OutBytes
+					if inMsgs >= 0 && outMsgs >= 0 && inBytes >= 0 && outBytes >= 0 {
+						msgRate := float64(inMsgs+outMsgs) / dt
+						byteRate := float64(inBytes+outBytes) / dt
+						p.MsgRate, p.ByteRate = &msgRate, &byteRate
+					}
+				}
+			} else if len(prev.Nodes) > 0 && len(cur.Nodes) > 0 {
+				var sumMsgs, sumBytes int64
+				matched := 0
+				for id, cn := range cur.Nodes {
+					pn, ok := prev.Nodes[id]
+					if !ok {
+						continue
+					}
+					inMsgs, outMsgs := cn.InMsgs-pn.InMsgs, cn.OutMsgs-pn.OutMsgs
+					inBytes, outBytes := cn.InBytes-pn.InBytes, cn.OutBytes-pn.OutBytes
+					if inMsgs < 0 || outMsgs < 0 || inBytes < 0 || outBytes < 0 {
+						continue
+					}
+					sumMsgs += inMsgs + outMsgs
+					sumBytes += inBytes + outBytes
+					matched++
+				}
+				if matched > 0 {
+					msgRate := float64(sumMsgs) / dt
+					byteRate := float64(sumBytes) / dt
+					p.MsgRate, p.ByteRate = &msgRate, &byteRate
+				}
+			} else {
+				inMsgs, outMsgs := cur.InMsgs-prev.InMsgs, cur.OutMsgs-prev.OutMsgs
+				inBytes, outBytes := cur.InBytes-prev.InBytes, cur.OutBytes-prev.OutBytes
+				if inMsgs >= 0 && outMsgs >= 0 && inBytes >= 0 && outBytes >= 0 {
+					msgRate := float64(inMsgs+outMsgs) / dt
+					byteRate := float64(inBytes+outBytes) / dt
+					p.MsgRate, p.ByteRate = &msgRate, &byteRate
+				}
 			}
 		}
 		out = append(out, p)
@@ -335,6 +578,10 @@ func (m *Monitor) consumerUsage() ConsumerUsage {
 }
 
 type ConnQuery struct {
+	// Node filters connections to a single NATS node name or ID.
+	Node string
+	// Type filters connections by protocol type ("mqtt" or "nats").
+	Type string
 	// ClientID is an exact MQTT client ID, filtered by NATS Connz.
 	ClientID string
 	// Sort is one of the NATS Connz sort options; see ValidSort.
@@ -345,6 +592,9 @@ type ConnQuery struct {
 
 type ConnItem struct {
 	CID           uint64    `json:"cid"`
+	Node          string    `json:"node,omitempty"`
+	ServerID      string    `json:"serverId,omitempty"`
+	Account       string    `json:"account,omitempty"`
 	ClientID      string    `json:"clientId"`
 	Name          string    `json:"name"`
 	Type          string    `json:"type"`
@@ -368,6 +618,9 @@ type ConnPage struct {
 
 type ConnDetail struct {
 	CID          uint64    `json:"cid"`
+	Node         string    `json:"node,omitempty"`
+	ServerID     string    `json:"serverId,omitempty"`
+	Account      string    `json:"account,omitempty"`
 	ClientID     string    `json:"clientId"`
 	Name         string    `json:"name"`
 	Type         string    `json:"type"`
@@ -387,10 +640,12 @@ type ConnDetail struct {
 	SubscriptionCount     uint32   `json:"subscriptionCount"`
 	Subscriptions         []string `json:"subscriptions"`
 	InternalSubscriptions []string `json:"internalSubscriptions"`
+	// SubscriptionQoS maps MQTT subscription subjects to their QoS (best-effort, may be absent).
+	SubscriptionQoS map[string]int `json:"subscriptionQos,omitempty"`
 }
 
-// Connections returns one NATS page. Filtering by Client ID, sorting and pagination
-// are performed by the embedded server; no result set is fetched and re-processed here.
+// Connections returns one page of online connections. When ClusterConnz is configured,
+// connections are queried cluster-wide with node attribution.
 func (m *Monitor) Connections(q ConnQuery) (ConnPage, error) {
 	page, pageSize := q.Page, q.PageSize
 	if page < 1 {
@@ -408,25 +663,93 @@ func (m *Monitor) Connections(q ConnQuery) (ConnPage, error) {
 		offset = (page - 1) * pageSize
 	}
 
-	connz, err := m.srv.Connz(&server.ConnzOptions{
-		MQTTClient: q.ClientID,
-		Sort:       connzSort(q.Sort),
-		Offset:     offset,
-		Limit:      pageSize,
-	})
-	if err != nil {
-		return ConnPage{}, err
+	if m.opt.ClusterConnz != nil {
+		res, err := m.opt.ClusterConnz.ClusterConnz(context.Background(), ClusterConnzQuery{
+			Node:     q.Node,
+			Type:     q.Type,
+			ClientID: q.ClientID,
+			Sort:     connzSort(q.Sort),
+			Offset:   offset,
+			Limit:    pageSize,
+		})
+		if err != nil {
+			return ConnPage{}, err
+		}
+		items := make([]ConnItem, 0, len(res.Conns))
+		for _, nc := range res.Conns {
+			if nc.Conn == nil {
+				continue
+			}
+			items = append(items, connItem(nc.Conn, nc.Node, nc.ServerID))
+		}
+		return ConnPage{Page: page, PageSize: pageSize, Total: res.Total, Items: items}, nil
 	}
-	items := make([]ConnItem, 0, len(connz.Conns))
-	for _, c := range connz.Conns {
-		items = append(items, connItem(c))
+
+	m.mu.RLock()
+	nodeName := m.node
+	m.mu.RUnlock()
+	if q.Node != "" && nodeName != "" && q.Node != nodeName {
+		return ConnPage{Page: page, PageSize: pageSize, Total: 0, Items: []ConnItem{}}, nil
 	}
-	return ConnPage{Page: page, PageSize: pageSize, Total: connz.Total, Items: items}, nil
+
+	if q.Type == "" {
+		connz, err := m.srv.Connz(&server.ConnzOptions{
+			MQTTClient: q.ClientID,
+			Sort:       connzSort(q.Sort),
+			Offset:     offset,
+			Limit:      pageSize,
+		})
+		if err != nil {
+			return ConnPage{}, err
+		}
+		items := make([]ConnItem, 0, len(connz.Conns))
+		for _, c := range connz.Conns {
+			items = append(items, connItem(c, nodeName, ""))
+		}
+		return ConnPage{Page: page, PageSize: pageSize, Total: connz.Total, Items: items}, nil
+	}
+
+	const scanBatch = 5000
+	var filtered []*server.ConnInfo
+	scanOffset := 0
+	for {
+		connz, err := m.srv.Connz(&server.ConnzOptions{
+			MQTTClient: q.ClientID,
+			Sort:       connzSort(q.Sort),
+			Offset:     scanOffset,
+			Limit:      scanBatch,
+		})
+		if err != nil {
+			return ConnPage{}, err
+		}
+		for _, c := range connz.Conns {
+			if c.Type == q.Type {
+				filtered = append(filtered, c)
+			}
+		}
+		scanOffset += len(connz.Conns)
+		if len(connz.Conns) == 0 || len(connz.Conns) < scanBatch || (connz.Total > 0 && scanOffset >= connz.Total) {
+			break
+		}
+	}
+	total := len(filtered)
+	if offset >= total {
+		return ConnPage{Page: page, PageSize: pageSize, Total: total, Items: []ConnItem{}}, nil
+	}
+	end := min(offset+pageSize, total)
+	items := make([]ConnItem, 0, end-offset)
+	for _, c := range filtered[offset:end] {
+		items = append(items, connItem(c, nodeName, ""))
+	}
+	return ConnPage{Page: page, PageSize: pageSize, Total: total, Items: items}, nil
 }
 
-func connItem(c *server.ConnInfo) ConnItem {
+func connItem(c *server.ConnInfo, node, serverID string) ConnItem {
 	return ConnItem{
 		CID:           c.Cid,
+		Node:          node,
+		ServerID:      serverID,
+		Account:       c.Account,
 		ClientID:      c.MQTTClient,
 		Name:          c.Name,
 		Type:          c.Type,
@@ -442,7 +765,37 @@ func connItem(c *server.ConnInfo) ConnItem {
 	}
 }
 
-func (m *Monitor) Connection(cid uint64) (ConnDetail, error) {
+func (m *Monitor) Connection(cid uint64, node string) (ConnDetail, error) {
+	if m.opt.ClusterConnz != nil {
+		res, err := m.opt.ClusterConnz.ClusterConnz(context.Background(), ClusterConnzQuery{
+			Node:          node,
+			CID:           cid,
+			Subscriptions: true,
+			Limit:         1,
+		})
+		if err != nil {
+			return ConnDetail{}, err
+		}
+		for _, nc := range res.Conns {
+			if nc.Conn == nil || nc.Conn.Cid != cid {
+				continue
+			}
+			d := connDetail(nc.Conn, nc.Node, nc.ServerID)
+			if d.Type == "mqtt" {
+				d.SubscriptionQoS = m.lookupMQTTSubQoS(d.ClientID, d.Subscriptions)
+			}
+			return d, nil
+		}
+		return ConnDetail{}, ErrConnectionNotFound
+	}
+
+	m.mu.RLock()
+	nodeName := m.node
+	m.mu.RUnlock()
+	if node != "" && nodeName != "" && node != nodeName {
+		return ConnDetail{}, ErrConnectionNotFound
+	}
+
 	connz, err := m.srv.Connz(&server.ConnzOptions{CID: cid, Subscriptions: true})
 	if err != nil {
 		return ConnDetail{}, err
@@ -451,30 +804,41 @@ func (m *Monitor) Connection(cid uint64) (ConnDetail, error) {
 		if c.Cid != cid {
 			continue
 		}
-		visible, internal := splitSubscriptions(c.Subs)
-		return ConnDetail{
-			CID:                   c.Cid,
-			ClientID:              c.MQTTClient,
-			Name:                  c.Name,
-			Type:                  c.Type,
-			IP:                    c.IP,
-			Port:                  c.Port,
-			Start:                 c.Start,
-			LastActivity:          c.LastActivity,
-			InMsgs:                c.InMsgs,
-			OutMsgs:               c.OutMsgs,
-			InBytes:               c.InBytes,
-			OutBytes:              c.OutBytes,
-			Pending:               c.Pending,
-			Idle:                  c.Idle,
-			Uptime:                c.Uptime,
-			RTT:                   c.RTT,
-			SubscriptionCount:     c.NumSubs,
-			Subscriptions:         visible,
-			InternalSubscriptions: internal,
-		}, nil
+		d := connDetail(c, nodeName, "")
+		if d.Type == "mqtt" {
+			d.SubscriptionQoS = m.lookupMQTTSubQoS(d.ClientID, d.Subscriptions)
+		}
+		return d, nil
 	}
 	return ConnDetail{}, ErrConnectionNotFound
+}
+
+func connDetail(c *server.ConnInfo, node, serverID string) ConnDetail {
+	visible, internal := splitSubscriptions(c.Subs)
+	return ConnDetail{
+		CID:                   c.Cid,
+		Node:                  node,
+		ServerID:              serverID,
+		Account:               c.Account,
+		ClientID:              c.MQTTClient,
+		Name:                  c.Name,
+		Type:                  c.Type,
+		IP:                    c.IP,
+		Port:                  c.Port,
+		Start:                 c.Start,
+		LastActivity:          c.LastActivity,
+		InMsgs:                c.InMsgs,
+		OutMsgs:               c.OutMsgs,
+		InBytes:               c.InBytes,
+		OutBytes:              c.OutBytes,
+		Pending:               c.Pending,
+		Idle:                  c.Idle,
+		Uptime:                c.Uptime,
+		RTT:                   c.RTT,
+		SubscriptionCount:     c.NumSubs,
+		Subscriptions:         visible,
+		InternalSubscriptions: internal,
+	}
 }
 
 func splitSubscriptions(subs []string) (visible, internal []string) {

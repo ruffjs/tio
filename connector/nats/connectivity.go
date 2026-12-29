@@ -1,10 +1,12 @@
 package nats
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -12,6 +14,7 @@ import (
 
 	server "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 type controlDisconnectRequest struct {
@@ -367,8 +370,8 @@ func (c *Connector) Remove(thingId string) error {
 	}
 
 	key := presenceKeyPrefix + thingId
-	if c.kv != nil {
-		_ = c.kv.Delete(key)
+	if err := c.purgePresenceKey(c.ctx, key); err != nil {
+		slog.Warn("purge presence key failed", "thingId", thingId, "key", key, "error", err)
 	}
 
 	if c.presenceRetained {
@@ -388,5 +391,25 @@ func (c *Connector) Remove(thingId string) error {
 		}
 	}
 
+	return nil
+}
+
+func (c *Connector) purgePresenceKey(ctx context.Context, key string) error {
+	if c.natsConn != nil {
+		js, err := jetstream.New(c.natsConn)
+		if err == nil {
+			reqCtx, cancel := context.WithTimeout(cmp.Or(ctx, context.Background()), systemRequestTimeout)
+			defer cancel()
+			streamName := "KV_" + presenceKVBucket
+			if s, err := js.Stream(reqCtx, streamName); err == nil {
+				if err := s.Purge(reqCtx, jetstream.WithPurgeSubject("$KV."+presenceKVBucket+"."+key)); err == nil {
+					return nil
+				}
+			}
+		}
+	}
+	if c.kv != nil {
+		return c.kv.Purge(key)
+	}
 	return nil
 }

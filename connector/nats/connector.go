@@ -779,6 +779,11 @@ func (c *Connector) IsCluster() bool {
 	return len(c.cfg.Server.Routes) > 0 || c.cfg.Server.ClusterPort != 0
 }
 
+// IsExternal reports whether the connector is connected to an external standalone NATS cluster.
+func (c *Connector) IsExternal() bool {
+	return c.isExternal()
+}
+
 // MonitorServer returns the broker.Server backend for either embedded or external mode.
 func (c *Connector) MonitorServer() interface {
 	Varz(opts *server.VarzOptions) (*server.Varz, error)
@@ -858,10 +863,19 @@ func (c *Connector) ClusterVarz(ctx context.Context) ([]*server.Varz, error) {
 			name = env.Server.Name
 		}
 		results[id] = &server.Varz{
-			ID:          id,
-			Name:        name,
-			Version:     env.Data.Version,
-			Connections: env.Data.Connections,
+			ID:             id,
+			Name:           name,
+			Version:        env.Data.Version,
+			Connections:    env.Data.Connections,
+			Subscriptions:  env.Data.Subscriptions,
+			Mem:            env.Data.Mem,
+			CPU:            env.Data.CPU,
+			Uptime:         env.Data.Uptime,
+			SlowConsumers:  env.Data.SlowConsumers,
+			InClientMsgs:   env.Data.InClientMsgs,
+			OutClientMsgs:  env.Data.OutClientMsgs,
+			InClientBytes:  env.Data.InClientBytes,
+			OutClientBytes: env.Data.OutClientBytes,
 		}
 	}
 

@@ -16,6 +16,7 @@ import (
 
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+	"ruff.io/tio/broker"
 	"ruff.io/tio/config"
 )
 
@@ -42,14 +43,19 @@ type sysVarzFullEnvelope struct {
 		ID   string `json:"id"`
 	} `json:"server"`
 	Data struct {
-		ID             string `json:"server_id"`
-		Name           string `json:"server_name"`
-		Version        string `json:"version"`
-		Connections    int    `json:"connections"`
-		InClientMsgs   int64  `json:"in_client_msgs"`
-		OutClientMsgs  int64  `json:"out_client_msgs"`
-		InClientBytes  int64  `json:"in_client_bytes"`
-		OutClientBytes int64  `json:"out_client_bytes"`
+		ID             string  `json:"server_id"`
+		Name           string  `json:"server_name"`
+		Version        string  `json:"version"`
+		Connections    int     `json:"connections"`
+		Subscriptions  uint32  `json:"subscriptions"`
+		Mem            int64   `json:"mem"`
+		CPU            float64 `json:"cpu"`
+		Uptime         string  `json:"uptime"`
+		SlowConsumers  int64   `json:"slow_consumers"`
+		InClientMsgs   int64   `json:"in_client_msgs"`
+		OutClientMsgs  int64   `json:"out_client_msgs"`
+		InClientBytes  int64   `json:"in_client_bytes"`
+		OutClientBytes int64   `json:"out_client_bytes"`
 	} `json:"data"`
 }
 
@@ -158,6 +164,11 @@ func sysPingVarz(ctx context.Context, sys *nats.Conn) ([]*server.Varz, error) {
 			Name:           name,
 			Version:        env.Data.Version,
 			Connections:    env.Data.Connections,
+			Subscriptions:  env.Data.Subscriptions,
+			Mem:            env.Data.Mem,
+			CPU:            env.Data.CPU,
+			Uptime:         env.Data.Uptime,
+			SlowConsumers:  env.Data.SlowConsumers,
 			InClientMsgs:   env.Data.InClientMsgs,
 			OutClientMsgs:  env.Data.OutClientMsgs,
 			InClientBytes:  env.Data.InClientBytes,
@@ -254,6 +265,30 @@ func sysPingConnzScatter(ctx context.Context, sys *nats.Conn, opts *server.Connz
 	return out, nil
 }
 
+func sysRequestServerConnz(ctx context.Context, sys *nats.Conn, serverID string, opts server.ConnzEventOptions) (*sysConnzEnvelope, error) {
+	if sys == nil || !sys.IsConnected() {
+		return nil, errors.New("system connection not available")
+	}
+	payload, err := json.Marshal(opts)
+	if err != nil {
+		return nil, err
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	reply, err := sys.RequestWithContext(reqCtx, fmt.Sprintf(sysServerConnzSubFmt, serverID), payload)
+	if err != nil {
+		return nil, err
+	}
+	var env sysConnzEnvelope
+	if err := json.Unmarshal(reply.Data, &env); err != nil {
+		return nil, err
+	}
+	if env.Error.Code != 0 {
+		return nil, fmt.Errorf("server %q connz error %d: %s", serverID, env.Error.Code, env.Error.Description)
+	}
+	return &env, nil
+}
+
 func sysFetchServerConnz(ctx context.Context, sys *nats.Conn, serverID, serverName string, opts *server.ConnzOptions, pageSize int) externalServerConnz {
 	res := externalServerConnz{
 		ServerID:   serverID,
@@ -262,7 +297,6 @@ func sysFetchServerConnz(ctx context.Context, sys *nats.Conn, serverID, serverNa
 	if sys == nil || !sys.IsConnected() || pageSize <= 0 {
 		return res
 	}
-	subj := fmt.Sprintf(sysServerConnzSubFmt, serverID)
 	offset := 0
 	for {
 		if ctx.Err() != nil {
@@ -275,18 +309,8 @@ func sysFetchServerConnz(ctx context.Context, sys *nats.Conn, serverID, serverNa
 		reqOpts.Offset = offset
 		reqOpts.Limit = pageSize
 
-		payload, err := json.Marshal(reqOpts)
+		env, err := sysRequestServerConnz(ctx, sys, serverID, reqOpts)
 		if err != nil {
-			return res
-		}
-		reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		reply, err := sys.RequestWithContext(reqCtx, subj, payload)
-		cancel()
-		if err != nil {
-			return res
-		}
-		var env sysConnzEnvelope
-		if json.Unmarshal(reply.Data, &env) != nil || env.Error.Code != 0 {
 			return res
 		}
 		res.Conns = append(res.Conns, env.Data.Conns...)
@@ -373,9 +397,7 @@ func (b *externalMonitorBackend) Connz(opts *server.ConnzOptions) (*server.Connz
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	query := server.ConnzOptions{
-		Account: AppAccountName,
-	}
+	query := server.ConnzOptions{}
 	if opts != nil {
 		query.CID = opts.CID
 		query.MQTTClient = opts.MQTTClient
@@ -421,38 +443,24 @@ func (b *externalMonitorBackend) Connz(opts *server.ConnzOptions) (*server.Connz
 	}, nil
 }
 
+func sortNodeConnInfos(conns []broker.NodeConnInfo, sortOpt server.SortOpt) {
+	slices.SortFunc(conns, func(a, b broker.NodeConnInfo) int {
+		if c := compareConnInfos(a.Conn, b.Conn, sortOpt); c != 0 {
+			return c
+		}
+		if n := cmp.Compare(a.Node, b.Node); n != 0 {
+			return n
+		}
+		if n := strings.Compare(a.Conn.MQTTClient, b.Conn.MQTTClient); n != 0 {
+			return n
+		}
+		return cmp.Compare(a.Conn.Cid, b.Conn.Cid)
+	})
+}
+
 func sortConnInfos(conns []*server.ConnInfo, sortOpt server.SortOpt) {
 	slices.SortFunc(conns, func(a, b *server.ConnInfo) int {
-		var c int
-		switch sortOpt {
-		case server.ByCid:
-			c = cmp.Compare(a.Cid, b.Cid)
-		case server.ByStart:
-			c = a.Start.Compare(b.Start)
-		case server.BySubs:
-			c = cmp.Compare(b.NumSubs, a.NumSubs)
-		case server.ByPending:
-			c = cmp.Compare(b.Pending, a.Pending)
-		case server.ByOutMsgs:
-			c = cmp.Compare(b.OutMsgs, a.OutMsgs)
-		case server.ByInMsgs:
-			c = cmp.Compare(b.InMsgs, a.InMsgs)
-		case server.ByOutBytes:
-			c = cmp.Compare(b.OutBytes, a.OutBytes)
-		case server.ByInBytes:
-			c = cmp.Compare(b.InBytes, a.InBytes)
-		case server.ByLast:
-			c = b.LastActivity.Compare(a.LastActivity)
-		case server.ByIdle:
-			c = cmp.Compare(parseDurationOrZero(b.Idle), parseDurationOrZero(a.Idle))
-		case server.ByUptime:
-			c = cmp.Compare(parseDurationOrZero(a.Uptime), parseDurationOrZero(b.Uptime))
-		case server.ByRTT:
-			c = cmp.Compare(parseDurationOrZero(b.RTT), parseDurationOrZero(a.RTT))
-		default:
-			c = cmp.Compare(b.NumSubs, a.NumSubs)
-		}
-		if c != 0 {
+		if c := compareConnInfos(a, b, sortOpt); c != 0 {
 			return c
 		}
 		if n := strings.Compare(a.MQTTClient, b.MQTTClient); n != 0 {
@@ -460,6 +468,230 @@ func sortConnInfos(conns []*server.ConnInfo, sortOpt server.SortOpt) {
 		}
 		return cmp.Compare(a.Cid, b.Cid)
 	})
+}
+
+func compareConnInfos(a, b *server.ConnInfo, sortOpt server.SortOpt) int {
+	switch sortOpt {
+	case server.ByCid:
+		return cmp.Compare(a.Cid, b.Cid)
+	case server.ByStart:
+		return a.Start.Compare(b.Start)
+	case server.BySubs:
+		return cmp.Compare(b.NumSubs, a.NumSubs)
+	case server.ByPending:
+		return cmp.Compare(b.Pending, a.Pending)
+	case server.ByOutMsgs:
+		return cmp.Compare(b.OutMsgs, a.OutMsgs)
+	case server.ByInMsgs:
+		return cmp.Compare(b.InMsgs, a.InMsgs)
+	case server.ByOutBytes:
+		return cmp.Compare(b.OutBytes, a.OutBytes)
+	case server.ByInBytes:
+		return cmp.Compare(b.InBytes, a.InBytes)
+	case server.ByLast:
+		return b.LastActivity.Compare(a.LastActivity)
+	case server.ByIdle:
+		return cmp.Compare(parseDurationOrZero(b.Idle), parseDurationOrZero(a.Idle))
+	case server.ByUptime:
+		return cmp.Compare(parseDurationOrZero(a.Uptime), parseDurationOrZero(b.Uptime))
+	case server.ByRTT:
+		return cmp.Compare(parseDurationOrZero(b.RTT), parseDurationOrZero(a.RTT))
+	default:
+		return cmp.Compare(b.NumSubs, a.NumSubs)
+	}
+}
+
+// ClusterConnz gathers connections across the NATS cluster (or local embedded server)
+// with node attribution, optional node/type filtering, sorting and pagination.
+func (c *Connector) ClusterConnz(ctx context.Context, q broker.ClusterConnzQuery) (broker.NodeConnzResult, error) {
+	c.presenceMu.RLock()
+	srv, sys := c.natsSvr, c.sysConn
+	c.presenceMu.RUnlock()
+
+	if !c.isExternal() {
+		if srv == nil {
+			return broker.NodeConnzResult{}, server.ErrServerNotRunning
+		}
+		if c.isSingleNode() || sys == nil || !sys.IsConnected() || countConnectedRoutePeers(srv.Server()) == 0 {
+			return localClusterConnz(srv.Server(), q)
+		}
+	}
+
+	reqCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		reqCtx, cancel = context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+	}
+
+	sortOpt := cmp.Or(q.Sort, server.BySubs)
+	offset := max(q.Offset, 0)
+
+	if q.Node != "" {
+		nodes, err := c.ClusterVarz(reqCtx)
+		if err != nil {
+			return broker.NodeConnzResult{}, err
+		}
+		var target *server.Varz
+		for _, v := range nodes {
+			if v != nil && (v.Name == q.Node || v.ID == q.Node) {
+				target = v
+				break
+			}
+		}
+		if target == nil {
+			return broker.NodeConnzResult{Conns: []broker.NodeConnInfo{}, Total: 0}, nil
+		}
+		if q.Type == "" && q.CID == 0 {
+			env, err := sysRequestServerConnz(reqCtx, sys, target.ID, server.ConnzEventOptions{
+				ConnzOptions: server.ConnzOptions{
+					MQTTClient:    q.ClientID,
+					Sort:          sortOpt,
+					Offset:        offset,
+					Limit:         q.Limit,
+					Subscriptions: q.Subscriptions,
+				},
+			})
+			if err != nil {
+				return broker.NodeConnzResult{}, err
+			}
+			conns := make([]broker.NodeConnInfo, 0, len(env.Data.Conns))
+			for _, ci := range env.Data.Conns {
+				conns = append(conns, broker.NodeConnInfo{
+					Node:     target.Name,
+					ServerID: target.ID,
+					Conn:     ci,
+				})
+			}
+			return broker.NodeConnzResult{Conns: conns, Total: env.Data.Total}, nil
+		}
+
+		sc := sysFetchServerConnz(reqCtx, sys, target.ID, target.Name, &server.ConnzOptions{
+			CID:           q.CID,
+			MQTTClient:    q.ClientID,
+			Subscriptions: q.Subscriptions,
+		}, sysConnzPageSize)
+		merged := make([]broker.NodeConnInfo, 0, len(sc.Conns))
+		for _, ci := range sc.Conns {
+			if q.Type != "" && ci.Type != q.Type {
+				continue
+			}
+			merged = append(merged, broker.NodeConnInfo{
+				Node:     sc.ServerName,
+				ServerID: sc.ServerID,
+				Conn:     ci,
+			})
+		}
+		if q.CID == 0 {
+			sortNodeConnInfos(merged, sortOpt)
+		}
+		return sliceNodeConnz(merged, offset, q.Limit), nil
+	}
+
+	perServer, err := sysPingConnz(reqCtx, sys, &server.ConnzOptions{
+		CID:           q.CID,
+		MQTTClient:    q.ClientID,
+		Subscriptions: q.Subscriptions,
+	})
+	if err != nil {
+		return broker.NodeConnzResult{}, err
+	}
+	var merged []broker.NodeConnInfo
+	for _, sc := range perServer {
+		for _, ci := range sc.Conns {
+			if q.Type != "" && ci.Type != q.Type {
+				continue
+			}
+			merged = append(merged, broker.NodeConnInfo{
+				Node:     sc.ServerName,
+				ServerID: sc.ServerID,
+				Conn:     ci,
+			})
+		}
+	}
+	if q.CID == 0 {
+		sortNodeConnInfos(merged, sortOpt)
+	}
+	return sliceNodeConnz(merged, offset, q.Limit), nil
+}
+
+func localClusterConnz(srv *server.Server, q broker.ClusterConnzQuery) (broker.NodeConnzResult, error) {
+	v, err := srv.Varz(nil)
+	if err != nil {
+		return broker.NodeConnzResult{}, err
+	}
+	if q.Node != "" && q.Node != v.Name && q.Node != v.ID {
+		return broker.NodeConnzResult{Conns: []broker.NodeConnInfo{}, Total: 0}, nil
+	}
+	sortOpt := cmp.Or(q.Sort, server.BySubs)
+	offset := max(q.Offset, 0)
+	if q.Type == "" {
+		connz, err := srv.Connz(&server.ConnzOptions{
+			CID:           q.CID,
+			MQTTClient:    q.ClientID,
+			Sort:          sortOpt,
+			Offset:        offset,
+			Limit:         q.Limit,
+			Subscriptions: q.Subscriptions,
+		})
+		if err != nil {
+			return broker.NodeConnzResult{}, err
+		}
+		conns := make([]broker.NodeConnInfo, 0, len(connz.Conns))
+		for _, ci := range connz.Conns {
+			conns = append(conns, broker.NodeConnInfo{
+				Node:     v.Name,
+				ServerID: v.ID,
+				Conn:     ci,
+			})
+		}
+		return broker.NodeConnzResult{Conns: conns, Total: connz.Total}, nil
+	}
+
+	var merged []broker.NodeConnInfo
+	scanOffset := 0
+	for {
+		connz, err := srv.Connz(&server.ConnzOptions{
+			CID:           q.CID,
+			MQTTClient:    q.ClientID,
+			Sort:          sortOpt,
+			Offset:        scanOffset,
+			Limit:         sysConnzPageSize,
+			Subscriptions: q.Subscriptions,
+		})
+		if err != nil {
+			return broker.NodeConnzResult{}, err
+		}
+		for _, ci := range connz.Conns {
+			if ci.Type == q.Type {
+				merged = append(merged, broker.NodeConnInfo{
+					Node:     v.Name,
+					ServerID: v.ID,
+					Conn:     ci,
+				})
+			}
+		}
+		scanOffset += len(connz.Conns)
+		if len(connz.Conns) == 0 || len(connz.Conns) < sysConnzPageSize || (connz.Total > 0 && scanOffset >= connz.Total) {
+			break
+		}
+	}
+	return sliceNodeConnz(merged, offset, q.Limit), nil
+}
+
+func sliceNodeConnz(merged []broker.NodeConnInfo, offset, limit int) broker.NodeConnzResult {
+	total := len(merged)
+	if offset >= total {
+		return broker.NodeConnzResult{Conns: []broker.NodeConnInfo{}, Total: total}
+	}
+	end := total
+	if limit > 0 {
+		end = min(offset+limit, total)
+	}
+	return broker.NodeConnzResult{
+		Conns: merged[offset:end],
+		Total: total,
+	}
 }
 
 func parseDurationOrZero(s string) time.Duration {

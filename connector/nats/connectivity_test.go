@@ -196,6 +196,10 @@ func TestRemoveClearsKVAndRetained(t *testing.T) {
 	if err != nats.ErrKeyNotFound {
 		t.Fatalf("expected KeyNotFound after Remove, got err=%v", err)
 	}
+	_, err = c.js.GetLastMsg("KV_"+presenceKVBucket, "$KV."+presenceKVBucket+"."+presenceKeyPrefix+"rm-dev")
+	if err != nats.ErrMsgNotFound {
+		t.Fatalf("expected ErrMsgNotFound (no history or tombstone) after Remove, got err=%v", err)
+	}
 }
 
 func TestClientInfoReturnsDetails(t *testing.T) {

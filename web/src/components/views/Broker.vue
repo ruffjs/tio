@@ -3,7 +3,7 @@
     <header class="workspace-toolbar">
       <div class="toolbar-copy">
         <h1>{{ $t('broker.title') }}</h1>
-        <p>{{ $t('broker.subtitle') }}</p>
+        <p>{{ subtitleText }}</p>
       </div>
       <div class="toolbar-actions">
         <span class="refresh-label">{{ $t('broker.autoRefresh') }}</span>
@@ -24,8 +24,10 @@
 
     <section class="overview-grid">
       <div class="overview-card">
-        <div class="card-label">{{ $t('broker.node') }}</div>
-        <div class="card-value">{{ overview?.node || '-' }}</div>
+        <div class="card-label">{{ isCluster ? $t('broker.cluster') : $t('broker.node') }}</div>
+        <div class="card-value">
+          {{ isCluster ? $t('broker.nodeCountValue', { n: overview?.cluster?.nodeCount || 0 }) : (overview?.node || '-') }}
+        </div>
         <div class="card-note">NATS {{ overview?.version || '-' }}</div>
       </div>
       <div class="overview-card">
@@ -36,20 +38,8 @@
       <div class="overview-card">
         <div class="card-label">{{ $t('broker.onlineConnections') }}</div>
         <template v-if="isCluster">
-          <div class="card-value">
-            {{ num(overview?.cluster?.connections) }}
-            <span class="card-sub">/ {{ $t('broker.currentNodeCount', { n: num(overview?.connections) }) }}</span>
-          </div>
-          <div class="cluster-nodes">
-            <span
-              v-for="item in overview?.cluster?.nodes || []"
-              :key="item.node"
-              class="node-chip"
-              :class="{ 'is-local': item.local }"
-            >
-              {{ item.node }}: {{ num(item.connections) }}
-            </span>
-          </div>
+          <div class="card-value">{{ num(overview?.cluster?.connections ?? overview?.connections) }}</div>
+          <div class="card-note">{{ $t('broker.onlineConnectionsNote') }}</div>
         </template>
         <template v-else>
           <div class="card-value">{{ num(overview?.connections) }}</div>
@@ -62,6 +52,40 @@
         <div class="card-note">{{ overview?.consumer?.stream || '$MQTT_msgs' }}</div>
       </div>
     </section>
+
+    <div v-if="isCluster && clusterNodes.length > 0" class="node-strip" role="tablist">
+      <button
+        type="button"
+        role="tab"
+        :aria-selected="!filters.node"
+        class="node-pill"
+        :class="{ 'is-active': !filters.node }"
+        @click="toggleNodeFilter('')"
+      >
+        <span class="node-pill-name">{{ $t('broker.allNodes') }}</span>
+        <span class="node-pill-count">{{ num(overview?.cluster?.connections ?? overview?.connections) }}</span>
+      </button>
+      <el-tooltip
+        v-for="item in clusterNodes"
+        :key="item.serverId || item.node"
+        :content="nodeTooltip(item)"
+        placement="top"
+      >
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="filters.node === item.node"
+          class="node-pill"
+          :class="{ 'is-active': filters.node === item.node }"
+          @click="toggleNodeFilter(item.node)"
+        >
+          <span class="node-pill-name">{{ item.node }}</span>
+          <span class="node-pill-count">{{ num(item.connections) }}</span>
+          <span v-if="item.mem > 0" class="node-pill-meta">{{ fmtBytes(item.mem) }}</span>
+          <span v-if="item.slowConsumers > 0" class="node-pill-warn">! {{ num(item.slowConsumers) }}</span>
+        </button>
+      </el-tooltip>
+    </div>
 
     <section class="charts">
       <div class="chart-card">
@@ -189,7 +213,7 @@
       </div>
 
       <p class="chart-note">
-        {{ $t('broker.chartScope') }} · {{ $t('broker.gapNote') }}
+        {{ chartScopeText }} · {{ $t('broker.gapNote') }}
       </p>
     </section>
 
@@ -197,12 +221,23 @@
       <div class="table-toolbar">
         <h2>{{ $t('broker.connections') }}</h2>
         <div class="filters">
+          <el-select
+            v-model="filters.type"
+            :placeholder="$t('broker.allTypes')"
+            clearable
+            class="filter-type"
+            @change="search"
+            @clear="search"
+          >
+            <el-option value="mqtt" label="MQTT" />
+            <el-option value="nats" label="NATS" />
+          </el-select>
           <el-input
             v-model="filters.clientId"
-            :placeholder="$t('broker.searchClientId')"
+            :placeholder="isCluster ? $t('broker.searchClientIdCluster') : $t('broker.searchClientId')"
             clearable
             class="filter-client"
-            @keyup.enter="search"
+            @keyup.enter="searchByClient"
             @clear="search"
           />
           <el-select v-model="filters.sort" class="filter-sort" @change="search">
@@ -213,7 +248,7 @@
               :value="opt.value"
             />
           </el-select>
-          <el-button type="primary" icon="Search" @click="search">
+          <el-button type="primary" icon="Search" @click="searchByClient">
             {{ $t('common.search') }}
           </el-button>
         </div>
@@ -233,6 +268,9 @@
               {{ row.type || '-' }}
             </el-tag>
           </template>
+        </el-table-column>
+        <el-table-column v-if="isCluster && !filters.node" :label="$t('broker.nodeCol')" min-width="110">
+          <template #default="{ row }">{{ row.node || '-' }}</template>
         </el-table-column>
         <el-table-column :label="$t('broker.clientId')" min-width="180">
           <template #default="{ row }">{{ row.clientId || row.name || '-' }}</template>
@@ -292,16 +330,21 @@
         </el-table-column>
         <el-table-column
           prop="subscriptions"
-          :label="$t('broker.subscriptions')"
           min-width="90"
           align="right"
-        />
+        >
+          <template #header>
+            <el-tooltip :content="$t('broker.subsTip')" placement="top">
+              <span class="header-tip">{{ $t('broker.subscriptions') }}</span>
+            </el-tooltip>
+          </template>
+        </el-table-column>
       </el-table>
 
       <div v-else v-loading="loadingConns" class="conn-cards">
         <div
           v-for="(row, index) in connections.items"
-          :key="row.cid || row.clientId || index"
+          :key="`${row.node || ''}:${row.cid || row.clientId || index}`"
           class="conn-card"
           role="button"
           tabindex="0"
@@ -311,9 +354,14 @@
         >
           <div class="conn-card-head">
             <span class="conn-card-id">{{ row.clientId || row.name || '-' }}</span>
-            <el-tag size="small" effect="plain" :type="row.type === 'mqtt' ? 'success' : 'info'">
-              {{ row.type || '-' }}
-            </el-tag>
+            <span class="conn-card-tags">
+              <el-tag v-if="isCluster && !filters.node && row.node" size="small" effect="plain">
+                {{ row.node }}
+              </el-tag>
+              <el-tag size="small" effect="plain" :type="row.type === 'mqtt' ? 'success' : 'info'">
+                {{ row.type || '-' }}
+              </el-tag>
+            </span>
           </div>
           <div class="conn-card-addr">{{ fmtAddr(row.ip, row.port) }}</div>
           <div class="conn-card-meta">
@@ -365,6 +413,12 @@
             <el-descriptions-item :label="$t('broker.type')">
               {{ drawer.detail.type || '-' }}
             </el-descriptions-item>
+            <el-descriptions-item v-if="drawer.detail.node" :label="$t('broker.nodeCol')">
+              {{ drawer.detail.node }}
+            </el-descriptions-item>
+            <el-descriptions-item v-if="drawer.detail.account" :label="$t('broker.account')">
+              {{ drawer.detail.account }}
+            </el-descriptions-item>
             <el-descriptions-item v-if="drawer.detail.clientId" :label="$t('broker.clientId')">
               {{ drawer.detail.clientId }}
             </el-descriptions-item>
@@ -408,24 +462,60 @@
               {{ drawer.detail.rtt || '-' }}
             </el-descriptions-item>
             <el-descriptions-item :label="$t('broker.subscriptions')">
-              {{ drawer.detail.subscriptionCount }}
+              <template v-if="drawer.detail.internalSubscriptions?.length">
+                {{
+                  $t('broker.subsBreakdown', {
+                    normal: drawer.detail.subscriptions.length,
+                    internal: drawer.detail.internalSubscriptions.length,
+                    total: drawer.detail.subscriptionCount,
+                  })
+                }}
+              </template>
+              <template v-else>{{ drawer.detail.subscriptionCount }}</template>
             </el-descriptions-item>
           </el-descriptions>
           <p class="empty-hint">{{ $t('broker.metricNote') }}</p>
           <p class="empty-hint">{{ $t('broker.cidNote') }}</p>
 
-          <h4>{{ $t('broker.normalSubscriptions') }} ({{ drawer.detail.subscriptions.length }})</h4>
+          <h4>
+            {{
+              drawer.detail.type === 'mqtt'
+                ? $t('broker.mqttSubscriptions')
+                : $t('broker.natsSubscriptions')
+            }}
+            ({{ drawer.detail.subscriptions.length }})
+          </h4>
           <ul class="sub-list">
-            <li v-for="s in drawer.detail.subscriptions" :key="s">{{ s }}</li>
+            <li v-for="s in drawer.detail.subscriptions" :key="s" class="sub-item">
+              <el-tooltip
+                v-if="drawer.detail.type === 'mqtt'"
+                :content="$t('broker.natsSubjectTip', { subject: s })"
+                placement="top"
+              >
+                <span class="sub-topic">{{ formatMqttTopic(s) }}</span>
+              </el-tooltip>
+              <template v-else>{{ s }}</template>
+              <span
+                v-if="drawer.detail.type === 'mqtt' && drawer.detail.subscriptionQos?.[s] != null"
+                class="sub-qos"
+              >
+                QoS {{ drawer.detail.subscriptionQos[s] }}
+              </span>
+            </li>
           </ul>
           <p v-if="drawer.detail.subscriptions.length === 0" class="empty-hint">
             {{ $t('broker.noSubscriptions') }}
           </p>
 
-          <h4>{{ $t('broker.internalSubscriptions') }} ({{ drawer.detail.internalSubscriptions.length }})</h4>
-          <ul class="sub-list internal">
-            <li v-for="s in drawer.detail.internalSubscriptions" :key="s">{{ s }}</li>
-          </ul>
+          <details v-if="drawer.detail.internalSubscriptions?.length" class="internal-subs">
+            <summary>
+              {{ $t('broker.internalSubscriptions') }} ({{ drawer.detail.internalSubscriptions.length }})
+            </summary>
+            <p class="empty-hint">{{ $t('broker.internalSubsNote') }}</p>
+            <ul class="sub-list internal">
+              <li v-for="s in drawer.detail.internalSubscriptions" :key="s">{{ s }}</li>
+            </ul>
+          </details>
         </template>
       </div>
     </el-drawer>
@@ -453,6 +543,8 @@ const nowTick = ref(Date.now());
 const loadingConns = ref(false);
 const refreshSeconds = ref(30);
 const filters = reactive({
+  node: "",
+  type: "",
   clientId: "",
   sort: "uptime",
   page: 1,
@@ -478,6 +570,7 @@ const drawer = reactive({
   closed: false,
   failed: false,
 });
+let overviewReqId = 0;
 let connectionsReqId = 0;
 let detailReqId = 0;
 let refreshTimer = null;
@@ -516,8 +609,33 @@ const fmtAddr = (ip, port) => {
   if (!ip) return "-";
   return `${ip.includes(":") ? `[${ip}]` : ip}${port ? `:${port}` : ""}`;
 };
+const formatMqttTopic = (subject) => {
+  if (!subject) return "-";
+  if (subject === ">") return "#";
+  const tokens = subject.split(".");
+  return tokens
+    .map((tok, i) => {
+      if (tok === ">" && i === tokens.length - 1) return "#";
+      if (tok === "*") return "+";
+      return tok;
+    })
+    .join("/");
+};
 
-const isCluster = computed(() => (overview.value?.cluster?.nodeCount || 0) > 1);
+const isCluster = computed(
+  () => (overview.value?.cluster?.nodeCount || 0) > 1 || overview.value?.mode === "external_cluster"
+);
+const isClusterScope = computed(() => overview.value?.scope === "cluster");
+const chartScopeText = computed(() => {
+  if (overview.value?.selectedNode) {
+    return t("broker.chartScopeNode", { node: overview.value.selectedNode });
+  }
+  return isClusterScope.value ? t("broker.chartScopeCluster") : t("broker.chartScope");
+});
+const clusterNodes = computed(() => overview.value?.cluster?.nodes || []);
+const subtitleText = computed(() =>
+  isCluster.value ? t("broker.subtitleCluster") : t("broker.subtitle")
+);
 
 const consumerText = computed(() => {
   const c = overview.value?.consumer;
@@ -606,13 +724,16 @@ const tipStyle = (xPct) => ({
 });
 
 const loadOverview = async (silent = false) => {
+  const reqId = ++overviewReqId;
   if (!silent) loadingOverview.value = true;
   try {
-    overview.value = (await getBrokerOverview()).data;
+    const res = await getBrokerOverview(filters.node ? { node: filters.node } : undefined);
+    if (reqId !== overviewReqId) return;
+    overview.value = res.data;
   } catch (error) {
     // The request interceptor already reports the failure; keep the previous data.
   } finally {
-    if (!silent) loadingOverview.value = false;
+    if (reqId === overviewReqId && !silent) loadingOverview.value = false;
   }
 };
 
@@ -621,6 +742,8 @@ const loadConnections = async (silent = false) => {
   if (!silent) loadingConns.value = true;
   try {
     const res = await getBrokerConnections({
+      node: filters.node || undefined,
+      type: filters.type || undefined,
       clientId: filters.clientId || undefined,
       sort: filters.sort,
       page: filters.page,
@@ -641,6 +764,34 @@ const search = () => {
   loadConnections();
 };
 
+const searchByClient = () => {
+  filters.clientId = filters.clientId.trim();
+  const nodeChanged = Boolean(filters.clientId && filters.node);
+  if (filters.clientId) {
+    filters.node = "";
+    if (filters.type === "nats") filters.type = "";
+  }
+  if (nodeChanged) loadOverview();
+  search();
+};
+
+const nodeTooltip = (item) => {
+  const parts = [];
+  if (item.mem > 0) parts.push(`${t("broker.memory")} ${fmtBytes(item.mem)}`);
+  if (item.cpu > 0) parts.push(`CPU ${item.cpu.toFixed(1)}%`);
+  if (item.uptime) parts.push(`${t("broker.uptime")} ${item.uptime}`);
+  if (item.subscriptions > 0) parts.push(`${t("broker.subscriptions")} ${num(item.subscriptions)}`);
+  if (item.slowConsumers > 0) parts.push(`${t("broker.slowConsumers")} ${num(item.slowConsumers)}`);
+  return parts.join(" · ") || item.node;
+};
+
+const toggleNodeFilter = (nodeName) => {
+  filters.node = !nodeName || filters.node === nodeName ? "" : nodeName;
+  filters.clientId = "";
+  loadOverview();
+  search();
+};
+
 const onPageChange = () => loadConnections();
 
 const openDetail = async (row) => {
@@ -651,7 +802,7 @@ const openDetail = async (row) => {
   drawer.closed = false;
   drawer.failed = false;
   try {
-    const res = await getBrokerConnection(row.cid);
+    const res = await getBrokerConnection(row.cid, row.node ? { node: row.node } : undefined);
     if (reqId !== detailReqId) return;
     drawer.detail = res.data;
   } catch (error) {
@@ -759,33 +910,62 @@ onBeforeUnmount(() => {
   margin-top: 4px;
 }
 
-.card-sub {
-  font-size: 12px;
-  font-weight: 400;
-  color: var(--el-text-color-secondary);
-  margin-left: 4px;
-}
-
-.cluster-nodes {
+.node-strip {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
-  margin-top: 6px;
+  gap: 8px;
+  margin-bottom: 14px;
 }
 
-.node-chip {
-  font-size: 11px;
-  line-height: 1.5;
-  padding: 0 6px;
-  border-radius: 4px;
-  background: var(--el-fill-color-light);
+.node-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 6px;
+  background: var(--el-bg-color);
+  color: var(--el-text-color-regular);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: border-color 0.15s, background-color 0.15s, color 0.15s;
+}
+
+.node-pill:hover {
+  border-color: var(--el-color-primary-light-5);
+}
+
+.node-pill.is-active {
+  border-color: var(--el-color-primary);
+  background: var(--el-color-primary-light-9);
+  color: var(--el-color-primary);
+}
+
+.node-pill-name {
+  font-weight: 500;
+}
+
+.node-pill-count {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.node-pill-meta {
+  font-size: 12px;
   color: var(--el-text-color-secondary);
 }
 
-.node-chip.is-local {
-  background: var(--el-color-primary-light-9);
+.node-pill.is-active .node-pill-meta {
   color: var(--el-color-primary);
-  font-weight: 500;
+  opacity: 0.75;
+}
+
+.node-pill-warn {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--el-color-warning-dark-2);
 }
 
 .charts {
@@ -821,11 +1001,12 @@ onBeforeUnmount(() => {
     flex-wrap: wrap;
   }
 
+  .filter-type,
   .filter-client,
   .filter-sort {
     flex: 1;
     width: auto;
-    min-width: 160px;
+    min-width: 140px;
   }
 }
 
@@ -883,6 +1064,7 @@ onBeforeUnmount(() => {
     flex-direction: column;
   }
 
+  .filter-type,
   .filter-client,
   .filter-sort {
     width: 100%;
@@ -932,6 +1114,13 @@ onBeforeUnmount(() => {
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+  }
+
+  .conn-card-tags {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
   }
 
   .conn-card-id {
@@ -1148,12 +1337,16 @@ onBeforeUnmount(() => {
   gap: 8px;
 }
 
+.filter-type {
+  width: 100px;
+}
+
 .filter-client {
   width: 220px;
 }
 
 .filter-sort {
-  width: 240px;
+  width: 200px;
 }
 
 .pager {
@@ -1179,6 +1372,38 @@ onBeforeUnmount(() => {
 
   &.internal {
     color: var(--el-text-color-secondary);
+  }
+}
+
+.sub-topic {
+  cursor: help;
+}
+
+.sub-qos {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--el-fill-color-light);
+  color: var(--el-text-color-secondary);
+  font-size: 11px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.internal-subs {
+  margin-top: 20px;
+
+  summary {
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--el-text-color-secondary);
+    user-select: none;
+  }
+
+  .empty-hint {
+    margin: 6px 0 8px;
   }
 }
 
