@@ -1,95 +1,159 @@
 <template>
   <div class="thing-view">
     <div class="thing-summary">
-      <div class="thing-summary-main">
-        <el-tooltip :content="$t('things.backToList')" placement="bottom">
-          <el-button class="thing-back-button" link circle icon="Back" @click="handleBack2List" />
-        </el-tooltip>
-        <div class="thing-title-group">
-          <div class="thing-title-row">
-            <h2>{{ thingId }}</h2>
+      <template v-if="!isPhone">
+        <div class="thing-summary-main">
+          <el-tooltip :content="$t('things.backToList')" placement="bottom">
+            <el-button class="thing-back-button" link circle icon="Back" @click="handleBack2List" />
+          </el-tooltip>
+          <div class="thing-title-group">
+            <div class="thing-title-row">
+              <h2>{{ thingId }}</h2>
+              <span :class="['thing-status-pill', shadow?.connected ? 'connected' : '']">
+                <i></i>
+                {{ shadow?.connected ? $t('things.connected') : $t('things.disconnected') }}
+              </span>
+            </div>
+            <div class="thing-meta-strip">
+              <span v-if="thing.remoteAddr" class="thing-meta-chip">
+                <el-icon>
+                  <Location />
+                </el-icon>
+                {{ thing.remoteAddr }}
+              </span>
+              <span v-if="thing.version" class="thing-meta-chip">
+                <el-icon>
+                  <Document />
+                </el-icon>
+                {{ $t('things.version') }}: {{ thing.version }}
+              </span>
+            </div>
+          </div>
+        </div>
+        <div class="thing-summary-actions">
+          <el-tooltip :content="$t('things.editThing')">
+            <el-button icon="Edit" plain circle @click="editVisible = true" />
+          </el-tooltip>
+          <el-tooltip :content="$t('nav.kickOut')">
+            <el-button v-if="shadow?.connected" type="danger" plain circle icon="RemoveFilled"
+              @click="handleKickOutSelected" />
+          </el-tooltip>
+          <el-tooltip :content="$t('things.reloadData')">
+            <el-button icon="RefreshRight" plain circle @click="refreshThingData" />
+          </el-tooltip>
+        </div>
+      </template>
+      <template v-else>
+        <div class="thing-summary-bar">
+          <div class="thing-summary-bar-left">
+            <el-button class="thing-back-button" link circle icon="Back" @click="handleBack2List" />
+            <h2 class="thing-mobile-id">{{ thingId }}</h2>
             <span :class="['thing-status-pill', shadow?.connected ? 'connected' : '']">
               <i></i>
               {{ shadow?.connected ? $t('things.connected') : $t('things.disconnected') }}
             </span>
           </div>
-          <div class="thing-meta-strip">
-            <span v-if="thing.remoteAddr" class="thing-meta-chip">
-              <el-icon>
-                <Location />
-              </el-icon>
-              {{ thing.remoteAddr }}
-            </span>
-            <span v-if="thing.version" class="thing-meta-chip">
-              <el-icon>
-                <Document />
-              </el-icon>
-              {{ $t('things.version') }}: {{ thing.version }}
-            </span>
+          <div class="thing-summary-actions">
+            <el-button icon="Edit" plain circle :aria-label="$t('things.editThing')" @click="editVisible = true" />
+            <el-button v-if="shadow?.connected" type="danger" plain circle icon="RemoveFilled"
+              :aria-label="$t('nav.kickOut')" @click="handleKickOutSelected" />
+            <el-button icon="RefreshRight" plain circle :aria-label="$t('things.reloadData')"
+              @click="refreshThingData" />
           </div>
         </div>
-      </div>
-      <div class="thing-summary-actions">
-        <el-tooltip :content="$t('things.editThing')">
-          <el-button icon="Edit" plain circle @click="editVisible = true" />
-        </el-tooltip>
-        <el-tooltip :content="$t('nav.kickOut')">
-          <el-button v-if="shadow?.connected" type="danger" plain circle icon="RemoveFilled"
-            @click="handleKickOutSelected" />
-        </el-tooltip>
-        <el-tooltip :content="$t('things.reloadData')">
-          <el-button icon="RefreshRight" plain circle @click="refreshThingData" />
-        </el-tooltip>
-      </div>
+        <div v-if="thing.remoteAddr || thing.version" class="thing-meta-strip">
+          <span v-if="thing.remoteAddr" class="thing-meta-chip">
+            <el-icon><Location /></el-icon>
+            {{ thing.remoteAddr }}
+          </span>
+          <span v-if="thing.version" class="thing-meta-chip">
+            <el-icon><Document /></el-icon>
+            {{ $t('things.version') }}: {{ thing.version }}
+          </span>
+        </div>
+      </template>
     </div>
 
     <div class="thing-workspace">
       <aside class="thing-sidebar">
         <section class="thing-side-section">
-          <h3>{{ $t('things.basicInfo') }}</h3>
-          <KeyValueDisplayer :data="metaData" :fields="metaFields" />
+          <button
+            v-if="isMobile"
+            type="button"
+            class="thing-side-toggle"
+            :aria-expanded="basicInfoOpen"
+            @click="basicInfoOpen = !basicInfoOpen"
+          >
+            <span>{{ $t('things.basicInfo') }}</span>
+            <el-icon>
+              <ArrowDown v-if="basicInfoOpen" />
+              <ArrowRight v-else />
+            </el-icon>
+          </button>
+          <h3 v-else>{{ $t('things.basicInfo') }}</h3>
+          <KeyValueDisplayer v-if="!isMobile || basicInfoOpen" :data="metaData" :fields="metaFields" />
         </section>
 
         <section class="thing-side-section">
-          <h3>{{ $t('things.actions') }}</h3>
+          <h3 v-if="!isMobile">{{ $t('things.actions') }}</h3>
           <div class="thing-action-stack">
-            <el-button icon="TopRight" type="primary" plain @click="openPoster('invoke')" block>
+            <el-button icon="TopRight" type="primary" plain @click="invokeVisible = true" block>
               {{ $t('things.requestDirectMethod') }}
             </el-button>
-            <MqttClients />
+            <MqttClients v-if="!isMobile" />
           </div>
         </section>
       </aside>
 
       <main class="thing-shadow-panel">
-        <ShadowTags :data="shadow?.tags"
-          @update="(payload) => openPoster('tags', payload || null)" />
+        <ShadowTags
+          :data="shadow?.tags"
+          @add="openAddTags"
+          @edit="openEditTag"
+          @delete="handleDeleteTag"
+        />
         <div class="thing-shadow-state">
-          <ShadowData @call="(code) => openPoster(code)" />
+          <ShadowData @call="desiredVisible = true" />
         </div>
       </main>
     </div>
   </div>
-  <HttpPoster v-if="posterCode" :key="posterKey" :code="posterCode" :thing-id="thingId" :payload="posterData" @done="updateCurrentShadow"
-    @close="closePoster" />
+  <InvokeMethodDialog
+    v-if="invokeVisible"
+    :visible="invokeVisible"
+    :thing-id="thingId"
+    @done="updateCurrentShadow"
+    @close="invokeVisible = false"
+  />
+  <SetTagsDialog
+    v-if="tagsVisible"
+    :visible="tagsVisible"
+    :thing-id="thingId"
+    :initial-tag="editingTag"
+    @done="updateCurrentShadow"
+    @close="closeTagsDialog"
+  />
+  <SetDesiredDialog
+    v-if="desiredVisible"
+    :visible="desiredVisible"
+    :thing-id="thingId"
+    :current-desired="shadow?.state?.desired"
+    :current-reported="shadow?.state?.reported"
+    :current-version="shadow?.version || 0"
+    @done="updateCurrentShadow"
+    @close="desiredVisible = false"
+  />
   <EditThingForm v-if="editVisible" :visible="editVisible" :model="thing" @close="editVisible = false" @save="handleSaveThing" />
 </template>
-
-<script>
-export default {
-  name: "Thing",
-  inheritAttrs: false,
-  components: { KeyValueDisplayer, MqttClients },
-};
-</script>
 
 <script setup>
 import { computed, defineAsyncComponent, nextTick, onMounted, reactive, ref } from "vue";
 import { ElMessage } from "element-plus";
 import { useRouter } from "vue-router";
 import { useI18n } from "vue-i18n";
-import { getThing, kickOutClient, patchThing } from "@/apis";
+import { getThing, kickOutClient, patchThing, setShadowTags } from "@/apis";
 import useThingsAndShadows from "@/reactives/useThingsAndShadows";
+import useMediaQuery from "@/reactives/useMediaQuery";
 import { createMetaFields } from "@/configs/thing";
 import KeyValueDisplayer from "@/components/common/KeyValueDisplayer.vue";
 import ShadowTags from "@/components/thing/ShadowTags.vue";
@@ -103,11 +167,21 @@ import {
 } from "@/utils/event";
 import useThingEvent from "@/reactives/useThingEvent";
 
-const HttpPoster = defineAsyncComponent(() => import("@/components/thing/HttpPoster.vue"));
+defineOptions({
+  name: "Thing",
+  inheritAttrs: false,
+});
+
+const InvokeMethodDialog = defineAsyncComponent(() => import("@/components/thing/InvokeMethodDialog.vue"));
+const SetTagsDialog = defineAsyncComponent(() => import("@/components/thing/SetTagsDialog.vue"));
+const SetDesiredDialog = defineAsyncComponent(() => import("@/components/thing/SetDesiredDialog.vue"));
 const EditThingForm = defineAsyncComponent(() => import("@/components/thing/EditThingForm.vue"));
 
 const router = useRouter();
 const { t } = useI18n();
+const isMobile = useMediaQuery("(max-width: 900px)");
+const isPhone = useMediaQuery("(max-width: 640px)");
+const basicInfoOpen = ref(false);
 const {
   route,
   selectedThingId: thingId,
@@ -119,9 +193,10 @@ const {
 const { onSomethingStatusChange } = useThingEvent();
 const isFromList = ref(false);
 const thing = reactive({});
-const posterCode = ref("");
-const posterData = ref(null);
-const posterKey = ref(0);
+const invokeVisible = ref(false);
+const tagsVisible = ref(false);
+const editingTag = ref(null);
+const desiredVisible = ref(false);
 const editVisible = ref(false);
 const metaFields = computed(() => createMetaFields(t));
 // 设备级协议/编码为空时跟随部署配置
@@ -131,18 +206,29 @@ const metaData = computed(() => ({
   payloadEncoding: thing.payloadEncoding || t("things.followDeployDefault"),
 }));
 
-const openPoster = async (code, payload = null) => {
-  posterCode.value = "";
-  posterData.value = null;
-  await nextTick();
-  posterData.value = payload;
-  posterKey.value += 1;
-  posterCode.value = code;
+const openAddTags = () => {
+  editingTag.value = null;
+  tagsVisible.value = true;
 };
 
-const closePoster = () => {
-  posterCode.value = "";
-  posterData.value = null;
+const openEditTag = (tag) => {
+  editingTag.value = tag;
+  tagsVisible.value = true;
+};
+
+const closeTagsDialog = () => {
+  tagsVisible.value = false;
+  editingTag.value = null;
+};
+
+const handleDeleteTag = async (key) => {
+  try {
+    await setShadowTags(thingId.value, { [key]: null });
+    await updateCurrentShadow();
+    ElMessage.success(t("common.success"));
+  } catch (error) {
+    console.error("delete tag failed", error);
+  }
 };
 
 const handleBack2List = () => {
@@ -380,6 +466,21 @@ onMounted(() => {
         letter-spacing: 0.02em;
       }
 
+      .thing-side-toggle {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        width: 100%;
+        padding: 4px 0;
+        border: 0;
+        background: transparent;
+        color: var(--tio-text-strong);
+        font-size: 13px;
+        font-weight: 750;
+        letter-spacing: 0.02em;
+        cursor: pointer;
+      }
+
       :deep(.key-value-item) {
         min-height: 30px;
         margin-top: 0;
@@ -425,7 +526,8 @@ onMounted(() => {
 
 @media (max-width: 1100px) {
   .thing-view {
-    overflow-y: auto;
+    height: auto;
+    overflow: visible;
 
     .thing-summary {
       flex-direction: column;
@@ -457,7 +559,9 @@ onMounted(() => {
 
       .thing-sidebar {
         padding-right: 0;
+        padding-bottom: 12px;
         border-right: 0;
+        border-bottom: 1px solid var(--tio-line);
       }
 
       .thing-shadow-panel {
@@ -467,15 +571,87 @@ onMounted(() => {
   }
 }
 
+@media (max-width: 900px) {
+  .thing-view {
+    .thing-workspace {
+      .thing-side-section {
+        :deep(.key-value-item) {
+          gap: 12px;
+          align-items: flex-start;
+
+          .key-value-label {
+            flex: 0 0 auto;
+            margin-right: 0;
+            white-space: nowrap;
+          }
+
+          .key-value-value {
+            flex: 1;
+            max-width: none;
+            min-width: 0;
+            overflow-wrap: anywhere;
+          }
+        }
+      }
+    }
+  }
+}
+
 @media (max-width: 640px) {
   .thing-view {
     .thing-summary {
-      padding: 0 0 12px;
+      gap: 6px;
+      margin-bottom: 10px;
+      padding: 0 0 8px;
+
+      .thing-summary-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        width: 100%;
+      }
+
+      .thing-summary-bar-left {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        flex: 1 1 auto;
+        min-width: 0;
+      }
+
+      .thing-mobile-id {
+        margin: 0;
+        color: var(--tio-text-strong);
+        font-size: 16px;
+        font-weight: 700;
+        line-height: 1.25;
+        word-break: break-all;
+      }
+
+      .thing-back-button {
+        margin-top: 0;
+      }
+
+      .thing-summary-actions {
+        margin-left: auto;
+        justify-content: flex-end;
+      }
+
+      .thing-meta-strip {
+        margin-top: 4px;
+      }
     }
 
     .thing-workspace {
       gap: 12px;
-      padding: 8px;
+      padding: 10px;
+
+      .thing-side-section {
+        padding: 0 0 10px;
+      }
     }
   }
 }

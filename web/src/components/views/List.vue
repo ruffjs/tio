@@ -767,7 +767,7 @@ onSomethingStatusChange(({ thingId: eventThingId, type, about }) => {
           }
 
           .list-view-query-link {
-            top: 10px;
+            display: none;
           }
         }
 
@@ -781,7 +781,7 @@ onSomethingStatusChange(({ thingId: eventThingId, type, about }) => {
 
           .el-button {
             flex: 1;
-            height: 44px;
+            height: 40px;
             font-size: 13px;
           }
 
@@ -799,7 +799,8 @@ onSomethingStatusChange(({ thingId: eventThingId, type, about }) => {
         margin-top: 12px;
 
         .list-view-things {
-          height: clamp(320px, 60dvh, 640px);
+          height: auto;
+          overflow: visible;
         }
 
         .list-view-empty {

@@ -28,7 +28,7 @@
           <router-view></router-view>
         </div>
 
-        <div v-if="!isStandalone" class="tool-area">
+        <div v-if="!isStandalone && !isMobileShell" class="tool-area">
           <ToolArea />
         </div>
       </el-main>
@@ -41,14 +41,18 @@
 <script setup>
 import { computed, ref, watch } from "vue";
 import { useRoute } from "vue-router";
+import { useStore } from "vuex";
 
 import TopNavBar from "@/components/layout/TopNavBar.vue";
 import ToolArea from "@/components/layout/ToolArea.vue";
 import NavMenu from "@/components/layout/NavMenu.vue";
 import MobileNavDrawer from "@/components/layout/MobileNavDrawer.vue";
+import useLayout from "@/reactives/useLayout";
 import useMediaQuery from "@/reactives/useMediaQuery";
 
 const route = useRoute();
+const store = useStore();
+const { hideMqttConnForm, hideMqttSubsForm } = useLayout();
 const zIndex = ref(0);
 const drawerOpen = ref(false);
 const isMobileShell = useMediaQuery("(max-width: 900px)");
@@ -68,9 +72,22 @@ watch(
   { immediate: true }
 );
 
-watch(isMobileShell, (mobile) => {
-  if (!mobile) drawerOpen.value = false;
-});
+watch(
+  isMobileShell,
+  (mobile) => {
+    if (!mobile) {
+      drawerOpen.value = false;
+      return;
+    }
+    store.dispatch("layout/switchActiveTool", "");
+    store.commit("layout/setState", {
+      isToolAreaMaxSize: false,
+    });
+    hideMqttConnForm();
+    hideMqttSubsForm();
+  },
+  { immediate: true }
+);
 </script>
 
 <style scoped lang="scss">
@@ -242,7 +259,7 @@ watch(isMobileShell, (mobile) => {
 
     .playground {
       min-height: 100dvh;
-      padding: 60px 8px calc(46px + env(safe-area-inset-bottom));
+      padding: 60px 10px calc(16px + env(safe-area-inset-bottom));
     }
 
     .tool-area {

@@ -85,4 +85,23 @@ defineProps({
     }
   }
 }
+
+@media (max-width: 900px) {
+  .key-value-item {
+    gap: 12px;
+
+    .key-value-label {
+      flex: 0 0 auto;
+      margin-right: 0;
+      white-space: nowrap;
+    }
+
+    .key-value-value {
+      flex: 1;
+      max-width: none;
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+  }
+}
 </style>

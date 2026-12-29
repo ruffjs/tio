@@ -2,17 +2,17 @@
   <div class="custom-thing-table">
     <el-table
       :data="data"
-      scrollbar-always-on
-      height="100%"
+      :scrollbar-always-on="!isPhone"
+      :height="isPhone ? undefined : '100%'"
       size="small"
       style="width: 100%"
     >
       <el-table-column
         v-if="withId"
-        fixed
+        :fixed="isPhone ? false : true"
         prop="thingId"
         label="Thing Id"
-        min-width="180"
+        :min-width="isPhone ? 130 : 180"
       >
         <template #default="scope">
           <el-button
@@ -82,10 +82,10 @@
         </el-table-column>
       </template>
       <el-table-column
-        fixed="right"
+        :fixed="isPhone ? false : 'right'"
         label="Operations"
         align="center"
-        :min-width="withId ? 260 : 80"
+        :min-width="isPhone ? 120 : (withId ? 260 : 80)"
       >
         <template #default="scope">
           <el-button
@@ -123,7 +123,10 @@ import ObjectViewer from "@/components/common/ObjectViewer.vue";
 import DeleteButton from "./DeleteButton.vue";
 import useObjectViewer from "@/reactives/useObjectViewer";
 import useMqtt from "@/reactives/useMqtt";
+import useMediaQuery from "@/reactives/useMediaQuery";
 import { notifyDone } from "@/utils/layout";
+
+const isPhone = useMediaQuery("(max-width: 640px)");
 
 const formatTime = (time) => {
   return dayjs(time).format("YYYY-MM-DD HH:mm:ss");

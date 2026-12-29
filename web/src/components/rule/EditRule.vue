@@ -261,7 +261,7 @@
     </div>
   </div>
 
-  <el-drawer size="700" destroy-on-close v-model="componentEditor.drawerEdit.show" 
+  <el-drawer :size="isPhone ? '100%' : '700'" destroy-on-close v-model="componentEditor.drawerEdit.show" 
     v-if="componentEditor.drawerEdit.show" :title="componentEditor.drawerEdit.title"
     append-to-body>
     <EditOpt ref="editOptComponent" v-model="componentEditor.drawerEdit.data" 
@@ -292,6 +292,9 @@ import { tryMerge } from './rule.ts';
 import * as ruleSchema from '@/components/rule/rule-schema';
 import { deepCopy } from '@/utils/common';
 import { createComponentEditor } from './ComponentEditor';
+import useMediaQuery from '@/reactives/useMediaQuery';
+
+const isPhone = useMediaQuery('(max-width: 640px)');
 
 const props = defineProps({
   config: Object,
@@ -929,6 +932,16 @@ const save = async () => {
   .endpoint-actions {
     opacity: 1;
     pointer-events: auto;
+  }
+}
+
+@media (max-width: 640px) {
+  .editor-section {
+    padding: 12px;
+  }
+
+  .toolbar-title h1 {
+    font-size: 18px;
   }
 }
 </style>

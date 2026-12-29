@@ -19,19 +19,24 @@
       </span>
     </template>
     <div class="object-view-contents">
-      <JSONEditor
-        mode="tree"
-        :model-value="content1"
-        read-only
-        class="object-view-left"
-      />
-      <JSONEditor
-        v-if="comparing"
-        mode="tree"
-        :model-value="content2"
-        read-only
-        class="object-view-right"
-      />
+      <div class="object-view-pane object-view-left">
+        <div v-if="comparing" class="object-view-pane-label">{{ label1 }}</div>
+        <JSONEditor
+          mode="tree"
+          :model-value="content1"
+          read-only
+          class="object-view-editor"
+        />
+      </div>
+      <div v-if="comparing" class="object-view-pane object-view-right">
+        <div class="object-view-pane-label">{{ label2 }}</div>
+        <JSONEditor
+          mode="tree"
+          :model-value="content2"
+          read-only
+          class="object-view-editor"
+        />
+      </div>
     </div>
   </el-dialog>
 </template>
@@ -50,6 +55,8 @@ const props = defineProps({
 const comparing = ref(false);
 const content1 = ref("");
 const content2 = ref("");
+const label1 = computed(() => (props.type === "reported" ? "Reported" : "Desired"));
+const label2 = computed(() => (props.type === "reported" ? "Desired" : "Reported"));
 const title = computed(
   () =>
     `View State (${
@@ -82,4 +89,25 @@ watch(
 </script>
 <style lang="scss"></style>
 
-<style scoped lang="scss"></style>
+<style scoped lang="scss">
+.object-view-pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.object-view-pane-label {
+  flex: 0 0 auto;
+  margin-bottom: 4px;
+  color: var(--tio-muted);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.object-view-editor {
+  flex: 1;
+  min-height: 0;
+}
+</style>

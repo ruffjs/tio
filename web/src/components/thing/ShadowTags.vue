@@ -3,7 +3,7 @@
     <div class="shadow-tags-card-header">
       <span>{{ $t('things.shadowTags') }}</span>
       <div class="shadow-tags-card-buttons">
-        <el-button icon="Plus" size="small" @click="emit('update')">{{ $t('things.setTags') }}</el-button>
+        <el-button icon="Plus" size="small" @click="emit('add')">{{ $t('things.setTags') }}</el-button>
       </div>
     </div>
     <div v-if="tags.length" class="shadow-tags-list">
@@ -13,11 +13,8 @@
         :type="tag.type === 'warning' ? '' : tag.type"
         class="shadow-tags-item"
         closable
-        @close="
-          emit('update', {
-            tags: { [tag.key]: null },
-          })
-        "
+        @click="emit('edit', { key: tag.key, value: tag.rawValue })"
+        @close="handleRemove(tag)"
       >
         <div class="shadow-tags-item-label">{{ tag.key }}</div>
         <div class="shadow-tags-item-value">
@@ -26,7 +23,7 @@
             type="primary"
             size="small"
             link
-            @click="viewObject(tag.value, tag.key + ' Tag')"
+            @click.stop="viewObject(tag.value, tag.key + ' Tag')"
           >
             [Object]
           </el-button>
@@ -49,10 +46,13 @@
 
 <script setup>
 import { watch, ref } from "vue";
+import { ElMessageBox } from "element-plus";
+import { useI18n } from "vue-i18n";
 import ObjectViewer from "@/components/common/ObjectViewer.vue";
 import useObjectViewer from "@/reactives/useObjectViewer";
 
-const emit = defineEmits(["update"]);
+const { t } = useI18n();
+const emit = defineEmits(["add", "edit", "delete"]);
 const props = defineProps({
   data: {
     type: Object,
@@ -60,6 +60,23 @@ const props = defineProps({
   },
 });
 const tags = ref([]);
+
+const handleRemove = async (tag) => {
+  try {
+    await ElMessageBox.confirm(
+      t("things.deleteTagConfirm", { key: tag.key }),
+      t("common.confirmDelete"),
+      {
+        type: "warning",
+        confirmButtonText: t("common.confirm"),
+        cancelButtonText: t("common.cancel"),
+      }
+    );
+    emit("delete", tag.key);
+  } catch (_err) {
+    // user cancelled
+  }
+};
 
 const convertDataTypeToTagType = (value) => {
   const type = typeof value;
@@ -108,6 +125,7 @@ watch(
           key,
           type,
           value,
+          rawValue: data[key],
         });
       });
       tags.value = _tags;
@@ -151,6 +169,7 @@ watch(
       max-width: 100%;
       padding: 2px 6px 2px 8px;
       border-radius: var(--tio-radius);
+      cursor: pointer;
       user-select: none;
 
       &.el-tag.is-closable {
@@ -198,6 +217,12 @@ watch(
     p {
       margin: 0;
     }
+  }
+}
+
+@media (max-width: 640px) {
+  .shadow-tags-card {
+    padding: 8px 4px;
   }
 }
 </style>

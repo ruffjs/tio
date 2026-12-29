@@ -1,6 +1,7 @@
 <template>
   <div class="standard-thing-table">
     <el-table
+      v-if="!isPhone"
       :data="data"
       scrollbar-always-on
       height="100%"
@@ -79,6 +80,47 @@
         </template>
       </el-table-column>
     </el-table>
+
+    <div v-else class="thing-cards">
+      <div
+        v-for="(row, index) in data"
+        :key="row.thingId || index"
+        class="thing-card"
+        role="button"
+        tabindex="0"
+        @click="viewThing(row)"
+        @keydown.enter.prevent="viewThing(row)"
+        @keydown.space.prevent="viewThing(row)"
+      >
+        <div class="thing-card-head">
+          <span class="thing-card-id">{{ row.thingId || "-" }}</span>
+          <span :class="['thing-card-status', row.connected ? 'connected' : '']">
+            <i></i>
+            {{ row.connected ? $t('things.connected') : $t('things.disconnected') }}
+          </span>
+        </div>
+        <div class="thing-card-meta">
+          <span>{{ $t('things.remoteAddress') }} · {{ row.remoteAddr || "-" }}</span>
+          <span>{{ $t('things.lastConnectedTime') }} · {{ formatTime(row.connectedAt) }}</span>
+        </div>
+        <div class="thing-card-actions" @click.stop>
+          <el-button
+            link
+            type="primary"
+            size="small"
+            :disabled="row.thingId === void 0"
+            @click.prevent="viewObject(row, 'Raw Data', true)"
+          >
+            {{ $t("things.viewShadow") }}
+          </el-button>
+          <DeleteButton
+            title="Are you sure to delete this Thing?"
+            :disabled="row.thingId === void 0"
+            @confirm="deleteThing(row)"
+          />
+        </div>
+      </div>
+    </div>
   </div>
   <ObjectViewer
     :visible="!!objectToBeView"
@@ -167,39 +209,95 @@ const deleteThing = (thing) => {
     background: var(--tio-accent-soft);
   }
 
-  .card-header {
+  .thing-cards {
     display: flex;
-    justify-content: space-between;
-    align-items: center;
-    height: 40px;
-    padding: 5px 10px;
-    border-bottom: 1px solid var(--tio-border);
-    .card-thing-id {
-      font-weight: 600;
-    }
-    .card-button {
-      font-size: 13px;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+  }
+
+  .thing-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    width: 100%;
+    padding: 10px;
+    border: 1px solid var(--tio-border);
+    border-radius: var(--tio-radius);
+    background: var(--tio-bg-elevated);
+    color: var(--tio-text);
+    text-align: left;
+    cursor: pointer;
+
+    &:active {
+      background: var(--tio-surface-soft);
     }
   }
 
-  .card-body {
-    height: 160px;
-    padding: 5px 10px;
-    overflow-x: hidden;
-    overflow-y: auto;
+  .thing-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
 
-    .card-body-prop {
-      width: 100%;
-      height: 30px;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      border-bottom: 1px solid var(--tio-border);
-      .card-body-prop-label {
-        font-size: 13px;
-        font-weight: 600;
+  .thing-card-id {
+    min-width: 0;
+    color: var(--tio-link);
+    font-size: 14px;
+    font-weight: 650;
+    word-break: break-all;
+  }
+
+  .thing-card-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: 0 0 auto;
+    height: 22px;
+    padding: 0 8px;
+    border: 1px solid var(--tio-border);
+    border-radius: 999px;
+    color: var(--tio-muted);
+    background: var(--tio-surface-soft);
+    font-size: 11px;
+    font-weight: 650;
+    white-space: nowrap;
+
+    i {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--tio-muted);
+    }
+
+    &.connected {
+      border-color: rgba(34, 197, 94, 0.26);
+      color: var(--tio-success);
+      background: var(--tio-success-soft);
+
+      i {
+        background: var(--tio-success);
       }
     }
+  }
+
+  .thing-card-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    color: var(--tio-muted);
+    font-size: 12px;
+    word-break: break-all;
+  }
+
+  .thing-card-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 12px;
+    padding-top: 6px;
+    border-top: 1px solid var(--tio-border);
   }
 }
 </style>

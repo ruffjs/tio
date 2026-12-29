@@ -13,7 +13,7 @@
         <div class="toolbar-copy">
           <div class="title-row">
             <h1>{{ $t('rules.title') }}</h1>
-            <el-popover placement="bottom-start" :title="$t('rules.help')" :width="550" trigger="hover">
+            <el-popover placement="bottom-start" :title="$t('rules.help')" :width="isPhone ? 280 : 550" trigger="hover">
               <template #default>
                 <p class="help-text">{{ $t('rules.helpContent') }}</p>
               </template>
@@ -55,7 +55,7 @@
             <span class="tab-label">{{ $t('rules.title') }} <b>{{ data.config.rules.length }}</b></span>
           </template>
           <div class="table-shell">
-            <el-table :data="data.config.rules" class="clean-table" row-class-name="action-row">
+            <el-table v-if="!isPhone" :data="data.config.rules" class="clean-table" row-class-name="action-row">
               <el-table-column prop="name" :label="$t('rules.name')" min-width="150">
                 <template #default="scope">
                   <div class="name-cell">
@@ -125,6 +125,59 @@
                 </template>
               </el-table-column>
             </el-table>
+
+            <div v-else class="resource-cards">
+              <div v-for="row in data.config.rules" :key="row.name" class="resource-card">
+                <div class="resource-card-head">
+                  <el-button link type="primary" class="name-link" @click.prevent="editRule(row)">
+                    {{ row.name || '-' }}
+                  </el-button>
+                  <component :is="getStatus('rule', row.name)" />
+                </div>
+                <div v-if="row.note" class="resource-card-note">{{ row.note }}</div>
+                <div v-if="row.sources?.length" class="resource-card-section">
+                  <span class="resource-card-label">{{ $t('rules.source') }}</span>
+                  <div class="chip-stack">
+                    <el-tag v-for="name in row.sources" :key="name" size="small" type="info" effect="plain" round>
+                      {{ getSrcDesp(name) }}
+                    </el-tag>
+                  </div>
+                </div>
+                <div v-if="row.sinks?.length" class="resource-card-section">
+                  <span class="resource-card-label">{{ $t('rules.sink') }}</span>
+                  <div class="chip-stack">
+                    <el-tag v-for="name in row.sinks" :key="name" size="small" type="info" effect="plain" round>
+                      {{ getSinkDesp(name) }}
+                    </el-tag>
+                  </div>
+                </div>
+                <div class="resource-card-foot">
+                  <label class="resource-card-switch">
+                    <span>{{ $t('rules.enabled') }}</span>
+                    <el-switch
+                      v-model="row.enabled"
+                      size="small"
+                      @change="v => toggleEnable('rule', row, v)"
+                    />
+                  </label>
+                  <el-dropdown
+                    trigger="click"
+                    popper-class="rule-actions-popper"
+                    @command="(command) => handleRuleCommand(command, row)"
+                  >
+                    <el-button class="row-more-button" link icon="MoreFilled" />
+                    <template #dropdown>
+                      <el-dropdown-menu>
+                        <el-dropdown-item command="edit">{{ $t('common.edit') }}</el-dropdown-item>
+                        <el-dropdown-item command="duplicate">{{ $t('common.duplicate') }}</el-dropdown-item>
+                        <el-dropdown-item command="delete" divided>{{ $t('common.delete') }}</el-dropdown-item>
+                      </el-dropdown-menu>
+                    </template>
+                  </el-dropdown>
+                </div>
+              </div>
+              <el-empty v-if="data.config.rules.length === 0" :image-size="64" />
+            </div>
           </div>
         </el-tab-pane>
 
@@ -134,7 +187,7 @@
           </template>
           <div class="resource-note">Connection profiles shared by sources and sinks.</div>
           <div class="table-shell">
-            <el-table :data="data.config.connectors" class="clean-table" row-class-name="action-row">
+            <el-table v-if="!isPhone" :data="data.config.connectors" class="clean-table" row-class-name="action-row">
               <el-table-column prop="name" :label="$t('rules.name')" min-width="150">
                 <template #default="scope">
                   <el-button link type="primary" class="name-link" @click.prevent="editConn(scope.row)">
@@ -175,6 +228,44 @@
                 </template>
               </el-table-column>
             </el-table>
+
+            <div v-else class="resource-cards">
+              <div v-for="row in data.config.connectors" :key="row.name" class="resource-card">
+                <div class="resource-card-head">
+                  <el-button link type="primary" class="name-link" @click.prevent="editConn(row)">
+                    {{ row.name }}
+                  </el-button>
+                  <component :is="getStatus('connector', row.name)" />
+                </div>
+                <div class="resource-card-meta">
+                  <span>{{ $t('rules.type') }} · {{ row.type || '-' }}</span>
+                </div>
+                <div class="resource-card-foot">
+                  <label class="resource-card-switch">
+                    <span>{{ $t('rules.enabled') }}</span>
+                    <el-switch
+                      v-model="row.enabled"
+                      size="small"
+                      @change="v => toggleEnable('connector', row, v)"
+                    />
+                  </label>
+                  <el-dropdown
+                    trigger="click"
+                    popper-class="rule-actions-popper"
+                    @command="(command) => handleResourceCommand('connector', command, row)"
+                  >
+                    <el-button class="row-more-button" link icon="MoreFilled" />
+                    <template #dropdown>
+                      <el-dropdown-menu>
+                        <el-dropdown-item command="edit">{{ $t('common.edit') }}</el-dropdown-item>
+                        <el-dropdown-item command="delete" divided>{{ $t('common.delete') }}</el-dropdown-item>
+                      </el-dropdown-menu>
+                    </template>
+                  </el-dropdown>
+                </div>
+              </div>
+              <el-empty v-if="data.config.connectors.length === 0" :image-size="64" />
+            </div>
           </div>
         </el-tab-pane>
 
@@ -184,7 +275,7 @@
           </template>
           <div class="resource-note">Inputs that receive data before rule processing.</div>
           <div class="table-shell">
-            <el-table :data="data.config.sources" class="clean-table" row-class-name="action-row">
+            <el-table v-if="!isPhone" :data="data.config.sources" class="clean-table" row-class-name="action-row">
               <el-table-column prop="name" :label="$t('rules.name')" min-width="150">
                 <template #default="scope">
                   <el-button link type="primary" class="name-link" @click.prevent="editSrc(scope.row)">
@@ -226,6 +317,45 @@
                 </template>
               </el-table-column>
             </el-table>
+
+            <div v-else class="resource-cards">
+              <div v-for="row in data.config.sources" :key="row.name" class="resource-card">
+                <div class="resource-card-head">
+                  <el-button link type="primary" class="name-link" @click.prevent="editSrc(row)">
+                    {{ row.name }}
+                  </el-button>
+                  <component :is="getStatus('source', row.name)" />
+                </div>
+                <div class="resource-card-meta">
+                  <span>{{ $t('rules.type') }} · {{ row.type || '-' }}</span>
+                  <span v-if="row.connector">{{ $t('rules.connector') }} · {{ row.connector }}</span>
+                </div>
+                <div class="resource-card-foot">
+                  <label class="resource-card-switch">
+                    <span>{{ $t('rules.enabled') }}</span>
+                    <el-switch
+                      v-model="row.enabled"
+                      size="small"
+                      @change="v => toggleEnable('source', row, v)"
+                    />
+                  </label>
+                  <el-dropdown
+                    trigger="click"
+                    popper-class="rule-actions-popper"
+                    @command="(command) => handleResourceCommand('source', command, row)"
+                  >
+                    <el-button class="row-more-button" link icon="MoreFilled" />
+                    <template #dropdown>
+                      <el-dropdown-menu>
+                        <el-dropdown-item command="edit">{{ $t('common.edit') }}</el-dropdown-item>
+                        <el-dropdown-item command="delete" divided>{{ $t('common.delete') }}</el-dropdown-item>
+                      </el-dropdown-menu>
+                    </template>
+                  </el-dropdown>
+                </div>
+              </div>
+              <el-empty v-if="data.config.sources.length === 0" :image-size="64" />
+            </div>
           </div>
         </el-tab-pane>
 
@@ -235,7 +365,7 @@
           </template>
           <div class="resource-note">Outputs that receive transformed rule results.</div>
           <div class="table-shell">
-            <el-table :data="data.config.sinks" class="clean-table" row-class-name="action-row">
+            <el-table v-if="!isPhone" :data="data.config.sinks" class="clean-table" row-class-name="action-row">
               <el-table-column prop="name" :label="$t('rules.name')" min-width="150">
                 <template #default="scope">
                   <el-button link type="primary" class="name-link" @click.prevent="editSink(scope.row)">
@@ -277,13 +407,52 @@
                 </template>
               </el-table-column>
             </el-table>
+
+            <div v-else class="resource-cards">
+              <div v-for="row in data.config.sinks" :key="row.name" class="resource-card">
+                <div class="resource-card-head">
+                  <el-button link type="primary" class="name-link" @click.prevent="editSink(row)">
+                    {{ row.name }}
+                  </el-button>
+                  <component :is="getStatus('sink', row.name)" />
+                </div>
+                <div class="resource-card-meta">
+                  <span>{{ $t('rules.type') }} · {{ row.type || '-' }}</span>
+                  <span v-if="row.connector">{{ $t('rules.connector') }} · {{ row.connector }}</span>
+                </div>
+                <div class="resource-card-foot">
+                  <label class="resource-card-switch">
+                    <span>{{ $t('rules.enabled') }}</span>
+                    <el-switch
+                      v-model="row.enabled"
+                      size="small"
+                      @change="v => toggleEnable('sink', row, v)"
+                    />
+                  </label>
+                  <el-dropdown
+                    trigger="click"
+                    popper-class="rule-actions-popper"
+                    @command="(command) => handleResourceCommand('sink', command, row)"
+                  >
+                    <el-button class="row-more-button" link icon="MoreFilled" />
+                    <template #dropdown>
+                      <el-dropdown-menu>
+                        <el-dropdown-item command="edit">{{ $t('common.edit') }}</el-dropdown-item>
+                        <el-dropdown-item command="delete" divided>{{ $t('common.delete') }}</el-dropdown-item>
+                      </el-dropdown-menu>
+                    </template>
+                  </el-dropdown>
+                </div>
+              </div>
+              <el-empty v-if="data.config.sinks.length === 0" :image-size="64" />
+            </div>
           </div>
         </el-tab-pane>
       </el-tabs>
     </div>
   </div>
 
-  <el-drawer size="700" destroy-on-close v-model="drawerEdit.show" v-if="drawerEdit.show" :title="drawerEdit.title"
+  <el-drawer :size="isPhone ? '100%' : '700'" destroy-on-close v-model="drawerEdit.show" v-if="drawerEdit.show" :title="drawerEdit.title"
     append-to-body>
     <EditOpt ref="editOpt" v-model="drawerEdit.data" :schema="drawerEdit.schema"
       :optionsSchema="drawerEdit.optionsSchema" :config="data.config" :type="drawerEdit.type" :isNew="drawerEdit.new" />
@@ -304,6 +473,9 @@ import { getDependent } from '@/components/rule/rule'
 import * as ruleSchema from '@/components/rule/rule-schema'
 import { deepCopy } from '@/utils/common'
 import { ElNotification } from 'element-plus';
+import useMediaQuery from '@/reactives/useMediaQuery';
+
+const isPhone = useMediaQuery('(max-width: 640px)');
 
 const EditRule = defineAsyncComponent(() => import('@/components/rule/EditRule.vue'));
 const EditOpt = defineAsyncComponent(() => import('@/components/rule/EditOpt.vue'));
@@ -419,7 +591,7 @@ const getStatus = (type, name) => {
     )
   }
   const popover = h(ElPopover,
-    { width: 400 },
+    { width: isPhone.value ? 280 : 400 },
     {
       reference: () => tag,
       default: () => [reason, metric]
@@ -916,6 +1088,97 @@ const delSink = async row => {
 
   .row-more-button.el-button {
     opacity: 1;
+  }
+}
+
+@media (max-width: 640px) {
+  .workspace-toolbar {
+    .toolbar-copy p,
+    .summary-pills {
+      display: none;
+    }
+
+    .toolbar-actions {
+      width: 100%;
+
+      .el-button {
+        width: 100%;
+      }
+    }
+  }
+
+  .resource-cards {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .resource-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px;
+    border: 1px solid var(--tio-border);
+    border-radius: var(--tio-radius);
+    background: var(--tio-bg-elevated);
+  }
+
+  .resource-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+
+    .name-link {
+      min-width: 0;
+      text-align: left;
+      word-break: break-all;
+    }
+  }
+
+  .resource-card-note {
+    color: var(--tio-muted);
+    font-size: 12px;
+    line-height: 1.4;
+    word-break: break-word;
+  }
+
+  .resource-card-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 14px;
+    color: var(--tio-muted);
+    font-size: 12px;
+    word-break: break-all;
+  }
+
+  .resource-card-section {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .resource-card-label {
+    color: var(--tio-muted);
+    font-size: 11px;
+    font-weight: 650;
+  }
+
+  .resource-card-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-top: 8px;
+    border-top: 1px solid var(--tio-border);
+  }
+
+  .resource-card-switch {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--tio-muted);
+    font-size: 12px;
+    font-weight: 600;
   }
 }
 </style>

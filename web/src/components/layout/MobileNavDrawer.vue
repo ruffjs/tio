@@ -15,7 +15,8 @@
         <button
           type="button"
           class="drawer-action"
-          :title="`Switch to ${nextThemeMode}`"
+          :title="themeLabel"
+          :aria-label="themeLabel"
           @click="toggleTheme"
         >
           <el-icon>
@@ -23,14 +24,22 @@
             <Sunny v-else-if="themeMode === 'dark'" />
             <Moon v-else />
           </el-icon>
-          <span>{{ themeLabel }}</span>
         </button>
 
         <LanguageSwitcher class="drawer-action" />
 
-        <button type="button" class="drawer-action danger" @click="handleLogOut">
-          <el-icon><Avatar /></el-icon>
-          <span>{{ $t('nav.logOut') }}</span>
+        <button
+          type="button"
+          class="drawer-action danger"
+          :title="$t('nav.logOut')"
+          :aria-label="$t('nav.logOut')"
+          @click="handleLogOut"
+        >
+          <svg class="logout-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+            <polyline points="16 17 21 12 16 7" />
+            <line x1="21" y1="12" x2="9" y2="12" />
+          </svg>
         </button>
       </div>
     </div>
@@ -99,9 +108,9 @@ const handleLogOut = () => {
 
 .drawer-actions {
   flex: 0 0 auto;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
   padding: 8px 10px calc(8px + env(safe-area-inset-bottom));
   border-top: 1px solid rgba(148, 163, 184, 0.14);
 }
@@ -109,20 +118,16 @@ const handleLogOut = () => {
 .drawer-action {
   display: flex;
   align-items: center;
-  gap: 8px;
-  width: 100%;
-  height: 40px;
-  padding: 0 10px;
+  justify-content: center;
+  height: 38px;
+  padding: 0;
   border: 0;
   border-radius: var(--tio-radius);
   background: transparent;
-  color: var(--tio-text);
+  color: var(--tio-muted);
   font: inherit;
-  font-size: 13px;
-  font-weight: 600;
-  text-align: left;
   cursor: pointer;
-  transition: background-color 0.18s ease, color 0.18s ease;
+  transition: background-color 0.16s ease, color 0.16s ease;
 
   &:hover {
     background: var(--tio-surface-soft);
@@ -130,11 +135,21 @@ const handleLogOut = () => {
   }
 
   .el-icon {
-    font-size: 15px;
+    font-size: 16px;
+  }
+
+  .logout-icon {
+    width: 16px;
+    height: 16px;
   }
 
   &.danger {
-    color: var(--tio-danger);
+    color: #f87171;
+
+    &:hover {
+      background: rgba(239, 68, 68, 0.16);
+      color: #fca5a5;
+    }
   }
 }
 </style>

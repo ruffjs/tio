@@ -1,9 +1,20 @@
 <template>
   <section class="shadow-state-card">
     <div class="shadow-state-card-header">
-      <span>{{ $t('things.shadowData') }}</span>
+      <div class="shadow-state-card-head-left">
+        <span>{{ $t('things.shadowData') }}</span>
+        <el-switch
+          v-if="isPhone"
+          v-model="isJSONViewTreeMode"
+          size="small"
+          inline-prompt
+          :active-text="$t('common.tree')"
+          :inactive-text="$t('common.text')"
+        />
+      </div>
       <div class="shadow-state-card-buttons">
         <el-switch
+          v-if="!isPhone"
           v-model="isJSONViewTreeMode"
           size="small"
           inline-prompt
@@ -15,7 +26,7 @@
         <el-button size="small" @click="handleCheckDelta">{{ $t('things.checkDelta') }}</el-button>
         <el-divider direction="vertical" />
         <el-button size="small" @click="emit('call', 'desire')">{{ $t('things.setDesired') }}</el-button>
-        <el-button size="small" @click="handleSetReported">{{ $t('things.setReported') }}</el-button>
+        <el-button v-if="!isMobile" size="small" @click="handleSetReported">{{ $t('things.setReported') }}</el-button>
       </div>
     </div>
     <div class="shadow-state-card-main">
@@ -41,6 +52,7 @@
     @close="handleCloseViewers"
   />
   <MqttPublish
+    v-if="!isMobile"
     :visible="isMqttPublishShown"
     :conn-config="mqttPublishConnConf"
     :type="mqttPublishTitle"
@@ -64,6 +76,7 @@ import JSONEditor from "../common/JSONEditor.vue";
 import useThingsAndShadows from "@/reactives/useThingsAndShadows";
 import useLayout from "@/reactives/useLayout";
 import useObjectViewer from "@/reactives/useObjectViewer";
+import useMediaQuery from "@/reactives/useMediaQuery";
 
 import useMqtt from "@/reactives/useMqtt";
 import { TH_STATUS_CHG_EVT, TSCE_MQTT } from "@/utils/event";
@@ -71,6 +84,8 @@ import { genConnectedCallbackToken } from "@/utils/generators";
 import useThingEvent from "@/reactives/useThingEvent";
 
 const emit = defineEmits(["call"]);
+const isMobile = useMediaQuery("(max-width: 900px)");
+const isPhone = useMediaQuery("(max-width: 640px)");
 const ccbt = shallowRef("");
 const { currentShadow, updateCurrentShadow } = useThingsAndShadows();
 const {
@@ -238,12 +253,19 @@ onSomethingStatusChange(({ thingId, type, about }) => {
     padding: 12px 16px;
     border-bottom: 1px solid var(--tio-border);
 
-    > span {
-      color: var(--tio-text-strong);
-      font-size: 13px;
-      font-weight: 750;
-      letter-spacing: 0.02em;
-      white-space: nowrap;
+    .shadow-state-card-head-left {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+
+      > span {
+        color: var(--tio-text-strong);
+        font-size: 13px;
+        font-weight: 750;
+        letter-spacing: 0.02em;
+        white-space: nowrap;
+      }
     }
 
     .shadow-state-card-buttons {
@@ -252,6 +274,14 @@ onSomethingStatusChange(({ thingId, type, about }) => {
       justify-content: flex-end;
       flex-wrap: wrap;
       gap: 8px;
+
+      .el-button + .el-button {
+        margin-left: 0;
+      }
+    }
+
+    :deep(.el-switch) {
+      --el-switch-off-color: var(--tio-muted);
     }
 
     .el-divider--vertical {
@@ -269,6 +299,40 @@ onSomethingStatusChange(({ thingId, type, about }) => {
       width: 100%;
       height: 100%;
       overflow: hidden;
+    }
+  }
+}
+
+@media (max-width: 1100px) {
+  .shadow-state-card {
+    .shadow-state-card-main {
+      height: 55dvh;
+      min-height: 360px;
+
+      .shadow-state-card-code {
+        height: 100%;
+        min-height: 360px;
+      }
+    }
+  }
+}
+
+@media (max-width: 640px) {
+  .shadow-state-card {
+    .shadow-state-card-header {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 8px;
+      padding: 10px 4px;
+
+      .shadow-state-card-buttons {
+        justify-content: flex-start;
+        gap: 6px;
+      }
+
+      .el-divider--vertical {
+        display: none;
+      }
     }
   }
 }
@@ -291,6 +355,22 @@ onSomethingStatusChange(({ thingId, type, about }) => {
           .jse-contents {
             border: none;
             border-radius: 0;
+          }
+        }
+      }
+
+      @media (max-width: 640px) {
+        .jse-text-mode {
+          .cm-gutters {
+            display: none !important;
+          }
+
+          .cm-editor {
+            font-size: 12px;
+          }
+
+          .cm-content {
+            padding: 6px 8px;
           }
         }
       }

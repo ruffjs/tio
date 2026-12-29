@@ -1018,6 +1018,10 @@ onBeforeUnmount(() => {
     h1 {
       font-size: 20px;
     }
+
+    p {
+      display: none;
+    }
   }
 
   .toolbar-actions {
@@ -1042,9 +1046,25 @@ onBeforeUnmount(() => {
     font-size: 16px;
   }
 
+  .node-strip {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    padding-bottom: 4px;
+    margin-bottom: 10px;
+  }
+
+  .node-pill {
+    flex: 0 0 auto;
+  }
+
   .charts {
     gap: 8px;
     margin-bottom: 12px;
+  }
+
+  .chart-card {
+    padding: 10px 10px 6px;
   }
 
   .axis-y {
@@ -1057,11 +1077,13 @@ onBeforeUnmount(() => {
   }
 
   .table-shell {
-    padding: 12px;
+    padding: 10px;
   }
 
   .filters {
-    flex-direction: column;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
   }
 
   .filter-type,
@@ -1069,6 +1091,11 @@ onBeforeUnmount(() => {
   .filter-sort {
     width: 100%;
     min-width: 0;
+  }
+
+  .filter-client,
+  .filters .el-button {
+    grid-column: 1 / -1;
   }
 
   .filters .el-button {
