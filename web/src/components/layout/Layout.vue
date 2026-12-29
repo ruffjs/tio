@@ -182,7 +182,7 @@ watch(
     display: flex;
     align-items: center;
     width: calc(100% - 180px);
-    height: 58px;
+    height: 48px;
     padding: 0;
     border-bottom: 1px solid var(--tio-line);
     background: var(--tio-surface-solid);
@@ -195,7 +195,7 @@ watch(
   }
 
   .playground {
-    padding: 74px 18px 42px;
+    padding: 62px 20px 42px;
     min-height: calc(100vh - 30px);
     background: var(--tio-bg);
   }

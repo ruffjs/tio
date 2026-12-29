@@ -30,8 +30,8 @@
               <el-form-item :label="$t('rules.name')">
                 <el-input v-model="form.name" placeholder="Name" :disabled="!isNew" />
               </el-form-item>
-              <el-form-item label="Note">
-                <el-input v-model="form.note" placeholder="Describe this rule" />
+              <el-form-item :label="$t('rules.note')">
+                <el-input v-model="form.note" :placeholder="$t('rules.notePlaceholder')" />
               </el-form-item>
             </div>
           </el-form>
@@ -40,7 +40,7 @@
         <section class="editor-section process-section">
           <div class="section-header">
             <div>
-              <span>Pipeline</span>
+              <span>{{ $t('rules.pipeline') }}</span>
               <h2>{{ $t('rules.process') }}</h2>
             </div>
             <el-popover placement="bottom-end" title="Help" :width="430" trigger="hover">
@@ -69,14 +69,14 @@
               <div class="process-index">{{ index + 1 }}</div>
               <div class="process-body">
                 <div class="process-grid">
-                  <el-form-item label="Type">
-                    <el-select placeholder="Type" v-model="p.type">
+                  <el-form-item :label="$t('rules.type')">
+                    <el-select :placeholder="$t('rules.type')" v-model="p.type">
                       <el-option label="Transform" value="transform"></el-option>
                       <el-option label="Filter" value="filter"></el-option>
                     </el-select>
                   </el-form-item>
-                  <el-form-item label="Script Type">
-                    <el-select placeholder="Script Type" v-model="p.runner">
+                  <el-form-item :label="$t('rules.scriptType')">
+                    <el-select :placeholder="$t('rules.scriptType')" v-model="p.runner">
                       <el-option label="JavaScript" value="js"></el-option>
                       <el-option label="JQ Script" value="jq"></el-option>
                     </el-select>
@@ -101,7 +101,7 @@
         <section class="editor-section debug-section">
           <div class="section-header">
             <div>
-              <span>Verify</span>
+              <span>{{ $t('rules.verify') }}</span>
               <h2>{{ $t('rules.debug') }}</h2>
             </div>
             <el-button type="primary" plain @click="test">{{ $t('rules.test') }}</el-button>
@@ -140,7 +140,7 @@
         <section class="endpoint-group">
           <div class="endpoint-header">
             <div>
-              <span>Input</span>
+              <span>{{ $t('rules.input') }}</span>
               <h2>{{ $t('rules.source') }}</h2>
             </div>
             <el-button v-if="!ioAdd.source.show" icon="Plus" circle type="primary" size="small" @click="toAddIo('source')" />
@@ -195,7 +195,7 @@
         <section class="endpoint-group">
           <div class="endpoint-header">
             <div>
-              <span>Output</span>
+              <span>{{ $t('rules.output') }}</span>
               <h2>{{ $t('rules.sink') }}</h2>
             </div>
             <el-button v-if="!ioAdd.sink.show" icon="Plus" circle type="primary" size="small" @click="toAddIo('sink')" />

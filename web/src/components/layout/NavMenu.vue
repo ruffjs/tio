@@ -57,7 +57,7 @@ const tioLogoUrl = `${publicPath}tio-logo.svg`;
   display: flex;
   flex-direction: column;
   height: 100%;
-  padding: 12px 10px;
+  padding: 10px 10px 12px;
 
   .menu {
     flex: 1;
@@ -91,11 +91,8 @@ const tioLogoUrl = `${publicPath}tio-logo.svg`;
   .logo-con {
     display: flex;
     align-items: center;
-    height: 56px;
-    margin-bottom: 8px;
-    border: 1px solid var(--tio-line);
-    border-radius: var(--tio-radius);
-    background: var(--tio-surface);
+    height: 44px;
+    margin-bottom: 10px;
   }
 
   .nav-logo {
@@ -104,7 +101,7 @@ const tioLogoUrl = `${publicPath}tio-logo.svg`;
     gap: 9px;
     width: 100%;
     height: 100%;
-    padding: 7px 11px;
+    padding: 4px 8px;
     color: var(--tio-text-strong);
     cursor: default;
 

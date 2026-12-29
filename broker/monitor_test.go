@@ -665,3 +665,73 @@ func TestOverviewSelectedNodeSeries(t *testing.T) {
 	assert.Equal(t, float64(80), gaugeVecValue(t, "tio_nats_node_in_msgs", "tio-2"))
 	assert.Equal(t, float64(800), gaugeVecValue(t, "tio_nats_node_in_bytes", "tio-2"))
 }
+
+func TestOverviewResourcesStandaloneAndCluster(t *testing.T) {
+	// Standalone single node
+	standaloneSrv := &fakeServer{
+		varz: &server.Varz{
+			ID:            "s1",
+			Name:          "solo",
+			Version:       "2.15.4",
+			Mem:           64 << 20,
+			CPU:           12.5,
+			Cores:         4,
+			Uptime:        "3h2m",
+			Subscriptions: 42,
+			SlowConsumers: 1,
+			JetStream: server.JetStreamVarz{
+				Stats: &server.JetStreamStats{Memory: 4 << 20, Store: 16 << 20},
+			},
+		},
+	}
+	sm := New(standaloneSrv, nil, Options{Interval: 15 * time.Second})
+	sm.sampleCtx(t.Context())
+	sov := sm.Overview("")
+	require.NotNil(t, sov.Resources)
+	assert.Equal(t, int64(64<<20), sov.Resources.Mem)
+	assert.InDelta(t, 12.5, sov.Resources.CPU, 0.001)
+	assert.Equal(t, 4, sov.Resources.Cores)
+	assert.Equal(t, "3h2m", sov.Resources.Uptime)
+	assert.Equal(t, uint32(42), sov.Resources.Subscriptions)
+	assert.Equal(t, int64(1), sov.Resources.SlowConsumers)
+	assert.Equal(t, uint64(4<<20), sov.Resources.JSMem)
+	assert.Equal(t, uint64(16<<20), sov.Resources.JSStore)
+
+	// Cluster aggregation and per-node scoping
+	cluster := &fakeClusterVarz{varz: []*server.Varz{
+		{
+			ID: "n1", Name: "node-1", Version: "2.15.4", Mem: 50 << 20, CPU: 10.0, Cores: 2,
+			Uptime: "1d", Subscriptions: 20, SlowConsumers: 0,
+			JetStream: server.JetStreamVarz{Stats: &server.JetStreamStats{Memory: 2 << 20, Store: 10 << 20}},
+		},
+		{
+			ID: "n2", Name: "node-2", Version: "2.15.4", Mem: 70 << 20, CPU: 15.5, Cores: 4,
+			Uptime: "2d", Subscriptions: 35, SlowConsumers: 2,
+			JetStream: server.JetStreamVarz{Stats: &server.JetStreamStats{Memory: 3 << 20, Store: 20 << 20}},
+		},
+	}}
+	cm := New(standaloneSrv, nil, Options{ClusterVarz: cluster, Interval: 15 * time.Second})
+	cm.sampleCtx(t.Context())
+
+	allOv := cm.Overview("")
+	require.NotNil(t, allOv.Resources)
+	assert.Equal(t, int64(120<<20), allOv.Resources.Mem)
+	assert.InDelta(t, 25.5, allOv.Resources.CPU, 0.001)
+	assert.Equal(t, 6, allOv.Resources.Cores)
+	assert.Empty(t, allOv.Resources.Uptime)
+	assert.Equal(t, uint32(55), allOv.Resources.Subscriptions)
+	assert.Equal(t, int64(2), allOv.Resources.SlowConsumers)
+	assert.Equal(t, uint64(5<<20), allOv.Resources.JSMem)
+	assert.Equal(t, uint64(30<<20), allOv.Resources.JSStore)
+
+	n2Ov := cm.Overview("node-2")
+	require.NotNil(t, n2Ov.Resources)
+	assert.Equal(t, int64(70<<20), n2Ov.Resources.Mem)
+	assert.InDelta(t, 15.5, n2Ov.Resources.CPU, 0.001)
+	assert.Equal(t, 4, n2Ov.Resources.Cores)
+	assert.Equal(t, "2d", n2Ov.Resources.Uptime)
+	assert.Equal(t, uint32(35), n2Ov.Resources.Subscriptions)
+	assert.Equal(t, int64(2), n2Ov.Resources.SlowConsumers)
+	assert.Equal(t, uint64(3<<20), n2Ov.Resources.JSMem)
+	assert.Equal(t, uint64(20<<20), n2Ov.Resources.JSStore)
+}

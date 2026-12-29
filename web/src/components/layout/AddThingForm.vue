@@ -10,7 +10,7 @@
       :model="form"
       :rules="rules"
       ref="formRef"
-      @keyup.enter.native="handleConfirm"
+      @keyup.enter="handleConfirm"
     >
       <el-form-item :label="t('things.thingId')" prop="thingId" :label-width="formLabelWidth">
         <el-input
@@ -65,13 +65,12 @@ const { t } = useI18n();
 const formLabelWidth = "100px";
 const rules = {
   thingId: [
-    { required: true, message: "Please input Thing Id, which can contain number,letter, -, _ ", trigger: "change" },
-    // { min: 1, max: 30, message: "Length should be 1 to 30", trigger: "change", },
+    { required: true, message: t("things.thingIdRequired"), trigger: "change" },
     {
       validator: (_rule: any, value: any, callback: any) => {
         const reg = /^[A-Za-z0-9-_]+$/;
         if (value !== "" && value !== undefined && value !== null && !reg.test(value)) {
-          callback(new Error("只能包含字母、数字、减号和下划线"));
+          callback(new Error(t("things.thingIdPatternError")));
         } else {
           callback();
         }
@@ -82,14 +81,13 @@ const rules = {
   password: [
     {
       required: false,
-      message: "Please input password",
       trigger: "change",
     },
     {
       validator: (_rule: any, value: any, callback: any) => {
         const reg = /^[A-Za-z0-9_~!@#$%^&*()-+./]+$/;
         if (value !== "" && value !== undefined && value !== null && !reg.test(value)) {
-          callback(new Error("只能包含字母、数字、减号、点和下划线"));
+          callback(new Error(t("things.passwordPatternError")));
         } else {
           callback();
         }
@@ -139,7 +137,6 @@ const handleConfirm = async () => {
 <style scoped>
 .el-input {
   width: 100%;
-  max-width: 300px;
 }
 .dialog-footer button:first-child {
   margin-right: 10px;

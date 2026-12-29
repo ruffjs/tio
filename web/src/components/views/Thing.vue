@@ -31,6 +31,10 @@
           </div>
         </div>
         <div class="thing-summary-actions">
+          <el-tooltip v-if="shadow?.connected" :content="$t('things.viewInBroker')">
+            <el-button icon="Connection" plain circle :aria-label="$t('things.viewInBroker')"
+              @click="viewInBroker" />
+          </el-tooltip>
           <el-tooltip :content="$t('things.editThing')">
             <el-button icon="Edit" plain circle @click="editVisible = true" />
           </el-tooltip>
@@ -54,6 +58,8 @@
             </span>
           </div>
           <div class="thing-summary-actions">
+            <el-button v-if="shadow?.connected" icon="Connection" plain circle
+              :aria-label="$t('things.viewInBroker')" @click="viewInBroker" />
             <el-button icon="Edit" plain circle :aria-label="$t('things.editThing')" @click="editVisible = true" />
             <el-button v-if="shadow?.connected" type="danger" plain circle icon="RemoveFilled"
               :aria-label="$t('nav.kickOut')" @click="handleKickOutSelected" />
@@ -97,7 +103,7 @@
         <section class="thing-side-section">
           <h3 v-if="!isMobile">{{ $t('things.actions') }}</h3>
           <div class="thing-action-stack">
-            <el-button icon="TopRight" type="primary" plain @click="invokeVisible = true" block>
+            <el-button icon="TopRight" @click="invokeVisible = true" block>
               {{ $t('things.requestDirectMethod') }}
             </el-button>
             <MqttClients v-if="!isMobile" />
@@ -148,7 +154,7 @@
 
 <script setup>
 import { computed, defineAsyncComponent, nextTick, onMounted, reactive, ref } from "vue";
-import { ElMessage } from "element-plus";
+import { ElMessage, ElMessageBox } from "element-plus";
 import { useRouter } from "vue-router";
 import { useI18n } from "vue-i18n";
 import { getThing, kickOutClient, patchThing, setShadowTags } from "@/apis";
@@ -294,10 +300,27 @@ onSomethingStatusChange(async ({ thingId: eventThingId, type, about }) => {
   }
 });
 
+const viewInBroker = () => {
+  router.push({ name: "Broker", query: { clientId: thingId.value } });
+};
+
 const handleKickOutSelected = async () => {
   try {
-    const res = await kickOutClient(thingId.value);
-    console.log("handleKickOutSelected", res);
+    await ElMessageBox.confirm(
+      t("things.kickOutConfirm", { id: thingId.value }),
+      t("nav.kickOut"),
+      {
+        type: "warning",
+        confirmButtonText: t("common.confirm"),
+        cancelButtonText: t("common.cancel"),
+      }
+    );
+  } catch (_err) {
+    return;
+  }
+  try {
+    await kickOutClient(thingId.value);
+    ElMessage.success(t("common.success"));
     updateCurrentShadow();
   } catch (error) {
     console.error("error", error);
@@ -326,8 +349,8 @@ onMounted(() => {
     justify-content: space-between;
     align-items: flex-start;
     gap: 18px;
-    margin-bottom: 16px;
-    padding: 4px 2px 16px;
+    margin-bottom: 12px;
+    padding: 0 2px 12px;
     border-bottom: 1px solid var(--tio-line);
     background: transparent;
 

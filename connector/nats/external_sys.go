@@ -48,11 +48,13 @@ type sysVarzFullEnvelope struct {
 		Version        string  `json:"version"`
 		Connections    int     `json:"connections"`
 		Subscriptions  uint32  `json:"subscriptions"`
-		Mem            int64   `json:"mem"`
-		CPU            float64 `json:"cpu"`
-		Uptime         string  `json:"uptime"`
-		SlowConsumers  int64   `json:"slow_consumers"`
-		InClientMsgs   int64   `json:"in_client_msgs"`
+		Mem            int64                `json:"mem"`
+		CPU            float64              `json:"cpu"`
+		Cores          int                  `json:"cores"`
+		Uptime         string               `json:"uptime"`
+		SlowConsumers  int64                `json:"slow_consumers"`
+		JetStream      server.JetStreamVarz `json:"jetstream"`
+		InClientMsgs   int64                `json:"in_client_msgs"`
 		OutClientMsgs  int64   `json:"out_client_msgs"`
 		InClientBytes  int64   `json:"in_client_bytes"`
 		OutClientBytes int64   `json:"out_client_bytes"`
@@ -167,8 +169,10 @@ func sysPingVarz(ctx context.Context, sys *nats.Conn) ([]*server.Varz, error) {
 			Subscriptions:  env.Data.Subscriptions,
 			Mem:            env.Data.Mem,
 			CPU:            env.Data.CPU,
+			Cores:          env.Data.Cores,
 			Uptime:         env.Data.Uptime,
 			SlowConsumers:  env.Data.SlowConsumers,
+			JetStream:      env.Data.JetStream,
 			InClientMsgs:   env.Data.InClientMsgs,
 			OutClientMsgs:  env.Data.OutClientMsgs,
 			InClientBytes:  env.Data.InClientBytes,

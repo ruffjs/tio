@@ -21,10 +21,8 @@
           :active-text="$t('common.tree')"
           :inactive-text="$t('common.text')"
         />
-        <el-divider direction="vertical" />
         <el-button size="small" @click="handleCompareState">{{ $t('things.compareState') }}</el-button>
         <el-button size="small" @click="handleCheckDelta">{{ $t('things.checkDelta') }}</el-button>
-        <el-divider direction="vertical" />
         <el-button size="small" @click="emit('call', 'desire')">{{ $t('things.setDesired') }}</el-button>
         <el-button v-if="!isMobile" size="small" @click="handleSetReported">{{ $t('things.setReported') }}</el-button>
       </div>
@@ -67,6 +65,7 @@
 <script setup>
 import { computed, ref, shallowRef } from "vue";
 import { ElMessageBox } from "element-plus";
+import { useI18n } from "vue-i18n";
 import { diffState } from "@/utils/shadow";
 import { genClientToken } from "@/utils/generators";
 import ObjectViewer from "@/components/common/ObjectViewer.vue";
@@ -84,6 +83,7 @@ import { genConnectedCallbackToken } from "@/utils/generators";
 import useThingEvent from "@/reactives/useThingEvent";
 
 const emit = defineEmits(["call"]);
+const { t } = useI18n();
 const isMobile = useMediaQuery("(max-width: 900px)");
 const isPhone = useMediaQuery("(max-width: 640px)");
 const ccbt = shallowRef("");
@@ -124,8 +124,8 @@ const handleCheckDelta = () => {
   if (hasDelta) {
     viewObject(delta, "Delta", true);
   } else {
-    ElMessageBox.alert("These is no delta property", "No Delta", {
-      confirmButtonText: "OK",
+    ElMessageBox.alert(t("things.noDeltaMessage"), t("things.noDeltaTitle"), {
+      confirmButtonText: t("common.confirm"),
     });
   }
 };
@@ -250,7 +250,7 @@ onSomethingStatusChange(({ thingId, type, about }) => {
     justify-content: space-between;
     align-items: center;
     gap: 16px;
-    padding: 12px 16px;
+    padding: 10px 14px;
     border-bottom: 1px solid var(--tio-border);
 
     .shadow-state-card-head-left {
@@ -273,7 +273,7 @@ onSomethingStatusChange(({ thingId, type, about }) => {
       align-items: center;
       justify-content: flex-end;
       flex-wrap: wrap;
-      gap: 8px;
+      gap: 6px;
 
       .el-button + .el-button {
         margin-left: 0;

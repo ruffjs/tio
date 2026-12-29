@@ -5,18 +5,7 @@
       <span class="mobile-brand-title">{{ mobileTitle }}</span>
     </div>
     <div class="nav-buttons">
-      <button
-        type="button"
-        v-if="isList"
-        class="nav-button"
-        :title="compact ? $t('nav.addThing') : undefined"
-        :aria-label="compact ? $t('nav.addThing') : undefined"
-        @click="handleShowAddingForm"
-      >
-        <el-icon><CirclePlusFilled /></el-icon><span v-if="!compact">{{ $t('nav.addThing') }}</span>
-      </button>
       <template v-if="!compact">
-        <span v-if="isList" class="nav-divider" aria-hidden="true"></span>
         <div class="nav-utilities">
           <button
             type="button"
@@ -49,19 +38,16 @@
       </template>
     </div>
   </div>
-  <AddThingForm v-if="isAdding" @close="handleCloseDialogs" />
 </template>
 
 <script setup>
-import { computed, defineAsyncComponent, ref } from "vue";
+import { computed } from "vue";
 import { useStore } from "vuex";
 import { useRouter } from "vue-router";
 import { useI18n } from "vue-i18n";
 import LanguageSwitcher from "@/components/common/LanguageSwitcher.vue";
 import useThingsAndShadows from "@/reactives/useThingsAndShadows";
 import useTheme from "@/reactives/useTheme";
-
-const AddThingForm = defineAsyncComponent(() => import("./AddThingForm.vue"));
 
 defineProps({
   compact: Boolean,
@@ -72,7 +58,6 @@ const router = useRouter();
 const { t } = useI18n();
 const { route } = useThingsAndShadows();
 const { themeMode, themeLabel, nextThemeMode, toggleTheme } = useTheme();
-const isList = computed(() => route.name === "List");
 const publicPath = import.meta.env.BASE_URL.endsWith("/")
   ? import.meta.env.BASE_URL
   : `${import.meta.env.BASE_URL}/`;
@@ -86,16 +71,6 @@ const mobileTitle = computed(() => {
   return t("things.navTitle");
 });
 
-const isAdding = ref(false);
-
-const handleShowAddingForm = () => {
-  isAdding.value = true;
-};
-
-const handleCloseDialogs = () => {
-  isAdding.value = false;
-};
-
 const handleLogOut = () => {
   localStorage.setItem("$tiopg/user/auth", "");
   store.commit("user/setState", { auth: "" });
@@ -107,7 +82,7 @@ const handleLogOut = () => {
 .nav-container {
   display: flex;
   justify-content: space-between;
-  height: 58px;
+  height: 48px;
   color: var(--tio-text);
   user-select: none;
 
@@ -117,15 +92,9 @@ const handleLogOut = () => {
     flex-direction: row;
     justify-content: flex-end;
     align-items: center;
-    height: 58px;
-    padding: 10px 18px;
+    height: 48px;
+    padding: 0 16px;
     gap: 10px;
-
-    .nav-divider {
-      width: 1px;
-      height: 16px;
-      background: var(--tio-line);
-    }
 
     .nav-utilities {
       display: inline-flex;

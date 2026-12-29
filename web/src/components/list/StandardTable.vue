@@ -22,18 +22,10 @@
       </el-table-column>
       <el-table-column prop="connected" :label="$t('things.connected')" align="center" :width="isPhone ? 96 : 120">
         <template #default="scope">
-          <el-button
-            v-if="scope.row.connected"
-            type="success"
-            size="small"
-            icon="CircleCheckFilled"
-            plain
-            round
-            >True</el-button
-          >
-          <el-button v-else type="info" size="small" icon="Warning" plain round
-            >False</el-button
-          >
+          <span :class="['thing-card-status', scope.row.connected ? 'connected' : '']">
+            <i></i>
+            {{ scope.row.connected ? $t('things.connected') : $t('things.disconnected') }}
+          </span>
         </template>
       </el-table-column>
       <el-table-column
@@ -73,7 +65,7 @@
             {{ $t("things.viewShadow") }}
           </el-button>
           <DeleteButton
-            title="Are you sure to delete this Thing?"
+            :title="$t('things.deleteThingConfirm')"
             :disabled="scope.row.thingId === void 0"
             @confirm="deleteThing(scope.row)"
           />
@@ -114,7 +106,7 @@
             {{ $t("things.viewShadow") }}
           </el-button>
           <DeleteButton
-            title="Are you sure to delete this Thing?"
+            :title="$t('things.deleteThingConfirm')"
             :disabled="row.thingId === void 0"
             @confirm="deleteThing(row)"
           />

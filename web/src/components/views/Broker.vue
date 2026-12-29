@@ -3,10 +3,11 @@
     <header class="workspace-toolbar">
       <div class="toolbar-copy">
         <h1>{{ $t('broker.title') }}</h1>
-        <p>{{ subtitleText }}</p>
+        <span v-if="overview?.sampledAt" class="sampled-inline">
+          {{ fmt(overview?.sampledAt) }}
+        </span>
       </div>
       <div class="toolbar-actions">
-        <span class="refresh-label">{{ $t('broker.autoRefresh') }}</span>
         <el-select v-model="refreshSeconds" size="small" class="refresh-select">
           <el-option :value="0" :label="$t('broker.refreshOff')" />
           <el-option
@@ -16,9 +17,15 @@
             :label="$t('broker.seconds', { n })"
           />
         </el-select>
-        <el-button :loading="loadingOverview" icon="Refresh" @click="refreshAll()">
-          {{ $t('common.refresh') }}
-        </el-button>
+        <el-button
+          size="small"
+          :loading="loadingOverview"
+          icon="Refresh"
+          :title="$t('common.refresh')"
+          :aria-label="$t('common.refresh')"
+          class="refresh-btn"
+          @click="refreshAll()"
+        />
       </div>
     </header>
 
@@ -28,23 +35,30 @@
         <div class="card-value">
           {{ isCluster ? $t('broker.nodeCountValue', { n: overview?.cluster?.nodeCount || 0 }) : (overview?.node || '-') }}
         </div>
-        <div class="card-note">NATS {{ overview?.version || '-' }}</div>
-      </div>
-      <div class="overview-card">
-        <div class="card-label">{{ $t('broker.sampledAt') }}</div>
-        <div class="card-value">{{ fmt(overview?.sampledAt) }}</div>
-        <div class="card-note">{{ $t('broker.lastHour') }}</div>
+        <div class="card-note">
+          NATS {{ overview?.version || '-' }}
+          <template v-if="activeResources?.uptime"> · {{ activeResources.uptime }}</template>
+        </div>
       </div>
       <div class="overview-card">
         <div class="card-label">{{ $t('broker.onlineConnections') }}</div>
-        <template v-if="isCluster">
-          <div class="card-value">{{ num(overview?.cluster?.connections ?? overview?.connections) }}</div>
-          <div class="card-note">{{ $t('broker.onlineConnectionsNote') }}</div>
-        </template>
-        <template v-else>
-          <div class="card-value">{{ num(overview?.connections) }}</div>
-          <div class="card-note">{{ $t('broker.onlineConnectionsNote') }}</div>
-        </template>
+        <div class="card-value">{{ num(activeConnections) }}</div>
+        <div class="card-note">
+          <template v-if="activeResources?.subscriptions != null">
+            {{ $t('broker.subsCount', { n: num(activeResources.subscriptions) }) }}
+          </template>
+          <template v-else>{{ $t('broker.onlineConnectionsNote') }}</template>
+        </div>
+      </div>
+      <div class="overview-card">
+        <div class="card-label">{{ $t('broker.resources') }}</div>
+        <div class="card-value">{{ resourceValueText }}</div>
+        <div class="card-note">
+          <span>{{ resourceScopeNote }}</span>
+          <span v-if="activeResources?.slowConsumers > 0" class="card-note-warn">
+            · {{ $t('broker.slowConsumers') }} {{ num(activeResources.slowConsumers) }}
+          </span>
+        </div>
       </div>
       <div class="overview-card">
         <div class="card-label">{{ $t('broker.consumer') }}</div>
@@ -82,6 +96,7 @@
           <span class="node-pill-name">{{ item.node }}</span>
           <span class="node-pill-count">{{ num(item.connections) }}</span>
           <span v-if="item.mem > 0" class="node-pill-meta">{{ fmtBytes(item.mem) }}</span>
+          <span v-if="item.cpu > 0" class="node-pill-meta">{{ fmtCpu(item.cpu) }}</span>
           <span v-if="item.slowConsumers > 0" class="node-pill-warn">! {{ num(item.slowConsumers) }}</span>
         </button>
       </el-tooltip>
@@ -213,7 +228,7 @@
       </div>
 
       <p class="chart-note">
-        {{ chartScopeText }} · {{ $t('broker.gapNote') }}
+        {{ chartScopeText }}
       </p>
     </section>
 
@@ -409,6 +424,11 @@
           :title="$t('broker.loadFailed')"
         />
         <template v-else-if="drawer.detail">
+          <div v-if="drawer.detail.type === 'mqtt' && drawer.detail.clientId" class="drawer-quick-link">
+            <el-button type="primary" link icon="TopRight" @click="goToThing(drawer.detail.clientId)">
+              {{ $t('broker.viewThing') }}
+            </el-button>
+          </div>
           <el-descriptions :column="1" border size="small">
             <el-descriptions-item :label="$t('broker.type')">
               {{ drawer.detail.type || '-' }}
@@ -524,6 +544,7 @@
 
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { useRoute, useRouter } from "vue-router";
 import dayjs from "dayjs";
 import { useI18n } from "vue-i18n";
 import useMediaQuery from "@/reactives/useMediaQuery";
@@ -534,6 +555,8 @@ import {
 } from "@/apis";
 
 const { t } = useI18n();
+const route = useRoute();
+const router = useRouter();
 const isPhone = useMediaQuery("(max-width: 640px)");
 
 const overview = ref(null);
@@ -605,6 +628,7 @@ const fmtBytes = (v) => {
   if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${n} B`;
 };
+const fmtCpu = (v) => `${Number(v ?? 0).toFixed(1)}%`;
 const fmtAddr = (ip, port) => {
   if (!ip) return "-";
   return `${ip.includes(":") ? `[${ip}]` : ip}${port ? `:${port}` : ""}`;
@@ -633,9 +657,52 @@ const chartScopeText = computed(() => {
   return isClusterScope.value ? t("broker.chartScopeCluster") : t("broker.chartScope");
 });
 const clusterNodes = computed(() => overview.value?.cluster?.nodes || []);
-const subtitleText = computed(() =>
-  isCluster.value ? t("broker.subtitleCluster") : t("broker.subtitle")
-);
+const activeResources = computed(() => {
+  if (overview.value?.resources) return overview.value.resources;
+  const nodes = clusterNodes.value;
+  if (!nodes.length) return null;
+  const matched = filters.node
+    ? nodes.filter((n) => n.node === filters.node || n.serverId === filters.node)
+    : nodes;
+  if (!matched.length) return null;
+  return {
+    mem: matched.reduce((sum, n) => sum + Number(n.mem || 0), 0),
+    cpu: matched.reduce((sum, n) => sum + Number(n.cpu || 0), 0),
+    cores: matched.reduce((sum, n) => sum + Number(n.cores || 0), 0),
+    uptime: matched.length === 1 ? matched[0].uptime || "" : "",
+    subscriptions: matched.reduce((sum, n) => sum + Number(n.subscriptions || 0), 0),
+    slowConsumers: matched.reduce((sum, n) => sum + Number(n.slowConsumers || 0), 0),
+    jsMem: matched.reduce((sum, n) => sum + Number(n.jsMem || 0), 0),
+    jsStore: matched.reduce((sum, n) => sum + Number(n.jsStore || 0), 0),
+  };
+});
+const activeConnections = computed(() => {
+  if (filters.node) {
+    const found = clusterNodes.value.find((n) => n.node === filters.node || n.serverId === filters.node);
+    if (found) return found.connections;
+  }
+  return overview.value?.cluster?.connections ?? overview.value?.connections ?? 0;
+});
+const resourceValueText = computed(() => {
+  const r = activeResources.value;
+  if (!r) return "-";
+  return `${fmtBytes(r.mem)} · CPU ${fmtCpu(r.cpu)}`;
+});
+const resourceScopeNote = computed(() => {
+  const parts = [];
+  if (overview.value?.selectedNode) {
+    parts.push(t("broker.resourcesNodeNote", { node: overview.value.selectedNode }));
+  } else if (isCluster.value) {
+    parts.push(t("broker.resourcesClusterNote"));
+  } else {
+    parts.push(t("broker.resourcesStandaloneNote"));
+  }
+  const r = activeResources.value;
+  if (r?.cores > 0) parts.push(t("broker.cores", { n: r.cores }));
+  if (r?.jsMem > 0) parts.push(`${t("broker.jsMem")} ${fmtBytes(r.jsMem)}`);
+  if (r?.jsStore > 0) parts.push(`${t("broker.jsStorage")} ${fmtBytes(r.jsStore)}`);
+  return parts.join(" · ");
+});
 
 const consumerText = computed(() => {
   const c = overview.value?.consumer;
@@ -778,11 +845,19 @@ const searchByClient = () => {
 const nodeTooltip = (item) => {
   const parts = [];
   if (item.mem > 0) parts.push(`${t("broker.memory")} ${fmtBytes(item.mem)}`);
-  if (item.cpu > 0) parts.push(`CPU ${item.cpu.toFixed(1)}%`);
+  if (item.cpu > 0) parts.push(`CPU ${fmtCpu(item.cpu)}`);
+  if (item.cores > 0) parts.push(t("broker.cores", { n: item.cores }));
+  if (item.jsMem > 0) parts.push(`${t("broker.jsMem")} ${fmtBytes(item.jsMem)}`);
+  if (item.jsStore > 0) parts.push(`${t("broker.jsStorage")} ${fmtBytes(item.jsStore)}`);
   if (item.uptime) parts.push(`${t("broker.uptime")} ${item.uptime}`);
   if (item.subscriptions > 0) parts.push(`${t("broker.subscriptions")} ${num(item.subscriptions)}`);
   if (item.slowConsumers > 0) parts.push(`${t("broker.slowConsumers")} ${num(item.slowConsumers)}`);
   return parts.join(" · ") || item.node;
+};
+
+const goToThing = (thingId) => {
+  drawer.open = false;
+  router.push(`/things/${encodeURIComponent(thingId)}`);
 };
 
 const toggleNodeFilter = (nodeName) => {
@@ -834,7 +909,24 @@ const startAutoRefresh = () => {
 };
 
 watch(refreshSeconds, startAutoRefresh);
+watch(
+  () => route.query.clientId,
+  (val) => {
+    if (typeof val === "string" && val.trim()) {
+      filters.clientId = val.trim();
+      filters.node = "";
+      filters.type = "";
+      filters.page = 1;
+      loadConnections();
+    }
+  }
+);
 onMounted(() => {
+  if (typeof route.query.clientId === "string" && route.query.clientId.trim()) {
+    filters.clientId = route.query.clientId.trim();
+    filters.node = "";
+    filters.type = "";
+  }
   refreshAll();
   startAutoRefresh();
   tickTimer = setInterval(() => {
@@ -850,64 +942,89 @@ onBeforeUnmount(() => {
 
 <style scoped lang="scss">
 .broker-view {
-  padding: 20px 24px 32px;
+  padding: 2px 2px 14px;
   overflow: auto;
 }
 
 .workspace-toolbar {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 18px;
+  gap: 12px;
+  margin-bottom: 12px;
+
+  .toolbar-copy {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    min-width: 0;
+  }
 
   .toolbar-actions {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
+    flex: 0 0 auto;
+  }
+
+  .refresh-btn {
+    width: 30px;
+    padding: 0;
   }
 
   h1 {
-    margin: 0 0 4px;
-    font-size: 22px;
+    margin: 0;
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
   }
 
-  p {
-    margin: 0;
-    color: var(--el-text-color-secondary);
+  .sampled-inline {
+    color: var(--tio-muted);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
 }
 
 .overview-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
   gap: 12px;
-  margin-bottom: 18px;
+  margin-bottom: 12px;
 }
 
 .overview-card {
-  background: var(--el-bg-color);
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 8px;
-  padding: 14px 16px;
+  background: var(--tio-surface);
+  border: 1px solid var(--tio-border);
+  border-radius: var(--tio-radius);
+  padding: 12px 14px;
 }
 
 .card-label {
-  color: var(--el-text-color-secondary);
+  color: var(--tio-muted);
   font-size: 12px;
   margin-bottom: 6px;
 }
 
 .card-value {
-  font-size: 18px;
-  font-weight: 600;
+  color: var(--tio-text-strong);
+  font-size: 17px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
   word-break: break-all;
 }
 
 .card-note {
-  color: var(--el-text-color-secondary);
+  color: var(--tio-muted);
   font-size: 12px;
   margin-top: 4px;
+  line-height: 1.4;
+}
+
+.card-note-warn {
+  color: var(--tio-warning);
+  font-weight: 600;
 }
 
 .node-strip {
@@ -922,10 +1039,10 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
   padding: 6px 12px;
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 6px;
-  background: var(--el-bg-color);
-  color: var(--el-text-color-regular);
+  border: 1px solid var(--tio-border);
+  border-radius: var(--tio-radius);
+  background: var(--tio-surface);
+  color: var(--tio-text);
   font: inherit;
   font-size: 13px;
   line-height: 1.2;
@@ -981,7 +1098,11 @@ onBeforeUnmount(() => {
   }
 
   .workspace-toolbar {
-    flex-direction: column;
+    margin-bottom: 10px;
+
+    h1 {
+      display: none;
+    }
   }
 
   .toolbar-actions {
@@ -1026,10 +1147,6 @@ onBeforeUnmount(() => {
 
   .toolbar-actions {
     gap: 6px;
-  }
-
-  .refresh-label {
-    display: none;
   }
 
   .overview-grid {
@@ -1123,9 +1240,9 @@ onBeforeUnmount(() => {
     gap: 6px;
     width: 100%;
     padding: 12px;
-    border: 1px solid var(--el-border-color-lighter);
-    border-radius: 8px;
-    background: var(--el-bg-color);
+    border: 1px solid var(--tio-border);
+    border-radius: var(--tio-radius);
+    background: var(--tio-surface);
     color: inherit;
     font: inherit;
     text-align: left;
@@ -1173,9 +1290,9 @@ onBeforeUnmount(() => {
 }
 
 .chart-card {
-  background: var(--el-bg-color);
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 8px;
+  background: var(--tio-surface);
+  border: 1px solid var(--tio-border);
+  border-radius: var(--tio-radius);
   padding: 12px 16px 8px;
 }
 
@@ -1318,11 +1435,6 @@ onBeforeUnmount(() => {
   fill: var(--el-color-success);
 }
 
-.refresh-label {
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
-}
-
 .refresh-select {
   width: 100px;
 }
@@ -1335,10 +1447,10 @@ onBeforeUnmount(() => {
 }
 
 .table-shell {
-  background: var(--el-bg-color);
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 8px;
-  padding: 16px;
+  background: var(--tio-surface);
+  border: 1px solid var(--tio-border);
+  border-radius: var(--tio-radius);
+  padding: 14px;
 }
 
 .table-toolbar {
@@ -1350,7 +1462,7 @@ onBeforeUnmount(() => {
 
   h2 {
     margin: 0;
-    font-size: 16px;
+    font-size: 15px;
   }
 }
 
@@ -1380,6 +1492,10 @@ onBeforeUnmount(() => {
   display: flex;
   justify-content: flex-end;
   margin-top: 12px;
+}
+
+.drawer-quick-link {
+  margin-bottom: 10px;
 }
 
 .drawer-body h4 {

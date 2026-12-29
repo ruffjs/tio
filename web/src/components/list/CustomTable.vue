@@ -97,7 +97,7 @@
             {{ $t('things.viewShadow') }}
           </el-button>
           <DeleteButton
-            title="Are you sure to delete this Thing?"
+            :title="$t('things.deleteThingConfirm')"
             v-if="withId"
             @confirm="deleteThing(scope.row)"
           />

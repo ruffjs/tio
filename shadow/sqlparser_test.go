@@ -38,6 +38,12 @@ func TestParseQuery(t *testing.T) {
 			orderBy: "shadow.updated_at asc",
 		},
 		{
+			sql:     "select * from shadow where thingId like '%abc%' order by updatedAt desc",
+			sel:     "*",
+			where:   "shadow.thing_id like '%abc%'",
+			orderBy: "shadow.updated_at desc",
+		},
+		{
 			sql:     "select * from shadow where `state.reported.c` in ('xxx','yyy')",
 			sel:     "*",
 			where:   "json_extract(reported, '$.c') in ('xxx', 'yyy')",

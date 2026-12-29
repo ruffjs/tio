@@ -24,16 +24,9 @@
               </template>
             </el-popover>
           </div>
-          <p>Sources, process steps, and sinks are managed as one integration flow.</p>
         </div>
 
         <div class="toolbar-actions">
-          <div class="summary-pills" aria-label="Rule resources summary">
-            <span>{{ $t('rules.title') }} <b>{{ data.config.rules.length }}</b></span>
-            <span>{{ $t('rules.connector') }} <b>{{ data.config.connectors.length }}</b></span>
-            <span>{{ $t('rules.source') }} <b>{{ data.config.sources.length }}</b></span>
-            <span>{{ $t('rules.sink') }} <b>{{ data.config.sinks.length }}</b></span>
-          </div>
           <el-button v-if="activeResourceTab === 'rule'" type="primary" icon="Plus" @click="showAddRule">
             {{ $t('rules.addRule') }}
           </el-button>
@@ -185,7 +178,6 @@
           <template #label>
             <span class="tab-label">{{ $t('rules.connector') }} <b>{{ data.config.connectors.length }}</b></span>
           </template>
-          <div class="resource-note">Connection profiles shared by sources and sinks.</div>
           <div class="table-shell">
             <el-table v-if="!isPhone" :data="data.config.connectors" class="clean-table" row-class-name="action-row">
               <el-table-column prop="name" :label="$t('rules.name')" min-width="150">
@@ -273,7 +265,6 @@
           <template #label>
             <span class="tab-label">{{ $t('rules.source') }} <b>{{ data.config.sources.length }}</b></span>
           </template>
-          <div class="resource-note">Inputs that receive data before rule processing.</div>
           <div class="table-shell">
             <el-table v-if="!isPhone" :data="data.config.sources" class="clean-table" row-class-name="action-row">
               <el-table-column prop="name" :label="$t('rules.name')" min-width="150">
@@ -363,7 +354,6 @@
           <template #label>
             <span class="tab-label">{{ $t('rules.sink') }} <b>{{ data.config.sinks.length }}</b></span>
           </template>
-          <div class="resource-note">Outputs that receive transformed rule results.</div>
           <div class="table-shell">
             <el-table v-if="!isPhone" :data="data.config.sinks" class="clean-table" row-class-name="action-row">
               <el-table-column prop="name" :label="$t('rules.name')" min-width="150">
@@ -473,8 +463,10 @@ import { getDependent } from '@/components/rule/rule'
 import * as ruleSchema from '@/components/rule/rule-schema'
 import { deepCopy } from '@/utils/common'
 import { ElNotification } from 'element-plus';
+import { useI18n } from 'vue-i18n';
 import useMediaQuery from '@/reactives/useMediaQuery';
 
+const { t } = useI18n();
 const isPhone = useMediaQuery('(max-width: 640px)');
 
 const EditRule = defineAsyncComponent(() => import('@/components/rule/EditRule.vue'));
@@ -631,9 +623,9 @@ const handleRuleCommand = async (command, rule) => {
   }
   if (command == 'delete') {
     try {
-      await ElMessageBox.confirm(rule.name, 'Confirm delete?', {
-        confirmButtonText: 'OK',
-        cancelButtonText: 'Cancel',
+      await ElMessageBox.confirm(rule.name, t('common.confirmDelete'), {
+        confirmButtonText: t('common.confirm'),
+        cancelButtonText: t('common.cancel'),
         type: 'warning',
       })
       await delRule(rule)
@@ -726,9 +718,9 @@ const handleResourceCommand = async (type, command, row) => {
 
   if (command == 'delete') {
     try {
-      await ElMessageBox.confirm(row.name, 'Confirm delete?', {
-        confirmButtonText: 'OK',
-        cancelButtonText: 'Cancel',
+      await ElMessageBox.confirm(row.name, t('common.confirmDelete'), {
+        confirmButtonText: t('common.confirm'),
+        cancelButtonText: t('common.cancel'),
         type: 'warning',
       })
       if (type == 'connector') await delConn(row)
@@ -746,7 +738,7 @@ const showAddConnector = () => {
   const d = drawerEdit
   d.type = 'connector'
   d.new = true
-  d.title = "Add Connector"
+  d.title = t('rules.addConnector')
   d.schema = deepCopy(ruleSchema.connector)
   d.data = deepCopy(ruleSchema.defaultConnector)
   d.optionsSchema = deepCopy(ruleSchema.connectorOptions)
@@ -756,7 +748,7 @@ const editConn = row => {
   const d = drawerEdit
   d.type = 'connector'
   d.new = false
-  d.title = "Edit Connector"
+  d.title = t('rules.editConnector')
   d.schema = deepCopy(ruleSchema.connector)
   d.data = deepCopy(row)
   d.optionsSchema = deepCopy(ruleSchema.connectorOptions)
@@ -787,7 +779,7 @@ const showAddSrc = () => {
   const d = drawerEdit
   d.type = 'source'
   d.new = true
-  d.title = "Add Source"
+  d.title = t('rules.addSource')
   d.schema = deepCopy(ruleSchema.source)
   d.data = deepCopy(ruleSchema.defaultSrc)
   d.optionsSchema = deepCopy(ruleSchema.sourceOptions)
@@ -797,7 +789,7 @@ const editSrc = row => {
   const d = drawerEdit
   d.type = 'source'
   d.new = false
-  d.title = "Edit Source"
+  d.title = t('rules.editSource')
   d.schema = deepCopy(ruleSchema.source)
   d.data = deepCopy(row)
   d.optionsSchema = deepCopy(ruleSchema.sourceOptions)
@@ -821,7 +813,7 @@ const showAddSink = () => {
   const d = drawerEdit
   d.type = 'sink'
   d.new = true
-  d.title = "Add Sink"
+  d.title = t('rules.addSink')
   d.schema = deepCopy(ruleSchema.sink)
   d.data = deepCopy(ruleSchema.defaultSink)
   d.optionsSchema = deepCopy(ruleSchema.sinkOptions)
@@ -831,7 +823,7 @@ const editSink = row => {
   const d = drawerEdit
   d.type = 'sink'
   d.new = false
-  d.title = "Edit Sink"
+  d.title = t('rules.editSink')
   d.schema = deepCopy(ruleSchema.sink)
   d.data = deepCopy(row)
   d.optionsSchema = deepCopy(ruleSchema.sinkOptions)
@@ -869,36 +861,28 @@ const delSink = async row => {
 
 .workspace-toolbar {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 18px;
+  gap: 12px;
   min-width: 0;
-  margin-bottom: 14px;
-  padding-bottom: 14px;
-  border-bottom: 1px solid var(--tio-line);
+  margin-bottom: 10px;
 }
 
 .toolbar-copy {
   min-width: 0;
-
-  p {
-    margin: 6px 0 0;
-    color: var(--tio-muted);
-    line-height: 1.6;
-  }
 }
 
 .title-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
 
   h1 {
     margin: 0;
     color: var(--tio-text-strong);
-    font-size: 24px;
-    font-weight: 760;
-    letter-spacing: -0.02em;
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
   }
 }
 
@@ -919,29 +903,6 @@ const delSink = async row => {
   align-items: center;
   justify-content: flex-end;
   gap: 10px;
-}
-
-.summary-pills {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 6px;
-
-  span {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 5px 9px;
-    border-radius: 999px;
-    background: var(--tio-surface-soft);
-    color: var(--tio-muted);
-    font-size: 12px;
-  }
-
-  b {
-    color: var(--tio-text-strong);
-    font-weight: 760;
-  }
 }
 
 .workspace-tabs {
@@ -977,12 +938,6 @@ const delSink = async row => {
     font-weight: 700;
     text-align: center;
   }
-}
-
-.resource-note {
-  margin: 0 0 10px;
-  color: var(--tio-muted);
-  font-size: 13px;
 }
 
 .table-shell {
@@ -1078,12 +1033,13 @@ const delSink = async row => {
 
 @media (max-width: 900px) {
   .workspace-toolbar {
-    flex-direction: column;
+    .title-row h1 {
+      display: none;
+    }
   }
 
-  .toolbar-actions,
-  .summary-pills {
-    justify-content: flex-start;
+  .toolbar-actions {
+    justify-content: flex-end;
   }
 
   .row-more-button.el-button {
@@ -1093,13 +1049,8 @@ const delSink = async row => {
 
 @media (max-width: 640px) {
   .workspace-toolbar {
-    .toolbar-copy p,
-    .summary-pills {
-      display: none;
-    }
-
     .toolbar-actions {
-      width: 100%;
+      flex: 1;
 
       .el-button {
         width: 100%;

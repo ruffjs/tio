@@ -356,6 +356,11 @@ func (m *Monitor) sampleCluster(parent context.Context, local *server.Varz) (*Cl
 				OutBytes: v.OutClientBytes,
 			}
 		}
+		var jsMem, jsStore uint64
+		if v.JetStream.Stats != nil {
+			jsMem = v.JetStream.Stats.Memory
+			jsStore = v.JetStream.Stats.Store
+		}
 		nodes = append(nodes, NodeSummary{
 			Node:          v.Name,
 			ServerID:      v.ID,
@@ -364,8 +369,11 @@ func (m *Monitor) sampleCluster(parent context.Context, local *server.Varz) (*Cl
 			Subscriptions: v.Subscriptions,
 			Mem:           v.Mem,
 			CPU:           v.CPU,
+			Cores:         v.Cores,
 			Uptime:        v.Uptime,
 			SlowConsumers: v.SlowConsumers,
+			JSMem:         jsMem,
+			JSStore:       jsStore,
 			InMsgs:        v.InClientMsgs,
 			OutMsgs:       v.OutClientMsgs,
 			Local:         isLocal,
@@ -406,11 +414,25 @@ type NodeSummary struct {
 	Subscriptions uint32  `json:"subscriptions,omitzero"`
 	Mem           int64   `json:"mem,omitzero"`
 	CPU           float64 `json:"cpu,omitzero"`
+	Cores         int     `json:"cores,omitzero"`
 	Uptime        string  `json:"uptime,omitempty"`
 	SlowConsumers int64   `json:"slowConsumers,omitzero"`
+	JSMem         uint64  `json:"jsMem,omitzero"`
+	JSStore       uint64  `json:"jsStore,omitzero"`
 	InMsgs        int64   `json:"inMsgs,omitzero"`
 	OutMsgs       int64   `json:"outMsgs,omitzero"`
 	Local         bool    `json:"local,omitzero"`
+}
+
+type ResourceSummary struct {
+	Mem           int64   `json:"mem,omitzero"`
+	CPU           float64 `json:"cpu,omitzero"`
+	Cores         int     `json:"cores,omitzero"`
+	Uptime        string  `json:"uptime,omitempty"`
+	Subscriptions uint32  `json:"subscriptions,omitzero"`
+	SlowConsumers int64   `json:"slowConsumers,omitzero"`
+	JSMem         uint64  `json:"jsMem,omitzero"`
+	JSStore       uint64  `json:"jsStore,omitzero"`
 }
 
 type ClusterSummary struct {
@@ -420,16 +442,47 @@ type ClusterSummary struct {
 }
 
 type Overview struct {
-	Mode         Mode            `json:"mode"`
-	Scope        string          `json:"scope"`
-	SelectedNode string          `json:"selectedNode,omitempty"`
-	Node         string          `json:"node"`
-	Version      string          `json:"version"`
-	SampledAt    time.Time       `json:"sampledAt"`
-	Connections  int             `json:"connections"`
-	Cluster      *ClusterSummary `json:"cluster,omitzero"`
-	Consumer     ConsumerUsage   `json:"consumer"`
-	Series       []SeriesPoint   `json:"series"`
+	Mode         Mode             `json:"mode"`
+	Scope        string           `json:"scope"`
+	SelectedNode string           `json:"selectedNode,omitempty"`
+	Node         string           `json:"node"`
+	Version      string           `json:"version"`
+	SampledAt    time.Time        `json:"sampledAt"`
+	Connections  int              `json:"connections"`
+	Resources    *ResourceSummary `json:"resources,omitzero"`
+	Cluster      *ClusterSummary  `json:"cluster,omitzero"`
+	Consumer     ConsumerUsage    `json:"consumer"`
+	Series       []SeriesPoint    `json:"series"`
+}
+
+func summarizeResources(cluster *ClusterSummary, nodeFilter string) *ResourceSummary {
+	if cluster == nil || len(cluster.Nodes) == 0 {
+		return nil
+	}
+	res := &ResourceSummary{}
+	matched := 0
+	var lastUptime string
+	for _, n := range cluster.Nodes {
+		if nodeFilter != "" && n.Node != nodeFilter && n.ServerID != nodeFilter {
+			continue
+		}
+		matched++
+		res.Mem += n.Mem
+		res.CPU += n.CPU
+		res.Cores += n.Cores
+		res.Subscriptions += n.Subscriptions
+		res.SlowConsumers += n.SlowConsumers
+		res.JSMem += n.JSMem
+		res.JSStore += n.JSStore
+		lastUptime = n.Uptime
+	}
+	if matched == 0 {
+		return nil
+	}
+	if matched == 1 {
+		res.Uptime = lastUptime
+	}
+	return res
 }
 
 func (m *Monitor) Overview(nodeFilter string) Overview {
@@ -463,6 +516,7 @@ func (m *Monitor) Overview(nodeFilter string) Overview {
 		SelectedNode: nodeFilter,
 		Node:         node,
 		Version:      version,
+		Resources:    summarizeResources(cluster, nodeFilter),
 		Cluster:      cluster,
 		Consumer:     m.consumerUsage(),
 		Series:       buildSeries(samples, m.opt.Interval, nodeFilter),

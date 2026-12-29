@@ -23,21 +23,32 @@
           status-icon
           label-position="top"
           class="login-form"
-          @keyup.enter.native="submitForm"
+          @keyup.enter="submitForm"
         >
-        <el-form-item :label="$t('login.host')" prop="host">
-          <el-input v-model.number="form.host" autocomplete="off" />
-        </el-form-item>
         <el-form-item :label="$t('login.username')" prop="user">
-          <el-input v-model.number="form.user" autocomplete="off" />
+          <el-input v-model.trim="form.user" autocomplete="username" />
         </el-form-item>
         <el-form-item :label="$t('login.password')" prop="pass">
           <el-input
             v-model="form.pass"
             type="password"
             show-password
-            autocomplete="off"
+            autocomplete="current-password"
           />
+        </el-form-item>
+        <button
+          type="button"
+          class="login-advanced-toggle"
+          @click="showAdvanced = !showAdvanced"
+        >
+          <span>{{ $t('login.advanced') }}</span>
+          <el-icon>
+            <ArrowDown v-if="showAdvanced" />
+            <ArrowRight v-else />
+          </el-icon>
+        </button>
+        <el-form-item v-if="showAdvanced" :label="$t('login.host')" prop="host">
+          <el-input v-model.trim="form.host" autocomplete="off" />
         </el-form-item>
         <el-form-item>
           <el-button type="primary" @click="submitForm">{{ $t('login.login') }}</el-button>
@@ -95,8 +106,10 @@ const store = useStore();
 const router = useRouter();
 const { updateThings } = useThingsAndShadows();
 const formRef = ref();
+const savedHost = localStorage.getItem("$tiopg/client/url") || "/";
+const showAdvanced = ref(savedHost !== "/");
 const form = reactive({
-  host: localStorage.getItem("$tiopg/client/url") || "/",
+  host: savedHost,
   user: "admin",
   pass: "",
 });
@@ -121,8 +134,8 @@ const submitForm = async () => {
         router.push("/");
       } else {
         ElNotification({
-          title: "Login Failed",
-          description: "Unkown error while login, please check your tio server.",
+          title: t("login.loginFailed"),
+          message: t("login.loginFailedDesc"),
           type: "error",
         });
       }
@@ -225,6 +238,24 @@ const submitForm = async () => {
 
     :deep(.el-input__wrapper) {
       min-height: 38px;
+    }
+
+    .login-advanced-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      margin: -4px 0 12px;
+      padding: 2px 0;
+      border: 0;
+      background: transparent;
+      color: var(--tio-muted);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+
+      &:hover {
+        color: var(--tio-text-strong);
+      }
     }
   }
 
