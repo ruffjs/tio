@@ -24,6 +24,36 @@ func (s *stubLegacyHandler) InvokeMethod(context.Context, shadow.MethodReqMsg) (
 	return s.resp, s.err
 }
 
+func TestMethodRouterContextErrors(t *testing.T) {
+	conn := connmock.NewMockConnector()
+	c, err := codec.New("json")
+	require.NoError(t, err)
+	profiles := staticProfiles{
+		"legacy": {MessageProtocol: "legacy", PayloadEncoding: "json"},
+		"simple": {MessageProtocol: "simple", PayloadEncoding: "json"},
+	}
+	simple, err := NewSimpleHandler(conn, c, nil, profiles)
+	require.NoError(t, err)
+	defer simple.Stop()
+	router := MethodRouter{Profiles: profiles, Simple: simple, Legacy: shadow.NewMethodHandler(conn, c, profiles)}
+
+	for id := range profiles {
+		t.Run(id, func(t *testing.T) {
+			conn.SetConnected(id, true)
+			req := shadow.MethodReqMsg{ThingId: id, Method: "echo", RespTimeout: 1}
+			canceled, cancel := context.WithCancel(t.Context())
+			cancel()
+			_, err := router.InvokeMethod(canceled, req)
+			require.ErrorIs(t, err, context.Canceled)
+
+			expired, stop := context.WithTimeout(t.Context(), 0)
+			defer stop()
+			_, err = router.InvokeMethod(expired, req)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+		})
+	}
+}
+
 func TestMethodRouterDispatch(t *testing.T) {
 	ctx := t.Context()
 	mockConn := connmock.NewMockConnector()

@@ -175,7 +175,7 @@ func (c *Connector) initPresence() error {
 					return
 				case job := <-ch:
 					if job.clearOnly {
-						if err := publishWith(pub, connector.TopicPresence(job.thingId), 1, true, nil); err != nil {
+						if err := pub.Publish(connector.TopicPresence(job.thingId), 1, true, nil); err != nil {
 							if ctx.Err() == nil {
 								slog.Error("clear retained presence via MQTT", "thingId", job.thingId, "error", err)
 							}
@@ -185,13 +185,13 @@ func (c *Connector) initPresence() error {
 						}
 						continue
 					}
-					if err := publishWith(pub, connector.TopicPresenceEvent(job.thingId), 1, false, job.payload); err != nil {
+					if err := pub.Publish(connector.TopicPresenceEvent(job.thingId), 1, false, job.payload); err != nil {
 						if ctx.Err() == nil {
 							slog.Error("publish presence event via MQTT", "thingId", job.thingId, "error", err)
 						}
 					}
 					if job.retained {
-						if err := publishWith(pub, connector.TopicPresence(job.thingId), 1, true, job.payload); err != nil {
+						if err := pub.Publish(connector.TopicPresence(job.thingId), 1, true, job.payload); err != nil {
 							if ctx.Err() == nil {
 								slog.Error("publish retained presence via MQTT", "thingId", job.thingId, "error", err)
 							}

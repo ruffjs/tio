@@ -32,7 +32,7 @@ func (r *runnerImpl) doInvokeDirectMethod(t Task, req InvokeDirectMethodReq) Tas
 			"message": resp.Message,
 			"data":    resp.Data,
 		}
-		if resp.Code != 200 && resp.Code != 0 {
+		if !resp.Successful() {
 			tcMsg.Status = TaskFailed
 		} else {
 			tcMsg.Status = TaskSucceeded

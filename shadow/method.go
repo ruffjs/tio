@@ -41,6 +41,11 @@ type MethodResp struct {
 	Message     string `json:"message"`
 }
 
+// Successful accepts zero for compatibility with existing devices.
+func (r MethodResp) Successful() bool {
+	return r.Code == 200 || r.Code == 0
+}
+
 type MethodRespMsg struct {
 	ThingId string `json:"thingId"`
 	Resp    MethodResp
@@ -163,7 +168,7 @@ func (h *mqttMethod) doInvokeMethod(ctx context.Context,
 		return MethodResp{},
 			errors.Wrapf(model.ErrDirectMethodTimeout, "wait %d seconds for response", msg.RespTimeout)
 	case <-ctx.Done():
-		return MethodResp{}, errors.Errorf("interrupted by context done")
+		return MethodResp{}, ctx.Err()
 	case res, ok := <-outCh:
 		if !ok {
 			return MethodResp{}, errors.Errorf("out channel closed")

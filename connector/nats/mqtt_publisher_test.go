@@ -11,7 +11,36 @@ import (
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/stretchr/testify/require"
+	"ruff.io/tio/connector"
 )
+
+type publishClient struct {
+	mqtt.Client
+	token mqtt.Token
+}
+
+func (c publishClient) IsConnected() bool                          { return true }
+func (c publishClient) Publish(string, byte, bool, any) mqtt.Token { return c.token }
+
+type publishToken struct {
+	mqtt.Token
+	done bool
+	err  error
+}
+
+func (t publishToken) WaitTimeout(time.Duration) bool { return t.done }
+func (t publishToken) Error() error                   { return t.err }
+
+func TestMQTTPublisher_PublishErrors(t *testing.T) {
+	pub := &mqttPublisher{client: publishClient{token: publishToken{}}}
+	err := pub.Publish("devices/test/values", 1, false, nil)
+	require.ErrorIs(t, err, connector.ErrPublishTimeout)
+
+	pub.client = publishClient{token: publishToken{done: true, err: net.ErrClosed}}
+	err = pub.Publish("devices/test/values", 1, false, nil)
+	require.ErrorIs(t, err, net.ErrClosed)
+	require.NotErrorIs(t, err, connector.ErrPublishTimeout)
+}
 
 type mqttTestAuth struct {
 	mu     sync.Mutex

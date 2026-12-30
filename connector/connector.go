@@ -8,6 +8,7 @@ import (
 )
 
 var ErrConnectionNotFound = errors.New("no connection found")
+var ErrPublishTimeout = errors.New("mqtt publish timeout")
 
 const (
 	TopicEventPresenceTmpl = "$iothub/events/things/{thingId}/presence"

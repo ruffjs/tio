@@ -109,6 +109,16 @@ func (loggedMethod) InvokeMethod(_ context.Context, req shadow.MethodReqMsg) (sh
 	switch req.Method {
 	case "slow":
 		time.Sleep(2100 * time.Millisecond)
+	case "zero":
+		return shadow.MethodResp{Code: 0}, nil
+	case "created":
+		return shadow.MethodResp{Code: 201}, nil
+	case "expired":
+		return shadow.MethodResp{Code: 410}, nil
+	case "canceled":
+		return shadow.MethodResp{}, context.Canceled
+	case "deadline":
+		return shadow.MethodResp{}, fmt.Errorf("waiting: %w", context.DeadlineExceeded)
 	case "fail":
 		return shadow.MethodResp{}, fmt.Errorf("publish failed")
 	}
@@ -131,6 +141,11 @@ func TestDirectMethodLogsOnce(t *testing.T) {
 	}{
 		{"fast", "DEBUG", 200},
 		{"slow", "WARN", 200},
+		{"zero", "DEBUG", 200},
+		{"created", "WARN", 200},
+		{"expired", "WARN", 200},
+		{"canceled", "WARN", 500},
+		{"deadline", "WARN", 500},
 		{"fail", "ERROR", 500},
 	} {
 		synctest.Test(t, func(t *testing.T) {
@@ -145,6 +160,10 @@ func TestDirectMethodLogsOnce(t *testing.T) {
 			require.Contains(t, logs.String(), "client_token=tk-sys-")
 			require.Contains(t, logs.String(), "exists_ms=")
 			require.NotContains(t, logs.String(), "private-")
+			if tc.method == "expired" {
+				require.Contains(t, logs.String(), "code=410")
+				require.Contains(t, resp.Body.String(), `"code":410`)
+			}
 			if tc.method == "slow" {
 				require.Contains(t, logs.String(), "total_ms=2100")
 			}

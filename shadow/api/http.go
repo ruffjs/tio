@@ -268,11 +268,18 @@ func InvokeMethodHandler(
 				slog.String("client_token", reqMsg.Req.ClientToken), slog.Int64("total_ms", elapsed.Milliseconds()), result)
 			slog.LogAttrs(reqCtx, level, "Direct method request", attrs...)
 		}
+		logError := func(err error) {
+			level := slog.LevelError
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				level = slog.LevelWarn
+			}
+			logRequest(level, slog.Any("error", err))
+		}
 
 		exist, err := thingSvc.Exist(ctx, thingId)
 		timing.Record("exists_ms", start)
 		if err != nil {
-			logRequest(slog.LevelError, slog.Any("error", err))
+			logError(err)
 			rest.SendResp(w, 500, rest.Resp[any]{Code: 500, Message: err.Error(), Data: nil})
 			return
 		}
@@ -288,12 +295,16 @@ func InvokeMethodHandler(
 
 		resp, err := method.InvokeMethod(reqCtx, reqMsg)
 		if err != nil {
-			logRequest(slog.LevelError, slog.Any("error", err))
+			logError(err)
 			if !checkHttpErrAndSend(err, w) {
 				rest.SendResp(w, 500, rest.Resp[any]{Code: 500, Message: err.Error(), Data: nil})
 			}
 		} else {
-			logRequest(slog.LevelDebug, slog.Int("code", resp.Code))
+			level := slog.LevelDebug
+			if !resp.Successful() {
+				level = slog.LevelWarn
+			}
+			logRequest(level, slog.Int("code", resp.Code))
 			res := MethodInvokeResp{
 				Code:    resp.Code,
 				Message: resp.Message,

@@ -119,7 +119,7 @@ func (p *mqttPublisher) publish(topic string, qos byte, retained bool, payload [
 	}
 
 	if !token.WaitTimeout(mqttPublishTimeout) {
-		return fmt.Errorf("mqtt publish timeout on topic %q", topic)
+		return fmt.Errorf("%w on topic %q", connector.ErrPublishTimeout, topic)
 	}
 	if token.Error() != nil {
 		return fmt.Errorf("mqtt publish: %w", token.Error())

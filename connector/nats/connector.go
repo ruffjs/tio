@@ -743,7 +743,7 @@ func (c *Connector) Publish(topic string, payload []byte) error {
 }
 
 func (c *Connector) PublishReliable(topic string, payload []byte) error {
-	return c.publishMqtt(topic, 1, false, payload)
+	return c.PublishReliableTimed(topic, payload, nil)
 }
 
 func (c *Connector) PublishReliableTimed(topic string, payload []byte, timing *connector.MethodTiming) error {
@@ -751,22 +751,14 @@ func (c *Connector) PublishReliableTimed(topic string, payload []byte, timing *c
 }
 
 func (c *Connector) PublishRetained(topic string, payload []byte) error {
-	return c.publishMqtt(topic, 1, true, payload)
-}
-
-func (c *Connector) publishMqtt(topic string, qos byte, retained bool, payload []byte) error {
-	return publishWith(c.mqttPubPtr.Load(), topic, qos, retained, payload)
+	return c.mqttPubPtr.Load().Publish(topic, 1, true, payload)
 }
 
 // publishMqttLocked is for callers that already hold mu or presenceMu. It does
 // not take mu, so presence code holding presenceMu cannot deadlock against a
 // caller holding mu and waiting for presenceMu (Shutdown, tests).
 func (c *Connector) publishMqttLocked(topic string, qos byte, retained bool, payload []byte) error {
-	return publishWith(c.mqttPub, topic, qos, retained, payload)
-}
-
-func publishWith(pub *mqttPublisher, topic string, qos byte, retained bool, payload []byte) error {
-	return pub.Publish(topic, qos, retained, payload)
+	return c.mqttPub.Publish(topic, qos, retained, payload)
 }
 
 func (c *Connector) isExternal() bool {
