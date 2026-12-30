@@ -200,6 +200,7 @@ func buildServerOptions(cfg config.NatsServerConfig, authn server.Authentication
 			Port:                  cfg.MqttPort,
 			StreamReplicas:        cfg.MqttStreamReplicas,
 			ConsumerMemoryStorage: cfg.MqttConsumerMemoryStorage,
+			DowngradeSubToQoS0:    cfg.MqttDowngradeSubToQos0,
 		}
 	}
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/tls"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -296,6 +297,146 @@ func TestMqttConsumerMemoryStorageOption(t *testing.T) {
 	opts, err = buildServerOptions(cfg, nil)
 	require.NoError(t, err)
 	require.False(t, opts.MQTT.ConsumerMemoryStorage)
+}
+
+func TestMqttDowngradeSubToQos0Option(t *testing.T) {
+	cfg := testServerConfig(t)
+	cfg.MqttDowngradeSubToQos0 = true
+	opts, err := buildServerOptions(cfg, nil)
+	require.NoError(t, err)
+	require.True(t, opts.MQTT.DowngradeSubToQoS0)
+
+	cfg.MqttDowngradeSubToQos0 = false
+	opts, err = buildServerOptions(cfg, nil)
+	require.NoError(t, err)
+	require.False(t, opts.MQTT.DowngradeSubToQoS0)
+}
+
+func TestMqttDowngradeSubToQos0Behavior(t *testing.T) {
+	cfg := testServerConfig(t)
+	cfg.JetStreamDefaultMaxConsumers = 1
+	cfg.MqttDowngradeSubToQos0 = true
+	auth := &accountAuth{}
+	s, err := StartNatsServer(cfg, auth)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if s.IsRunning() {
+			s.Shutdown()
+		}
+	})
+	auth.appAcc, err = s.Server().LookupAccount(AppAccountName)
+	require.NoError(t, err)
+
+	mqttPort := getMqttPort(t, s)
+	device := testMqttSubscriber(t, mqttPort, "app", "app")
+	t.Cleanup(func() { device.Disconnect(100) })
+
+	received := make(chan mqtt.Message, 1)
+	token := device.SubscribeMultiple(map[string]byte{
+		"device/one":   1,
+		"device/two":   1,
+		"device/three": 1,
+	}, func(_ mqtt.Client, msg mqtt.Message) {
+		if msg.Topic() == "device/one" {
+			received <- msg
+		}
+	}).(*mqtt.SubscribeToken)
+	require.True(t, token.WaitTimeout(3*time.Second))
+	require.NoError(t, token.Error())
+	result := token.Result()
+	require.Equal(t, map[string]byte{
+		"device/one":   0,
+		"device/two":   0,
+		"device/three": 0,
+	}, result)
+
+	ncApp, err := nats.Connect(s.ClientURL(), nats.UserInfo("app", "app"), nats.Name("app-check"))
+	require.NoError(t, err)
+	t.Cleanup(ncApp.Close)
+
+	js, err := ncApp.JetStream()
+	require.NoError(t, err)
+	info, err := js.StreamInfo("$MQTT_msgs")
+	if err != nil {
+		require.True(t, errors.Is(err, nats.ErrStreamNotFound), "unexpected StreamInfo error: %v", err)
+	} else {
+		require.Zero(t, info.State.Consumers)
+	}
+
+	// Downlink QoS 1 publish is delivered to subscriber at QoS 0.
+	pub := newMqttPublisher(cfg.ServerName, mqttPort, "app", "app", nil)
+	require.NoError(t, pub.Connect(t.Context()))
+	t.Cleanup(pub.Disconnect)
+	require.NoError(t, pub.Publish("device/one", 1, false, []byte("downlink-qos1")))
+
+	select {
+	case msg := <-received:
+		require.Equal(t, byte(0), msg.Qos())
+		require.Equal(t, []byte("downlink-qos1"), msg.Payload())
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout waiting for downgraded downlink message")
+	}
+
+	// Uplink QoS 1 publish still succeeds (PUBACK) and reaches NATS subscribers.
+	uplink := make(chan *nats.Msg, 1)
+	sub, err := ncApp.Subscribe("device.uplink", func(msg *nats.Msg) {
+		uplink <- msg
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sub.Unsubscribe() })
+	require.NoError(t, ncApp.FlushTimeout(2*time.Second))
+
+	pubTok := device.Publish("device/uplink", 1, false, []byte("uplink-qos1"))
+	require.True(t, pubTok.WaitTimeout(3*time.Second))
+	require.NoError(t, pubTok.Error())
+
+	select {
+	case msg := <-uplink:
+		require.Equal(t, []byte("uplink-qos1"), msg.Data)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout waiting for uplink QoS 1 message")
+	}
+
+	// Persistent session (cleanSession=false) remains accepted and restores at QoS 0.
+	connectPersist := func(ch chan mqtt.Message) mqtt.Client {
+		opts := mqtt.NewClientOptions().
+			AddBroker(fmt.Sprintf("tcp://127.0.0.1:%d", mqttPort)).
+			SetClientID("persist-device-1").
+			SetUsername("app").
+			SetPassword("app").
+			SetCleanSession(false).
+			SetAutoReconnect(false).
+			SetDefaultPublishHandler(func(_ mqtt.Client, msg mqtt.Message) {
+				if msg.Topic() == "device/persist" && ch != nil {
+					ch <- msg
+				}
+			})
+		c := mqtt.NewClient(opts)
+		tok := c.Connect()
+		require.True(t, tok.WaitTimeout(3*time.Second))
+		require.NoError(t, tok.Error())
+		return c
+	}
+
+	p1 := connectPersist(nil)
+	subTok := p1.Subscribe("device/persist", 1, nil).(*mqtt.SubscribeToken)
+	require.True(t, subTok.WaitTimeout(3*time.Second))
+	require.NoError(t, subTok.Error())
+	require.Equal(t, map[string]byte{"device/persist": 0}, subTok.Result())
+	p1.Disconnect(100)
+
+	persistCh := make(chan mqtt.Message, 1)
+	p2 := connectPersist(persistCh)
+	t.Cleanup(func() { p2.Disconnect(100) })
+
+	require.NoError(t, pub.Publish("device/persist", 1, false, []byte("restored-qos0")))
+	select {
+	case msg := <-persistCh:
+		require.Equal(t, byte(0), msg.Qos())
+		require.Equal(t, []byte("restored-qos0"), msg.Payload())
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout waiting for message on restored persistent session")
+	}
 }
 
 func consumerCreateErrorCount(t *testing.T) float64 {

@@ -52,6 +52,11 @@ server:
   # per subscribe/unsubscribe. Consumers created by native NATS JetStream clients are
   # NOT affected and still honor their own Durable/MemoryStorage.
   mqttConsumerMemoryStorage: false
+  # Force all MQTT/WebSocket subscriptions (QoS 1/2) to downgrade to QoS 0.
+  # When enabled, zero JetStream durable consumers are created for subscriptions.
+  # Device uplink PUBLISH QoS 1 is unaffected, and native NATS clients are unaffected.
+  # cleanSession=false devices remain accepted and are restored at QoS 0 without offline queueing.
+  mqttDowngradeSubToQos0: false
   # Number of stream replicas for MQTT message persistence
   # For single-node: 1
   # For cluster: 3 (recommended for high availability)

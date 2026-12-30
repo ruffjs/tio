@@ -306,6 +306,7 @@ type NatsServerConfig struct {
 
 	JetStreamDefaultMaxConsumers int  `json:"jetStreamDefaultMaxConsumers"`
 	MqttConsumerMemoryStorage    bool `json:"mqttConsumerMemoryStorage"`
+	MqttDowngradeSubToQos0       bool `json:"mqttDowngradeSubToQos0"`
 }
 
 type NatsTLSConfig struct {
