@@ -443,7 +443,10 @@ func (h *SimpleHandler) retryShadowDesired(ctx context.Context, thingId string, 
 }
 
 func (h *SimpleHandler) Invoke(ctx context.Context, thingId string, method string, params any, timeout time.Duration) (SimpleInvokeResult, error) {
+	timing := connector.MethodTimingFrom(ctx)
+	start := time.Now()
 	online, err := h.connector.IsConnected(thingId)
+	timing.Record("online_ms", start)
 	if err != nil {
 		return SimpleInvokeResult{}, errors.Wrap(err, "check connection")
 	}
@@ -470,10 +473,14 @@ func (h *SimpleHandler) Invoke(ctx context.Context, thingId string, method strin
 
 	req := MethodReq{ID: callIDStr, Method: method, Data: params}
 
-	if err := h.publishReq(c, TopicDown(thingId, TypeMethodReq), req); err != nil {
+	if timing != nil {
+		timing.Attrs = append(timing.Attrs, slog.String("call_id", callIDStr))
+	}
+	if err := h.publishReq(timing, c, TopicDown(thingId, TypeMethodReq), req); err != nil {
 		return SimpleInvokeResult{}, errors.Wrap(err, "publish method request")
 	}
 
+	defer timing.Record("reply_wait_ms", time.Now())
 	select {
 	case <-time.After(timeout):
 		return SimpleInvokeResult{}, model.ErrDirectMethodTimeout
@@ -506,12 +513,14 @@ func (h *SimpleHandler) publishErr(c codec.Codec, topic string, msg any) error {
 	return nil
 }
 
-func (h *SimpleHandler) publishReq(c codec.Codec, topic string, msg any) error {
+func (h *SimpleHandler) publishReq(timing *connector.MethodTiming, c codec.Codec, topic string, msg any) error {
+	start := time.Now()
 	payload, err := c.Marshal(msg)
+	timing.Record("encode_ms", start)
 	if err != nil {
 		return errors.Wrap(err, "marshal message")
 	}
-	if err := h.connector.PublishReliable(topic, payload); err != nil {
+	if err := timing.Publish(h.connector, topic, payload); err != nil {
 		return errors.Wrap(err, "publish message")
 	}
 	return nil

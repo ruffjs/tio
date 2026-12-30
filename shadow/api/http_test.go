@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json/v2"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	restful "github.com/emicklei/go-restful/v3"
@@ -17,6 +19,7 @@ import (
 	shadowapi "ruff.io/tio/shadow/api"
 	shadowmock "ruff.io/tio/shadow/mock"
 	"ruff.io/tio/shadow/wire"
+	"ruff.io/tio/thing"
 )
 
 func newShadowServer(t *testing.T) (*httptest.Server, shadow.Service) {
@@ -94,4 +97,57 @@ func TestShadowAPIVersionConflictReturns409(t *testing.T) {
 		"state":       map[string]any{"desired": map[string]any{"a": 2}},
 	}
 	require.Equal(t, http.StatusOK, doJSON(t, svr, http.MethodPatch, "/api/v1/things/"+thingId+"/shadow/desired", desiredV2))
+}
+
+type methodThings struct{ thing.Service }
+
+func (methodThings) Exist(context.Context, string) (bool, error) { return true, nil }
+
+type loggedMethod struct{ shadow.MethodHandler }
+
+func (loggedMethod) InvokeMethod(_ context.Context, req shadow.MethodReqMsg) (shadow.MethodResp, error) {
+	switch req.Method {
+	case "slow":
+		time.Sleep(2100 * time.Millisecond)
+	case "fail":
+		return shadow.MethodResp{}, fmt.Errorf("publish failed")
+	}
+	return shadow.MethodResp{Code: 200, Data: "private-response"}, nil
+}
+
+func TestDirectMethodLogsOnce(t *testing.T) {
+	var logs bytes.Buffer
+	old := slog.Default()
+	defer slog.SetDefault(old)
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+
+	ws := new(restful.WebService).Path("/things")
+	ws.Route(ws.POST("/{id}/methods/{name}").To(shadowapi.InvokeMethodHandler(t.Context(), loggedMethod{}, methodThings{})))
+	c := restful.NewContainer()
+	c.Add(ws)
+	for _, tc := range []struct {
+		method, level string
+		status        int
+	}{
+		{"fast", "DEBUG", 200},
+		{"slow", "WARN", 200},
+		{"fail", "ERROR", 500},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			logs.Reset()
+			req := httptest.NewRequest(http.MethodPost, "/things/device/methods/"+tc.method, bytes.NewBufferString(`{"data":"private-request"}`))
+			req.Header.Set("Content-Type", "application/json")
+			resp := httptest.NewRecorder()
+			c.ServeHTTP(resp, req)
+			require.Equal(t, tc.status, resp.Code)
+			require.Equal(t, 1, bytes.Count(logs.Bytes(), []byte("\n")))
+			require.Contains(t, logs.String(), "level="+tc.level)
+			require.Contains(t, logs.String(), "client_token=tk-sys-")
+			require.Contains(t, logs.String(), "exists_ms=")
+			require.NotContains(t, logs.String(), "private-")
+			if tc.method == "slow" {
+				require.Contains(t, logs.String(), "total_ms=2100")
+			}
+		})
+	}
 }

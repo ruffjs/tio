@@ -746,6 +746,10 @@ func (c *Connector) PublishReliable(topic string, payload []byte) error {
 	return c.publishMqtt(topic, 1, false, payload)
 }
 
+func (c *Connector) PublishReliableTimed(topic string, payload []byte, timing *connector.MethodTiming) error {
+	return c.mqttPubPtr.Load().publish(topic, 1, false, payload, timing)
+}
+
 func (c *Connector) PublishRetained(topic string, payload []byte) error {
 	return c.publishMqtt(topic, 1, true, payload)
 }
@@ -762,9 +766,6 @@ func (c *Connector) publishMqttLocked(topic string, qos byte, retained bool, pay
 }
 
 func publishWith(pub *mqttPublisher, topic string, qos byte, retained bool, payload []byte) error {
-	if pub == nil {
-		return errors.New("mqtt publisher not started")
-	}
 	return pub.Publish(topic, qos, retained, payload)
 }
 

@@ -495,7 +495,8 @@ func TestSimpleHandler_ShadowUpdateNoOp(t *testing.T) {
 }
 
 func TestSimpleHandler_Invoke(t *testing.T) {
-	ctx := t.Context()
+	timing := new(connector.MethodTiming)
+	ctx := connector.WithMethodTiming(t.Context(), timing)
 
 	mockConn := connmock.NewMockConnector()
 	mockConn.Start(ctx)
@@ -564,6 +565,13 @@ func TestSimpleHandler_Invoke(t *testing.T) {
 		t.Fatal("timeout waiting for invoke result")
 	}
 
+	fields := make(map[string]string)
+	for _, attr := range timing.Attrs {
+		fields[attr.Key] = attr.Value.String()
+	}
+	require.Equal(t, req.ID, fields["call_id"])
+	require.Contains(t, fields, "publish_ms")
+	require.Contains(t, fields, "reply_wait_ms")
 	assert.Equal(t, 200, result.Code)
 	resultMap, ok := result.Data.(map[string]any)
 	require.True(t, ok)

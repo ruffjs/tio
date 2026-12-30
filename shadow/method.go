@@ -118,7 +118,9 @@ func (h *mqttMethod) InvokeMethod(
 	ctx context.Context,
 	msg MethodReqMsg,
 ) (MethodResp, error) {
+	start := time.Now()
 	online, err := h.connector.IsConnected(msg.ThingId)
+	connector.MethodTimingFrom(ctx).Record("online_ms", start)
 	if err != nil {
 		return MethodResp{}, errors.WithMessage(err, "could not get online status")
 	}
@@ -136,7 +138,10 @@ func (h *mqttMethod) doInvokeMethod(ctx context.Context,
 		return MethodResp{}, err
 	}
 	topic := TopicMethodRequest(msg.ThingId, msg.Method)
+	timing := connector.MethodTimingFrom(ctx)
+	start := time.Now()
 	j, err := c.Marshal(msg.Req)
+	timing.Record("encode_ms", start)
 	if err != nil {
 		return MethodResp{}, errors.WithMessage(err, "request json marshal")
 	}
@@ -144,7 +149,7 @@ func (h *mqttMethod) doInvokeMethod(ctx context.Context,
 	outCh := h.addPending(msg.ThingId, msg.Req.ClientToken, c)
 	defer h.removePending(msg.ThingId, msg.Req.ClientToken)
 
-	if err = h.connector.PublishReliable(topic, j); err != nil {
+	if err = timing.Publish(h.connector, topic, j); err != nil {
 		return MethodResp{}, errors.WithMessage(err, "send method request")
 	}
 	//ok := token.WaitTimeout(time.Second * time.Duration(msg.RespTimeout))
@@ -152,6 +157,7 @@ func (h *mqttMethod) doInvokeMethod(ctx context.Context,
 	//	return MethodResp{}, errors.Errorf("send request timeout in %d seconds", msg.RespTimeout)
 	//}
 
+	defer timing.Record("reply_wait_ms", time.Now())
 	select {
 	case <-time.After(time.Second * time.Duration(msg.RespTimeout)):
 		return MethodResp{},

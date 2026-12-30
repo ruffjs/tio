@@ -162,6 +162,21 @@ func TestPublishNatsCore(t *testing.T) {
 	}
 }
 
+func TestMethodPublishTiming(t *testing.T) {
+	c := newTestConnector(t)
+	var timing connector.MethodTiming
+	if err := timing.Publish(c, "$iothub/things/dev1/rel", []byte("qos1")); err != nil {
+		t.Fatal(err)
+	}
+	var keys []string
+	for _, attr := range timing.Attrs {
+		keys = append(keys, attr.Key)
+	}
+	if fmt.Sprint(keys) != "[mqtt_publish_call_ms mqtt_puback_wait_ms publish_ms]" {
+		t.Fatalf("unexpected publish timings: %v", keys)
+	}
+}
+
 func TestPublishReliableAndRetained(t *testing.T) {
 	c := newTestConnector(t)
 

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
+	"ruff.io/tio/connector"
 )
 
 const (
@@ -88,6 +89,13 @@ func (p *mqttPublisher) Connect(ctx context.Context) error {
 }
 
 func (p *mqttPublisher) Publish(topic string, qos byte, retained bool, payload []byte) error {
+	return p.publish(topic, qos, retained, payload, nil)
+}
+
+func (p *mqttPublisher) publish(topic string, qos byte, retained bool, payload []byte, timing *connector.MethodTiming) error {
+	if p == nil {
+		return fmt.Errorf("mqtt publisher not started")
+	}
 	if _, err := MqttPublishTopicToNatsSubject(topic); err != nil {
 		return fmt.Errorf("invalid mqtt topic: %w", err)
 	}
@@ -100,7 +108,15 @@ func (p *mqttPublisher) Publish(topic string, qos byte, retained bool, payload [
 		return fmt.Errorf("mqtt publisher not connected")
 	}
 
+	var start time.Time
+	if timing != nil {
+		start = time.Now()
+	}
 	token := c.Publish(topic, qos, retained, payload)
+	if timing != nil {
+		timing.Record("mqtt_publish_call_ms", start)
+		defer timing.Record("mqtt_puback_wait_ms", time.Now())
+	}
 
 	if !token.WaitTimeout(mqttPublishTimeout) {
 		return fmt.Errorf("mqtt publish timeout on topic %q", topic)

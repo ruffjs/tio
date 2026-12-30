@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/pkg/errors"
+	"ruff.io/tio/connector"
 	"ruff.io/tio/pkg/model"
 	"ruff.io/tio/shadow"
 	"ruff.io/tio/thing"
@@ -255,14 +256,28 @@ func InvokeMethodHandler(
 			},
 		}
 
+		start := time.Now()
+		timing := &connector.MethodTiming{Attrs: make([]slog.Attr, 0, 14)}
+		reqCtx := connector.WithMethodTiming(r.Request.Context(), timing)
+		logRequest := func(level slog.Level, result slog.Attr) {
+			elapsed := time.Since(start)
+			if level == slog.LevelDebug && elapsed > 2*time.Second {
+				level = slog.LevelWarn
+			}
+			attrs := append(timing.Attrs, slog.String("thing_id", thingId), slog.String("method", name),
+				slog.String("client_token", reqMsg.Req.ClientToken), slog.Int64("total_ms", elapsed.Milliseconds()), result)
+			slog.LogAttrs(reqCtx, level, "Direct method request", attrs...)
+		}
+
 		exist, err := thingSvc.Exist(ctx, thingId)
+		timing.Record("exists_ms", start)
 		if err != nil {
-			slog.Error("Direct method request error", "error", err, "request", reqMsg)
+			logRequest(slog.LevelError, slog.Any("error", err))
 			rest.SendResp(w, 500, rest.Resp[any]{Code: 500, Message: err.Error(), Data: nil})
 			return
 		}
 		if !exist {
-			slog.Warn("Direct method request error", "thingId", thingId, "request", reqMsg)
+			logRequest(slog.LevelWarn, slog.String("error", "thing not found"))
 			rest.SendResp(w, 404, rest.Resp[any]{Code: 404, Message: "thing not found"})
 			return
 		}
@@ -271,21 +286,20 @@ func InvokeMethodHandler(
 			reqMsg.RespTimeout = defaultMethodReqTimeout
 		}
 
-		resp, err := method.InvokeMethod(r.Request.Context(), reqMsg)
+		resp, err := method.InvokeMethod(reqCtx, reqMsg)
 		if err != nil {
-			slog.Error("Direct method request", "request", reqMsg, "error", err)
+			logRequest(slog.LevelError, slog.Any("error", err))
 			if !checkHttpErrAndSend(err, w) {
-				slog.Error("Direct method request error", "request", reqMsg, "error", err)
 				rest.SendResp(w, 500, rest.Resp[any]{Code: 500, Message: err.Error(), Data: nil})
 			}
 		} else {
+			logRequest(slog.LevelDebug, slog.Int("code", resp.Code))
 			res := MethodInvokeResp{
 				Code:    resp.Code,
 				Message: resp.Message,
 				Data:    resp.Data,
 			}
 			rest.SendResp(w, 200, rest.RespOK(res))
-			slog.Debug("Direct method request", "request", reqMsg, "response", resp)
 		}
 	}
 }

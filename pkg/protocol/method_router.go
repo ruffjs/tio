@@ -18,7 +18,9 @@ type MethodRouter struct {
 func (r *MethodRouter) InitMethodHandler(context.Context) error { return nil }
 
 func (r *MethodRouter) InvokeMethod(ctx context.Context, req shadow.MethodReqMsg) (shadow.MethodResp, error) {
+	start := time.Now()
 	p, err := r.Profiles.GetDeviceProfile(ctx, req.ThingId)
+	connector.MethodTimingFrom(ctx).Record("profile_ms", start)
 	if err != nil {
 		return shadow.MethodResp{}, err
 	}
