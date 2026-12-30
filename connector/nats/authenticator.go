@@ -260,8 +260,9 @@ func thingTopicPermissions(mode, thingId string) (pubAllow, pubDeny, subAllow, s
 	if mode == "legacy" || mode == "dual" {
 		thingPrefix := "$iothub.things." + thingId
 		userPrefix := "$iothub.user.things." + thingId
-		pubAllow = append(pubAllow, thingPrefix+".>", userPrefix+".>")
-		subAllow = append(subAllow, thingPrefix+".>", userPrefix+".>", thingPrefix, userPrefix)
+		gatewayPrefix := "$iothub.user.gateways." + thingId
+		pubAllow = append(pubAllow, thingPrefix+".>", userPrefix+".>", gatewayPrefix+".>")
+		subAllow = append(subAllow, thingPrefix+".>", userPrefix+".>", gatewayPrefix+".>", thingPrefix, userPrefix, gatewayPrefix)
 	}
 	return
 }

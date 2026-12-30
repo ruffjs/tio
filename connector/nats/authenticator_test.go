@@ -256,14 +256,17 @@ func TestNatsAuthenticator_ThingPermissions(t *testing.T) {
 	expectedPublish := []string{
 		"$iothub.things.test-thing.>",
 		"$iothub.user.things.test-thing.>",
+		"$iothub.user.gateways.test-thing.>",
 	}
 	require.Equal(t, expectedPublish, perms.Publish.Allow)
 
 	expectedSubscribe := []string{
 		"$iothub.things.test-thing.>",
 		"$iothub.user.things.test-thing.>",
+		"$iothub.user.gateways.test-thing.>",
 		"$iothub.things.test-thing",
 		"$iothub.user.things.test-thing",
+		"$iothub.user.gateways.test-thing",
 		"$MQTT.sub.>",
 		"$iothub.events.things.>",
 	}
@@ -298,10 +301,13 @@ func TestNatsAuthenticator_MqttThingWildcardSubscriptions(t *testing.T) {
 	}{
 		{"$iothub/things/gateway-1/#", true},
 		{"$iothub/user/things/gateway-1/#", true},
+		{"$iothub/user/gateways/gateway-1/#", true},
 		{"$iothub/things/device-a/#", true},
 		{"$iothub/user/things/device-a/#", true},
+		{"$iothub/user/gateways/device-a/#", true},
 		{"$iothub/things/device-b/#", false},
 		{"$iothub/user/things/device-b/#", false},
+		{"$iothub/user/gateways/device-b/#", false},
 		{"$iothub/things/#", false},
 	} {
 		t.Run(tt.topic, func(t *testing.T) {
@@ -317,6 +323,31 @@ func TestNatsAuthenticator_MqttThingWildcardSubscriptions(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("publish own gateway namespace", func(t *testing.T) {
+		nc, err := nats.Connect(s.ClientURL(), nats.UserInfo("app", "app"))
+		require.NoError(t, err)
+		defer nc.Close()
+
+		got := make(chan *nats.Msg, 1)
+		sub, err := nc.Subscribe("$iothub.user.gateways.gateway-1.pub", func(msg *nats.Msg) {
+			got <- msg
+		})
+		require.NoError(t, err)
+		defer func() { _ = sub.Unsubscribe() }()
+		require.NoError(t, nc.FlushTimeout(2*time.Second))
+
+		tok := c.Publish("$iothub/user/gateways/gateway-1/pub", 1, false, []byte("ok"))
+		require.True(t, tok.WaitTimeout(3*time.Second))
+		require.NoError(t, tok.Error())
+
+		select {
+		case msg := <-got:
+			require.Equal(t, []byte("ok"), msg.Data)
+		case <-time.After(3 * time.Second):
+			t.Fatal("timeout waiting for gateway pub message")
+		}
+	})
 }
 
 func TestNatsAuthenticator_SimpleThingPermissionsExcludeLegacy(t *testing.T) {
@@ -439,14 +470,17 @@ func TestNatsAuthenticator_DualThingPermissions(t *testing.T) {
 		"tio.test-thing.>",
 		"$iothub.things.test-thing.>",
 		"$iothub.user.things.test-thing.>",
+		"$iothub.user.gateways.test-thing.>",
 	}, perms.Publish.Allow)
 	require.Equal(t, []string{"tio.test-thing.down", "tio.test-thing.down.>"}, perms.Publish.Deny)
 	require.Equal(t, []string{
 		"tio.test-thing.>",
 		"$iothub.things.test-thing.>",
 		"$iothub.user.things.test-thing.>",
+		"$iothub.user.gateways.test-thing.>",
 		"$iothub.things.test-thing",
 		"$iothub.user.things.test-thing",
+		"$iothub.user.gateways.test-thing",
 		"$MQTT.sub.>",
 		"$iothub.events.things.>",
 	}, perms.Subscribe.Allow)
@@ -478,28 +512,37 @@ func TestThingPermissionsForGatewayIncludesBoundThings(t *testing.T) {
 	expectedPublish := []string{
 		"$iothub.things.gateway-1.>",
 		"$iothub.user.things.gateway-1.>",
+		"$iothub.user.gateways.gateway-1.>",
 		"$iothub.things.device-a.>",
 		"$iothub.user.things.device-a.>",
+		"$iothub.user.gateways.device-a.>",
 		"$iothub.things.device-b.>",
 		"$iothub.user.things.device-b.>",
+		"$iothub.user.gateways.device-b.>",
 	}
 	require.Equal(t, expectedPublish, perms.Publish.Allow)
 
 	expectedSubscribe := []string{
 		"$iothub.things.gateway-1.>",
 		"$iothub.user.things.gateway-1.>",
+		"$iothub.user.gateways.gateway-1.>",
 		"$iothub.things.gateway-1",
 		"$iothub.user.things.gateway-1",
+		"$iothub.user.gateways.gateway-1",
 		"$MQTT.sub.>",
 		"$iothub.events.things.>",
 		"$iothub.things.device-a.>",
 		"$iothub.user.things.device-a.>",
+		"$iothub.user.gateways.device-a.>",
 		"$iothub.things.device-a",
 		"$iothub.user.things.device-a",
+		"$iothub.user.gateways.device-a",
 		"$iothub.things.device-b.>",
 		"$iothub.user.things.device-b.>",
+		"$iothub.user.gateways.device-b.>",
 		"$iothub.things.device-b",
 		"$iothub.user.things.device-b",
+		"$iothub.user.gateways.device-b",
 	}
 	require.Equal(t, expectedSubscribe, perms.Subscribe.Allow)
 }
@@ -517,24 +560,30 @@ func TestDualThingPermissionsForGatewayIncludesBoundThings(t *testing.T) {
 		"tio.gateway-1.>",
 		"$iothub.things.gateway-1.>",
 		"$iothub.user.things.gateway-1.>",
+		"$iothub.user.gateways.gateway-1.>",
 		"tio.device-a.>",
 		"$iothub.things.device-a.>",
 		"$iothub.user.things.device-a.>",
+		"$iothub.user.gateways.device-a.>",
 	}, perms.Publish.Allow)
 	require.Equal(t, []string{"tio.gateway-1.down", "tio.gateway-1.down.>", "tio.device-a.down", "tio.device-a.down.>"}, perms.Publish.Deny)
 	require.Equal(t, []string{
 		"tio.gateway-1.>",
 		"$iothub.things.gateway-1.>",
 		"$iothub.user.things.gateway-1.>",
+		"$iothub.user.gateways.gateway-1.>",
 		"$iothub.things.gateway-1",
 		"$iothub.user.things.gateway-1",
+		"$iothub.user.gateways.gateway-1",
 		"$MQTT.sub.>",
 		"$iothub.events.things.>",
 		"tio.device-a.>",
 		"$iothub.things.device-a.>",
 		"$iothub.user.things.device-a.>",
+		"$iothub.user.gateways.device-a.>",
 		"$iothub.things.device-a",
 		"$iothub.user.things.device-a",
+		"$iothub.user.gateways.device-a",
 	}, perms.Subscribe.Allow)
 	require.Equal(t, []string{"tio.gateway-1.up", "tio.gateway-1.up.>", "tio.device-a.up", "tio.device-a.up.>"}, perms.Subscribe.Deny)
 }
