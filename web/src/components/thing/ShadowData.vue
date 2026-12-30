@@ -23,9 +23,6 @@
             {{ $t('things.viewJson') }}
           </button>
         </div>
-        <span v-if="deltaCount > 0" class="shadow-delta-badge">
-          {{ $t('things.pendingSyncCount', { n: deltaCount }) }}
-        </span>
       </div>
       <div class="shadow-state-card-buttons">
         <el-switch
@@ -36,24 +33,26 @@
           :active-text="$t('common.tree')"
           :inactive-text="$t('common.text')"
         />
+        <button
+          v-if="viewMode === 'properties' && deltaCount > 0"
+          type="button"
+          class="shadow-delta-toggle"
+          :class="{ 'is-active': onlyDelta }"
+          :aria-pressed="onlyDelta"
+          :title="$t('things.onlyDelta', { n: deltaCount })"
+          @click="onlyDelta = !onlyDelta"
+        >
+          <span class="shadow-delta-dot" aria-hidden="true"></span>
+          <span>{{ $t('things.pendingSyncCount', { n: deltaCount }) }}</span>
+        </button>
         <el-button size="small" @click="emit('call', null)">{{ $t('things.setDesired') }}</el-button>
         <el-button v-if="!isMobile" size="small" @click="handleSetReported">{{ $t('things.setReported') }}</el-button>
       </div>
     </div>
 
     <div v-if="viewMode === 'properties'" class="shadow-prop-container">
-      <div v-if="deltaCount > 0 || propertyRows.length > 8" class="shadow-prop-toolbar">
-        <button
-          v-if="deltaCount > 0"
-          type="button"
-          class="delta-filter-pill"
-          :class="{ 'is-active': onlyDelta }"
-          @click="onlyDelta = !onlyDelta"
-        >
-          {{ $t('things.onlyDelta', { n: deltaCount }) }}
-        </button>
+      <div v-if="propertyRows.length > 8" class="shadow-prop-toolbar">
         <el-input
-          v-if="propertyRows.length > 8"
           v-model="propFilter"
           size="small"
           clearable
@@ -224,7 +223,7 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
+import { computed, h, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import dayjs from "dayjs";
 import isEqual from "lodash/isEqual";
 import { ElMessageBox } from "element-plus";
@@ -428,12 +427,14 @@ const showSetReportedForm = (config) => {
 
 const confirmForCreateMqttClient = () => {
   ElMessageBox.confirm(
-    "<p>No matching client yet, would you like to create one?</p><p>It will subscribe all suggested topics after connected.</p>",
-    "Confirm",
+    h("div", [
+      h("p", t("mqtt.createClientConfirm")),
+      h("p", t("mqtt.subscribeSuggestedAfterConnect")),
+    ]),
+    t("common.confirm"),
     {
-      dangerouslyUseHTMLString: true,
-      confirmButtonText: "Create",
-      cancelButtonText: "Cancel",
+      confirmButtonText: t("mqtt.create"),
+      cancelButtonText: t("common.cancel"),
     }
   )
     .then(() => {
@@ -443,12 +444,14 @@ const confirmForCreateMqttClient = () => {
 };
 const confirmForConnectMqttClient = (config) => {
   ElMessageBox.confirm(
-    "<p>No connected matching client yet, would you like to connect the first one of matching clients?</p><p>It will subscribe all suggested topics after connected.</p>",
-    "Confirm",
+    h("div", [
+      h("p", t("mqtt.connectClientConfirm")),
+      h("p", t("mqtt.subscribeSuggestedAfterConnect")),
+    ]),
+    t("common.confirm"),
     {
-      dangerouslyUseHTMLString: true,
-      confirmButtonText: "Connect",
-      cancelButtonText: "Cancel",
+      confirmButtonText: t("mqtt.connect"),
+      cancelButtonText: t("common.cancel"),
     }
   )
     .then(() => {
@@ -543,14 +546,34 @@ onSomethingStatusChange(({ thingId, type, about }) => {
       }
     }
 
-    .shadow-delta-badge {
-      padding: 2px 8px;
+    .shadow-delta-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 24px;
+      padding: 0 9px;
+      border: 1px solid rgba(217, 119, 6, 0.35);
       border-radius: 999px;
       background: var(--tio-warning-soft);
       color: var(--tio-warning);
-      font-size: 11px;
-      font-weight: 650;
+      font-size: 12px;
+      font-weight: 600;
       white-space: nowrap;
+      cursor: pointer;
+      transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+
+      .shadow-delta-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: currentColor;
+      }
+
+      &.is-active {
+        border-color: var(--tio-warning);
+        background: var(--tio-warning);
+        color: #ffffff;
+      }
     }
 
     .shadow-state-card-buttons {
@@ -585,23 +608,6 @@ onSomethingStatusChange(({ thingId, type, about }) => {
     gap: 8px;
     padding: 8px 14px;
     border-bottom: 1px solid var(--tio-border);
-
-    .delta-filter-pill {
-      padding: 3px 10px;
-      border: 1px solid var(--tio-border);
-      border-radius: 999px;
-      background: transparent;
-      color: var(--tio-muted);
-      font-size: 12px;
-      font-weight: 600;
-      cursor: pointer;
-
-      &.is-active {
-        border-color: var(--tio-warning);
-        background: var(--tio-warning-soft);
-        color: var(--tio-warning);
-      }
-    }
 
     .prop-filter-input {
       width: 200px;
@@ -846,8 +852,12 @@ onSomethingStatusChange(({ thingId, type, about }) => {
       }
 
       .shadow-state-card-buttons {
-        justify-content: flex-start;
-        gap: 6px;
+        justify-content: flex-end;
+        gap: 8px;
+
+        .shadow-delta-toggle {
+          margin-right: auto;
+        }
       }
     }
 
@@ -867,6 +877,7 @@ onSomethingStatusChange(({ thingId, type, about }) => {
 
     .shadow-prop-row {
       grid-template-columns: minmax(0, 1fr) auto;
+      align-items: start;
       gap: 6px 10px;
       padding: 10px 6px;
     }
@@ -879,6 +890,8 @@ onSomethingStatusChange(({ thingId, type, about }) => {
     .prop-action-cell {
       grid-column: 2;
       grid-row: 1;
+      align-self: start;
+      margin-top: -2px;
     }
 
     .prop-val-cell {

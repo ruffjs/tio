@@ -63,9 +63,7 @@ const publicPath = import.meta.env.BASE_URL.endsWith("/")
   : `${import.meta.env.BASE_URL}/`;
 const tioLogoUrl = `${publicPath}tio-logo.svg`;
 const mobileTitle = computed(() => {
-  if (route.name === "Thing") {
-    return String(route.params.thingId || t("things.navTitle"));
-  }
+  if (route.name === "Thing") return t("things.detailTitle");
   if (route.name === "Rule") return t("rules.navTitle");
   if (route.name === "Broker") return t("broker.navTitle");
   return t("things.navTitle");

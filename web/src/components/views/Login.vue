@@ -1,82 +1,130 @@
 <template>
-  <div class="login-view">
-    <dialog class="login-dialog" open>
-      <button class="login-theme-button" type="button" @click="toggleTheme" :title="`Switch to ${nextThemeMode}`">
+  <div class="login-view" :data-login-theme="effectiveTheme">
+    <div class="login-utilities">
+      <LanguageSwitcher class="login-utility-btn" />
+      <button
+        class="login-utility-btn"
+        type="button"
+        @click="toggleTheme"
+        :title="`Switch to ${nextThemeMode}`"
+        :aria-label="`Switch to ${nextThemeMode}`"
+      >
         <el-icon>
           <Monitor v-if="themeMode === 'auto'" />
           <Sunny v-else-if="themeMode === 'dark'" />
           <Moon v-else />
         </el-icon>
       </button>
-      <div class="login-brand">
-        <img class="login-logo" :src="tioLogoUrl" alt="" aria-hidden="true" />
-        <div>
+    </div>
+
+    <div class="login-shell">
+      <main class="login-card">
+        <header class="login-brand">
+          <img class="login-logo" :src="tioLogoUrl" alt="TIO" />
           <h1>TIO Playground</h1>
-          <p>{{ $t('login.login') }}</p>
-        </div>
-      </div>
+        </header>
+
         <el-form
           ref="formRef"
-          v-loading="loading"
           :model="form"
           :rules="rules"
-          status-icon
-          label-position="top"
           class="login-form"
-          @keyup.enter="submitForm"
+          @submit.prevent="submitForm"
         >
-        <el-form-item :label="$t('login.username')" prop="user">
-          <el-input v-model.trim="form.user" autocomplete="username" />
-        </el-form-item>
-        <el-form-item :label="$t('login.password')" prop="pass">
-          <el-input
-            v-model="form.pass"
-            type="password"
-            show-password
-            autocomplete="current-password"
-          />
-        </el-form-item>
+          <el-form-item prop="user">
+            <el-input
+              v-model.trim="form.user"
+              :placeholder="$t('login.username')"
+              :aria-label="$t('login.username')"
+              autocomplete="username"
+            >
+              <template #prefix>
+                <el-icon><User /></el-icon>
+              </template>
+            </el-input>
+          </el-form-item>
+
+          <el-form-item prop="pass">
+            <el-input
+              v-model="form.pass"
+              type="password"
+              show-password
+              :placeholder="$t('login.password')"
+              :aria-label="$t('login.password')"
+              autocomplete="current-password"
+            >
+              <template #prefix>
+                <el-icon><Lock /></el-icon>
+              </template>
+            </el-input>
+          </el-form-item>
+
+          <el-form-item class="login-submit-item">
+            <el-button
+              class="login-submit"
+              type="primary"
+              native-type="submit"
+              :loading="loading"
+            >
+              {{ $t('login.login') }}
+            </el-button>
+          </el-form-item>
+        </el-form>
+      </main>
+
+      <div class="login-endpoint">
         <button
           type="button"
-          class="login-advanced-toggle"
+          class="login-endpoint-toggle"
           @click="showAdvanced = !showAdvanced"
         >
-          <span>{{ $t('login.advanced') }}</span>
-          <el-icon>
+          <span class="login-endpoint-key">{{ $t('login.host') }}</span>
+          <span class="login-endpoint-sep">·</span>
+          <span class="login-endpoint-val">{{ endpointDisplay }}</span>
+          <el-icon class="login-endpoint-chevron">
             <ArrowDown v-if="showAdvanced" />
             <ArrowRight v-else />
           </el-icon>
         </button>
-        <el-form-item v-if="showAdvanced" :label="$t('login.host')" prop="host">
-          <el-input v-model.trim="form.host" autocomplete="off" />
-        </el-form-item>
-        <el-form-item>
-          <el-button type="primary" @click="submitForm">{{ $t('login.login') }}</el-button>
-        </el-form-item>
-      </el-form>
-    </dialog>
+
+        <div v-if="showAdvanced" class="login-endpoint-panel">
+          <el-input
+            v-model.trim="form.host"
+            clearable
+            :placeholder="$t('login.hostPlaceholder')"
+            :aria-label="$t('login.host')"
+            autocomplete="off"
+            @keyup.enter="submitForm"
+          >
+            <template #prefix>
+              <el-icon><Link /></el-icon>
+            </template>
+          </el-input>
+          <div class="login-host-hint">{{ $t('login.hostHint') }}</div>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
-<script>
-export default {
-  name: "Login",
-  inheritAttrs: false,
-};
-</script>
-
 <script setup>
-import { reactive, ref } from "vue";
+import { computed, reactive, ref } from "vue";
 import { useRouter } from "vue-router";
 import { useStore } from "vuex";
 import { useI18n } from "vue-i18n";
-import useThingsAndShadows from "@/reactives/useThingsAndShadows";
 import { ElNotification } from "element-plus";
 import { getUri, recreateClient } from "@/apis";
+import LanguageSwitcher from "@/components/common/LanguageSwitcher.vue";
+import useThingsAndShadows from "@/reactives/useThingsAndShadows";
 import useTheme from "@/reactives/useTheme";
 
+defineOptions({
+  name: "Login",
+  inheritAttrs: false,
+});
+
 const { t } = useI18n();
-const { themeMode, nextThemeMode, toggleTheme } = useTheme();
+const { effectiveTheme, themeMode, nextThemeMode, toggleTheme } = useTheme();
 const publicPath = import.meta.env.BASE_URL.endsWith("/")
   ? import.meta.env.BASE_URL
   : `${import.meta.env.BASE_URL}/`;
@@ -85,14 +133,14 @@ const tioLogoUrl = `${publicPath}tio-logo.svg`;
 const loading = ref(false);
 const checkName = (_rule, value, callback) => {
   if (!value) {
-    return callback(new Error(t('login.usernameRequired')));
+    return callback(new Error(t("login.usernameRequired")));
   } else {
     callback();
   }
 };
 const validatePass = (_rule, value, callback) => {
   if (value === "") {
-    callback(new Error(t('login.passwordRequired')));
+    callback(new Error(t("login.passwordRequired")));
   } else {
     callback();
   }
@@ -114,16 +162,22 @@ const form = reactive({
   pass: "",
 });
 
+const endpointDisplay = computed(() => {
+  const h = form.host.trim();
+  return h && h !== "/" ? h : t("login.currentOrigin");
+});
+
 const submitForm = async () => {
-  if (!formRef.value) return;
+  if (!formRef.value || loading.value) return;
   try {
     const valid = await formRef.value.validate();
     if (valid) {
       console.log("submit!");
       loading.value = true;
 
-      if (form.host !== getUri()) {
-        recreateClient(form.host || "/");
+      const targetHost = form.host.trim() || "/";
+      if (targetHost !== getUri()) {
+        recreateClient(targetHost);
       }
 
       const base = `${form.user}:${form.pass}`;
@@ -150,147 +204,218 @@ const submitForm = async () => {
 
 <style scoped lang="scss">
 .login-view {
+  --login-card-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+
   position: relative;
-  display: grid;
-  place-items: center;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   width: 100%;
   min-height: 100vh;
-  padding: 24px;
+  min-height: 100dvh;
+  padding: 48px 20px 64px;
   overflow: hidden;
-  background:
-    radial-gradient(circle at 24% 18%, var(--tio-accent-soft), transparent 30%),
-    var(--tio-bg);
+  background-color: var(--tio-bg);
 
-  .login-dialog {
-    position: relative;
-    width: min(440px, calc(100vw - 32px));
-    margin: 0;
-    padding: 28px;
-    border: 1px solid var(--tio-line);
-    border-radius: var(--tio-radius-lg);
-    background: var(--tio-surface);
-    color: var(--tio-text);
-    box-shadow: none;
-  }
-
-  .login-theme-button {
+  &::before {
+    content: "";
     position: absolute;
-    top: 14px;
-    right: 14px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 34px;
-    height: 34px;
-    padding: 0;
-    border: 1px solid var(--tio-line);
+    inset: 0;
+    z-index: 0;
+    opacity: 0.45;
+    pointer-events: none;
+    background-image: radial-gradient(var(--tio-border) 1px, transparent 1px);
+    background-size: 24px 24px;
+    mask-image: radial-gradient(ellipse 70% 65% at 50% 50%, #000 35%, transparent 100%);
+    -webkit-mask-image: radial-gradient(ellipse 70% 65% at 50% 50%, #000 35%, transparent 100%);
+  }
+}
+
+.login-view[data-login-theme="light"] {
+  --login-card-shadow: 0 2px 12px rgba(41, 46, 44, 0.05);
+}
+
+.login-utilities {
+  position: absolute;
+  top: max(20px, env(safe-area-inset-top));
+  right: max(20px, env(safe-area-inset-right));
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.login-utility-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--tio-radius);
+  background: transparent;
+  color: var(--tio-muted);
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+
+  &:hover {
+    background: var(--tio-surface-soft);
+    color: var(--tio-text-strong);
+  }
+}
+
+.login-shell {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: min(400px, 100%);
+}
+
+.login-card {
+  width: 100%;
+  padding: 36px 36px 36px;
+  border: 1px solid var(--tio-border);
+  border-radius: var(--tio-radius-lg);
+  background: var(--tio-surface);
+  color: var(--tio-text);
+  box-shadow: var(--login-card-shadow);
+}
+
+.login-brand {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin-bottom: 28px;
+  text-align: center;
+
+  h1 {
+    margin: 0;
+    color: var(--tio-text-strong);
+    font-size: 19px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    line-height: 1.2;
+  }
+}
+
+.login-logo {
+  width: 32px;
+  height: 32px;
+  display: block;
+}
+
+.login-form {
+  :deep(.el-form-item) {
+    margin-bottom: 18px;
+  }
+
+  :deep(.el-input__wrapper) {
+    min-height: 42px;
+    padding: 1px 12px;
     border-radius: var(--tio-radius);
-    background: transparent;
-    color: var(--tio-text);
-    cursor: pointer;
-
-    &:hover {
-      border-color: var(--tio-accent-strong);
-      background: var(--tio-accent-soft);
-      color: var(--tio-text-strong);
-    }
   }
 
-  .login-brand {
-    display: flex;
-    align-items: center;
-    gap: 14px;
-    margin-bottom: 24px;
-    padding-right: 44px;
-
-    h1 {
-      margin: 0;
-      font-size: 24px;
-      line-height: 1.1;
-      color: var(--tio-text-strong);
-    }
-
-    p {
-      margin: 5px 0 0;
-      color: var(--tio-muted);
-      font-size: 13px;
-    }
+  :deep(.el-input__prefix) {
+    color: var(--tio-muted);
   }
 
-  .login-logo {
-    width: 52px;
-    height: 52px;
-    flex: 0 0 auto;
-  }
-
-  .login-form {
-    :deep(.el-form-item) {
-      margin-bottom: 18px;
-    }
-
-    :deep(.el-form-item__label) {
-      margin-bottom: 6px;
-      color: var(--tio-muted);
-      font-size: 12px;
-      font-weight: 700;
-      line-height: 1.2;
-    }
-
-    :deep(.el-input__wrapper) {
-      min-height: 38px;
-    }
-
-    .login-advanced-toggle {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      margin: -4px 0 12px;
-      padding: 2px 0;
-      border: 0;
-      background: transparent;
-      color: var(--tio-muted);
-      font-size: 12px;
-      font-weight: 600;
-      cursor: pointer;
-
-      &:hover {
-        color: var(--tio-text-strong);
-      }
-    }
-  }
-
-  :deep(.el-form-item:last-child) {
-    margin-top: 6px;
+  .login-submit-item {
+    margin-top: 24px;
     margin-bottom: 0;
   }
 
-  :deep(.el-button) {
+  .login-submit {
     width: 100%;
-    min-height: 38px;
+    min-height: 42px;
+    border-radius: var(--tio-radius);
+    font-weight: 600;
   }
 }
 
-:global(:root[data-theme="light"]) {
-  .login-view {
-    background:
-      radial-gradient(circle at 24% 18%, var(--tio-accent-soft), transparent 30%),
-      var(--tio-bg);
+.login-endpoint {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  margin-top: 16px;
+}
+
+.login-endpoint-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: var(--tio-radius);
+  background: transparent;
+  color: var(--tio-muted);
+  font-size: 12px;
+  cursor: pointer;
+  transition: color 0.15s ease;
+
+  &:hover {
+    color: var(--tio-text-strong);
   }
+}
+
+.login-endpoint-key {
+  flex: 0 0 auto;
+  font-weight: 500;
+}
+
+.login-endpoint-sep {
+  opacity: 0.55;
+}
+
+.login-endpoint-val {
+  overflow: hidden;
+  font-family: var(--tio-mono);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.login-endpoint-chevron {
+  flex: 0 0 auto;
+}
+
+.login-endpoint-panel {
+  width: 100%;
+  margin-top: 12px;
+  padding: 16px 18px;
+  border: 1px solid var(--tio-border);
+  border-radius: var(--tio-radius-lg);
+  background: var(--tio-surface);
+  box-shadow: var(--login-card-shadow);
+
+  :deep(.el-input__wrapper) {
+    min-height: 40px;
+    padding: 1px 12px;
+    border-radius: var(--tio-radius);
+  }
+
+  :deep(.el-input__prefix) {
+    color: var(--tio-muted);
+  }
+}
+
+.login-host-hint {
+  margin-top: 8px;
+  color: var(--tio-muted);
+  font-size: 12px;
+  line-height: 1.45;
 }
 
 @media (max-width: 520px) {
-  .login-view {
-    padding: 16px;
-
-    .login-dialog {
-      width: 100%;
-      padding: 22px;
-    }
-
-    .login-brand {
-      align-items: flex-start;
-      gap: 12px;
-    }
+  .login-card {
+    padding: 28px 24px 28px;
   }
 }
 </style>
