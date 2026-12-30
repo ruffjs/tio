@@ -3,10 +3,10 @@
     <div class="key-value-label">{{ field.label }}</div>
     <div class="key-value-value">
       <div v-if="field.type === 'boolean'" class="key-value-boolean">
-        <el-icon v-if="data[field.key]" color="var(--el-color-success)" size="24"
+        <el-icon v-if="data[field.key]" color="var(--tio-success)" size="18"
           ><Open
         /></el-icon>
-        <el-icon v-else color="var(--el-color-info)"><TurnOff /></el-icon>
+        <el-icon v-else color="var(--tio-muted)" size="18"><TurnOff /></el-icon>
       </div>
       <div v-else-if="field.type === 'tag'" class="key-value-tag">
         <el-tag size="small">{{ data[field.key] }}</el-tag>
@@ -48,59 +48,45 @@ defineProps({
   flex-direction: row;
   justify-content: space-between;
   align-items: center;
-
+  gap: 12px;
   width: 100%;
-  min-height: 28px;
-  margin-top: 2px;
-  padding: 1px 5px;
-  border: 1px solid var(--tio-border);
-  border-radius: var(--tio-radius);
-  background: var(--tio-surface-soft);
+  min-height: 32px;
+  padding: 6px 0;
+  border: 0;
+  border-bottom: 1px solid var(--tio-border);
+  border-radius: 0;
+  background: transparent;
   color: var(--tio-text);
 
-  &:first-child {
-    margin-top: 0;
-    border-radius: 5px 5px 2px 2px;
-  }
   &:last-child {
-    border-radius: 2px 2px 5px 5px;
+    border-bottom: 0;
+    padding-bottom: 0;
   }
 
   .key-value-label {
-    margin-right: 10px;
+    flex: 0 0 auto;
     font-size: 12px;
-    font-weight: 700;
+    font-weight: 500;
     color: var(--tio-muted);
+    white-space: nowrap;
   }
+
   .key-value-value {
-    max-width: 140px;
+    flex: 1;
+    min-width: 0;
     font-size: 12px;
+    color: var(--tio-text-strong);
     text-align: right;
+    overflow-wrap: anywhere;
+
     .key-value-string {
-      line-height: 24px;
+      line-height: 20px;
     }
+
     .key-value-boolean {
-      height: 24px;
-      font-size: 0;
-    }
-  }
-}
-
-@media (max-width: 900px) {
-  .key-value-item {
-    gap: 12px;
-
-    .key-value-label {
-      flex: 0 0 auto;
-      margin-right: 0;
-      white-space: nowrap;
-    }
-
-    .key-value-value {
-      flex: 1;
-      max-width: none;
-      min-width: 0;
-      overflow-wrap: anywhere;
+      display: inline-flex;
+      align-items: center;
+      height: 20px;
     }
   }
 }

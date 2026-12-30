@@ -224,11 +224,13 @@
 
 <script setup>
 import { computed, h, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
+import { useStore } from "vuex";
 import dayjs from "dayjs";
 import isEqual from "lodash/isEqual";
 import { ElMessageBox } from "element-plus";
 import { useI18n } from "vue-i18n";
 import { genClientToken, genConnectedCallbackToken } from "@/utils/generators";
+import { resolveThingProtocol } from "@/utils/protocol";
 import MqttPublish from "@/components/thing/MqttPublishForThingView.vue";
 import JSONEditor from "../common/JSONEditor.vue";
 import useThingsAndShadows from "@/reactives/useThingsAndShadows";
@@ -239,6 +241,7 @@ import { TSCE_MQTT } from "@/utils/event";
 import useThingEvent from "@/reactives/useThingEvent";
 
 const emit = defineEmits(["call"]);
+const store = useStore();
 const { t } = useI18n();
 const isMobile = useMediaQuery("(max-width: 900px)");
 const ccbt = shallowRef("");
@@ -405,22 +408,33 @@ const handleDoneMqttPublish = (err) => {
   if (!err) handleCloseMqttPublish();
 };
 const showSetReportedForm = (config) => {
+  const thingId = currentShadow.value.thingId;
+  const protocol = resolveThingProtocol(
+    thingId,
+    store.state.app.things,
+    store.state.app.tioConfig
+  );
   ccbt.value = "";
   selectConnection(config);
   mqttPublishConnConf.value = config;
   mqttPublishTitle.value = "Set Reported";
-  mqttPublishTopic.value = `$iothub/things/${currentShadow.value.thingId}/shadows/name/default/update`;
-  mqttPublishPayload.value = JSON.stringify(
-    {
-      state: {
-        reported: {},
+  if (protocol === "simple") {
+    mqttPublishTopic.value = `tio/${thingId}/up/shadow_update`;
+    mqttPublishPayload.value = JSON.stringify({ state: {} }, null, 2);
+  } else {
+    mqttPublishTopic.value = `$iothub/things/${thingId}/shadows/name/default/update`;
+    mqttPublishPayload.value = JSON.stringify(
+      {
+        state: {
+          reported: {},
+        },
+        clientToken: genClientToken(),
+        version: 0,
       },
-      clientToken: genClientToken(),
-      version: 0,
-    },
-    null,
-    2
-  );
+      null,
+      2
+    );
+  }
   mqttPublishPaytype.value = "JSON";
   isMqttPublishShown.value = true;
 };
@@ -495,14 +509,17 @@ onSomethingStatusChange(({ thingId, type, about }) => {
   width: 100%;
   height: 100%;
   min-height: 0;
-  background: transparent;
+  border: 1px solid var(--tio-border);
+  border-radius: var(--tio-radius-lg);
+  background: var(--tio-surface);
+  overflow: hidden;
 
   .shadow-state-card-header {
     display: flex;
     justify-content: space-between;
     align-items: center;
     gap: 12px;
-    padding: 10px 14px;
+    padding: 12px 16px;
     border-bottom: 1px solid var(--tio-border);
 
     .shadow-state-card-head-left {
@@ -606,7 +623,7 @@ onSomethingStatusChange(({ thingId, type, about }) => {
     align-items: center;
     flex-wrap: wrap;
     gap: 8px;
-    padding: 8px 14px;
+    padding: 8px 16px;
     border-bottom: 1px solid var(--tio-border);
 
     .prop-filter-input {
@@ -638,7 +655,7 @@ onSomethingStatusChange(({ thingId, type, about }) => {
     display: grid;
     grid-template-columns: minmax(140px, 1.1fr) minmax(0, 1.2fr) minmax(0, 1.2fr) 36px;
     gap: 12px;
-    padding: 8px 14px;
+    padding: 8px 16px;
     border-bottom: 1px solid var(--tio-border);
     background: var(--tio-surface-soft);
     color: var(--tio-muted);
@@ -655,6 +672,7 @@ onSomethingStatusChange(({ thingId, type, about }) => {
 
     &.is-delta {
       background: var(--tio-warning-soft);
+      box-shadow: inset 3px 0 0 var(--tio-warning);
     }
   }
 
@@ -663,7 +681,12 @@ onSomethingStatusChange(({ thingId, type, about }) => {
     grid-template-columns: minmax(140px, 1.1fr) minmax(0, 1.2fr) minmax(0, 1.2fr) 36px;
     align-items: center;
     gap: 12px;
-    padding: 10px 14px;
+    padding: 11px 16px;
+    transition: background-color 0.14s ease;
+
+    &:hover {
+      background: var(--tio-surface-soft);
+    }
   }
 
   .prop-key-cell {
@@ -778,7 +801,7 @@ onSomethingStatusChange(({ thingId, type, about }) => {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
     gap: 10px;
-    padding: 0 14px 12px;
+    padding: 0 16px 12px;
   }
 
   .prop-expanded-block {
@@ -845,7 +868,7 @@ onSomethingStatusChange(({ thingId, type, about }) => {
       flex-direction: column;
       align-items: stretch;
       gap: 8px;
-      padding: 10px 4px;
+      padding: 12px 14px;
 
       .shadow-state-card-head-left {
         justify-content: space-between;
@@ -862,7 +885,7 @@ onSomethingStatusChange(({ thingId, type, about }) => {
     }
 
     .shadow-prop-toolbar {
-      padding: 8px 4px;
+      padding: 8px 14px;
 
       .prop-filter-input {
         flex: 1;
@@ -879,7 +902,11 @@ onSomethingStatusChange(({ thingId, type, about }) => {
       grid-template-columns: minmax(0, 1fr) auto;
       align-items: start;
       gap: 6px 10px;
-      padding: 10px 6px;
+      padding: 12px 14px;
+
+      &:hover {
+        background: transparent;
+      }
     }
 
     .prop-key-cell {
@@ -907,14 +934,14 @@ onSomethingStatusChange(({ thingId, type, about }) => {
 
     .prop-mobile-label {
       display: inline-block;
-      flex: 0 0 58px;
+      flex: 0 0 48px;
       color: var(--tio-muted);
-      font-size: 11px;
-      line-height: 20px;
+      font-size: 12px;
+      line-height: 22px;
     }
 
     .prop-expanded {
-      padding: 0 6px 10px;
+      padding: 0 14px 12px;
     }
   }
 }

@@ -71,6 +71,9 @@
         >
       </div>
     </div>
+    <div v-if="effectiveEncoding === 'cbor'" class="mqtt-cbor-hint">
+      {{ $t('mqtt.cborHint') }}
+    </div>
     <div class="mqtt-publish-editor">
       <JSONEditor
         v-if="payloadLang === 'json'"
@@ -113,7 +116,9 @@
 
 <script setup>
 import { computed, onMounted, reactive, ref, shallowRef, watch } from "vue";
+import { useStore } from "vuex";
 import { getInitMeatModel } from "@/utils/mqtt";
+import { getDeployDefaultEncoding, resolveThingEncoding } from "@/utils/protocol";
 import { qosOptions } from "@/configs/tool";
 import useMqtt from "@/reactives/useMqtt";
 import MetaForm from "./MetaForm.vue";
@@ -121,6 +126,7 @@ import PublishTopicSuggestions from "./PublishTopicSuggestions.vue";
 import JSONEditor from "../common/JSONEditor.vue";
 import { useI18n } from 'vue-i18n';
 
+const store = useStore();
 const { t } = useI18n();
 
 const payloadOptions = ["Plaintext", "Base64", "JSON", "Hex"];
@@ -150,6 +156,17 @@ const hasMqtt5Props = ref(false);
 const isMetaFormShown = ref(false);
 const isTplsListShown = ref(false);
 const hasJSONError = ref(false);
+
+const effectiveEncoding = computed(() => {
+  if (props.connConfig?.userrole === "thing") {
+    return resolveThingEncoding(
+      props.connConfig?.username,
+      store.state.app.things,
+      store.state.app.tioConfig
+    );
+  }
+  return getDeployDefaultEncoding(store.state.app.tioConfig);
+});
 
 const getLabel = (item) => {
   return item.labelLocale ? t(item.labelLocale) : item.label
@@ -303,10 +320,13 @@ watch(
 
 <style scoped lang="scss">
 .mqtt-publish {
+  display: flex;
+  flex-direction: column;
   width: 100%;
   height: 100%;
 
   .mqtt-publish-header {
+    flex: 0 0 auto;
     height: 56px;
     font-size: 0;
     .mqtt-publish-metadata {
@@ -359,9 +379,20 @@ watch(
       }
     }
   }
+  .mqtt-cbor-hint {
+    flex: 0 0 auto;
+    padding: 4px 8px;
+    border-top: 1px solid var(--tio-border);
+    border-bottom: 1px solid var(--tio-border);
+    background: var(--tio-warning-soft);
+    color: var(--tio-warning);
+    font-size: 11.5px;
+    line-height: 1.4;
+  }
   .mqtt-publish-editor {
     position: relative;
-    height: calc(100% - 56px);
+    flex: 1;
+    min-height: 0;
     .mqtt-send-btn {
       position: absolute;
       bottom: 5px;

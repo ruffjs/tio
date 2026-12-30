@@ -7,6 +7,7 @@
       height="100%"
       size="small"
       style="width: 100%"
+      @row-click="viewThing"
     >
       <el-table-column fixed prop="thingId" :label="$t('things.thingId')" :min-width="isPhone ? 140 : 180">
         <template #default="scope">
@@ -14,7 +15,7 @@
             link
             type="primary"
             size="small"
-            @click.prevent="viewThing(scope.row)"
+            @click.stop.prevent="viewThing(scope.row)"
           >
             {{ scope.row.thingId }}
           </el-button></template
@@ -53,24 +54,6 @@
           formatTime(scope.row.createdAt)
         }}</template></el-table-column
       >
-      <el-table-column :fixed="isPhone ? false : 'right'" :label="$t('things.operations')" align="center" :min-width="isPhone ? 120 : 180">
-        <template #default="scope">
-          <el-button
-            link
-            type="primary"
-            size="small"
-            :disabled="scope.row.thingId === void 0"
-            @click.prevent="viewObject(scope.row, 'Raw Data', true)"
-          >
-            {{ $t("things.viewShadow") }}
-          </el-button>
-          <DeleteButton
-            :title="$t('things.deleteThingConfirm')"
-            :disabled="scope.row.thingId === void 0"
-            @confirm="deleteThing(scope.row)"
-          />
-        </template>
-      </el-table-column>
     </el-table>
 
     <div v-else class="thing-cards">
@@ -95,46 +78,16 @@
           <span>{{ $t('things.remoteAddress') }} · {{ row.remoteAddr || "-" }}</span>
           <span>{{ $t('things.lastConnectedTime') }} · {{ formatTime(row.connectedAt) }}</span>
         </div>
-        <div class="thing-card-actions" @click.stop>
-          <el-button
-            link
-            type="primary"
-            size="small"
-            :disabled="row.thingId === void 0"
-            @click.prevent="viewObject(row, 'Raw Data', true)"
-          >
-            {{ $t("things.viewShadow") }}
-          </el-button>
-          <DeleteButton
-            :title="$t('things.deleteThingConfirm')"
-            :disabled="row.thingId === void 0"
-            @confirm="deleteThing(row)"
-          />
-        </div>
       </div>
     </div>
   </div>
-  <ObjectViewer
-    :visible="!!objectToBeView"
-    :data="objectToBeView"
-    :type="titleOfViewer"
-    :as-tree="viewObjectAsTree"
-    @close="handleCloseViewer"
-  />
 </template>
 
 <script setup>
-import { computed, ref } from "vue";
 import { useRouter } from "vue-router";
 import dayjs from "dayjs";
 import useThingsAndShadows from "@/reactives/useThingsAndShadows";
-import ObjectViewer from "@/components/common/ObjectViewer.vue";
-import DeleteButton from "./DeleteButton.vue";
-import useObjectViewer from "@/reactives/useObjectViewer";
-import { diffState } from "@/utils/shadow";
-import useMqtt from "@/reactives/useMqtt";
 import useMediaQuery from "@/reactives/useMediaQuery";
-import { notifyDone } from "@/utils/layout";
 
 const isPhone = useMediaQuery("(max-width: 640px)");
 
@@ -142,41 +95,16 @@ const formatTime = (time) => {
   return time ? dayjs(time).format("YYYY-MM-DD HH:mm:ss") : "-";
 };
 
-const isSolved = (thing) => {
-  const { desired, reported } = thing.state || {};
-  return JSON.stringify(desired) === JSON.stringify(reported);
-};
-
 const props = defineProps({
   data: Array,
 });
 const router = useRouter();
-const { setCurrentShadow, delThing } = useThingsAndShadows();
-const { removeConnectionsByClientId } = useMqtt();
-const {
-  objectToBeView,
-  titleOfViewer,
-  viewObjectAsTree,
-  viewObject,
-  handleCloseViewer,
-} = useObjectViewer();
+const { setCurrentShadow } = useThingsAndShadows();
 
 const viewThing = (thing) => {
   if (thing.thingId) {
     setCurrentShadow({ ...thing, fromList: true });
     router.push(`/things/${thing.thingId}`);
-  }
-};
-
-const deleteThing = (thing) => {
-  if (thing.thingId) {
-    delThing(thing.thingId).then((ok) => {
-      if (ok) {
-        // console.log("deleted", thing.thingId);
-        removeConnectionsByClientId(thing.thingId);
-        notifyDone(`Delete ${thing.thingId}`);
-      }
-    });
   }
 };
 </script>
@@ -185,6 +113,10 @@ const deleteThing = (thing) => {
 .standard-thing-table {
   width: 100%;
   height: 100%;
+
+  :deep(.el-table__body tr) {
+    cursor: pointer;
+  }
 
   :deep(.el-table__body .el-table-fixed-column--left),
   :deep(.el-table__body .el-table-fixed-column--right) {
@@ -281,15 +213,6 @@ const deleteThing = (thing) => {
     color: var(--tio-muted);
     font-size: 12px;
     word-break: break-all;
-  }
-
-  .thing-card-actions {
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 12px;
-    padding-top: 6px;
-    border-top: 1px solid var(--tio-border);
   }
 }
 </style>

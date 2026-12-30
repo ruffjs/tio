@@ -74,14 +74,17 @@
 
 <script setup>
 import { computed, ref } from "vue";
+import { useStore } from "vuex";
 import MqttConnForm from "@/components/mqtt/MqttConnForm.vue";
 import MqttClientDetail from "@/components/mqtt/MqttClientDetail.vue";
 import SwitchSizeButton from "@/components/common/SwitchSizeButton.vue";
 import useMqtt from "@/reactives/useMqtt";
 import useLayout from "@/reactives/useLayout";
 import { getSuggestedTopicsForThing } from "@/utils/subs";
+import { resolveThingProtocol } from "@/utils/protocol";
 import { useI18n } from "vue-i18n";
 
+const store = useStore();
 const { t } = useI18n();
 const {
   connecting,
@@ -162,8 +165,13 @@ const handleCreateOrEditDone = (config, connectedToken) => {
   if (isForCreate) {
     selectConnection(config);
     if (config.userrole === "thing") {
+      const protocol = resolveThingProtocol(
+        config.username,
+        store.state.app.things,
+        store.state.app.tioConfig
+      );
       config.subscriptions = JSON.parse(
-        JSON.stringify(getSuggestedTopicsForThing(config.username, config))
+        JSON.stringify(getSuggestedTopicsForThing(config.username, protocol))
       );
       setConnConfig(config.id, config);
     }

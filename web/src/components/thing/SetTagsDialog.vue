@@ -1,13 +1,38 @@
 <template>
   <el-dialog
     :model-value="visible"
-    :title="t('things.setTags')"
-    width="480px"
+    width="500px"
     append-to-body
     destroy-on-close
     @close="emit('close')"
   >
-    <div class="tags-editor">
+    <template #header>
+      <div class="dialog-header-row">
+        <span class="dialog-header-title">{{ t('things.setTags') }}</span>
+        <div class="dialog-mode-switch" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="mode === 'form'"
+            :class="{ 'is-active': mode === 'form' }"
+            @click="mode = 'form'"
+          >
+            {{ t('things.modeForm') }}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="mode === 'api'"
+            :class="{ 'is-active': mode === 'api' }"
+            @click="mode = 'api'"
+          >
+            {{ t('things.modeApi') }}
+          </button>
+        </div>
+      </div>
+    </template>
+
+    <div v-if="mode === 'form'" class="tags-editor">
       <div v-for="(row, index) in rows" :key="index" class="tag-row">
         <el-input
           v-model="row.key"
@@ -61,11 +86,19 @@
       </el-button>
     </div>
 
+    <ApiRequestPreview
+      v-else
+      method="PUT"
+      :path="apiPath"
+      :body="apiBody"
+      :response="apiResponse"
+    />
+
     <template #footer>
       <div class="dialog-footer">
         <el-button @click="emit('close')">{{ t('common.cancel') }}</el-button>
         <el-button type="primary" :loading="submitting" @click="handleSubmit">
-          {{ t('common.confirm') }}
+          {{ mode === 'api' ? t('things.sendRequest') : t('common.confirm') }}
         </el-button>
       </div>
     </template>
@@ -73,10 +106,11 @@
 </template>
 
 <script setup>
-import { ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import { ElMessage } from "element-plus";
 import { useI18n } from "vue-i18n";
 import { setShadowTags } from "@/apis";
+import ApiRequestPreview from "@/components/thing/ApiRequestPreview.vue";
 import { notifyThingStateChange, TSCE_HTTP } from "@/utils/event";
 
 const emit = defineEmits(["close", "done"]);
@@ -94,7 +128,39 @@ const props = defineProps({
 
 const { t } = useI18n();
 const submitting = ref(false);
+const mode = ref("form");
+const apiResponse = ref(null);
 const rows = ref([]);
+
+const apiPath = computed(
+  () => `/api/v1/things/${encodeURIComponent(props.thingId)}/shadows/tags`
+);
+
+const buildTagsPayloadPreview = () => {
+  const tags = {};
+  for (const row of rows.value) {
+    const key = String(row.key || "").trim();
+    if (!key) continue;
+    if (row.type === "boolean") {
+      tags[key] = Boolean(row.boolValue);
+    } else if (row.type === "number") {
+      const trimmed = String(row.value).trim();
+      const num = Number(trimmed);
+      tags[key] = trimmed && !Number.isNaN(num) ? num : trimmed;
+    } else if (row.type === "json") {
+      try {
+        tags[key] = JSON.parse(String(row.value).trim() || "null");
+      } catch (_err) {
+        tags[key] = String(row.value);
+      }
+    } else {
+      tags[key] = String(row.value);
+    }
+  }
+  return tags;
+};
+
+const apiBody = computed(() => ({ tags: buildTagsPayloadPreview() }));
 
 const makeEmptyRow = () => ({
   key: "",
@@ -131,6 +197,8 @@ watch(
   () => [props.visible, props.initialTag],
   () => {
     if (!props.visible) return;
+    mode.value = "form";
+    apiResponse.value = null;
     if (props.initialTag?.key) {
       rows.value = [makeRowFromTag(props.initialTag)];
     } else {
@@ -185,14 +253,36 @@ const handleSubmit = async () => {
   }
 
   submitting.value = true;
+  const startedAt = performance.now();
   try {
-    await setShadowTags(props.thingId, payload);
+    const res = await setShadowTags(props.thingId, payload);
+    const elapsedMs = Math.round(performance.now() - startedAt);
     notifyThingStateChange(props.thingId, TSCE_HTTP, { method: "put" });
-    ElMessage.success(t("common.success"));
     emit("done");
-    emit("close");
+    if (mode.value === "api") {
+      apiResponse.value = {
+        ok: true,
+        elapsedMs,
+        text: JSON.stringify(res ?? { code: 200 }, null, 2),
+      };
+    } else {
+      ElMessage.success(t("common.success"));
+      emit("close");
+    }
   } catch (error) {
-    console.error("set tags failed", error);
+    const elapsedMs = Math.round(performance.now() - startedAt);
+    if (mode.value === "api") {
+      const errPayload =
+        error?.response?.data ??
+        (error instanceof Error ? { error: error.message } : error);
+      apiResponse.value = {
+        ok: false,
+        elapsedMs,
+        text: JSON.stringify(errPayload, null, 2),
+      };
+    } else {
+      console.error("set tags failed", error);
+    }
   } finally {
     submitting.value = false;
   }
@@ -200,6 +290,47 @@ const handleSubmit = async () => {
 </script>
 
 <style scoped lang="scss">
+.dialog-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-right: 28px;
+}
+
+.dialog-header-title {
+  color: var(--tio-text-strong);
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.dialog-mode-switch {
+  display: inline-flex;
+  padding: 2px;
+  border: 1px solid var(--tio-border);
+  border-radius: var(--tio-radius);
+  background: var(--tio-surface-soft);
+  flex: 0 0 auto;
+
+  button {
+    padding: 2px 9px;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--tio-muted);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
+
+    &.is-active {
+      background: var(--tio-surface);
+      color: var(--tio-text-strong);
+    }
+  }
+}
+
 .tags-editor {
   display: flex;
   flex-direction: column;

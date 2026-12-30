@@ -81,28 +81,6 @@
           </template>
         </el-table-column>
       </template>
-      <el-table-column
-        :fixed="isPhone ? false : 'right'"
-        label="Operations"
-        align="center"
-        :min-width="isPhone ? 120 : (withId ? 260 : 80)"
-      >
-        <template #default="scope">
-          <el-button
-            link
-            type="primary"
-            size="small"
-            @click.prevent="viewObject(scope.row, 'Raw Data', true)"
-          >
-            {{ $t('things.viewShadow') }}
-          </el-button>
-          <DeleteButton
-            :title="$t('things.deleteThingConfirm')"
-            v-if="withId"
-            @confirm="deleteThing(scope.row)"
-          />
-        </template>
-      </el-table-column>
     </el-table>
   </div>
   <ObjectViewer
@@ -120,11 +98,8 @@ import { useRouter } from "vue-router";
 import dayjs from "dayjs";
 import useThingsAndShadows from "@/reactives/useThingsAndShadows";
 import ObjectViewer from "@/components/common/ObjectViewer.vue";
-import DeleteButton from "./DeleteButton.vue";
 import useObjectViewer from "@/reactives/useObjectViewer";
-import useMqtt from "@/reactives/useMqtt";
 import useMediaQuery from "@/reactives/useMediaQuery";
-import { notifyDone } from "@/utils/layout";
 
 const isPhone = useMediaQuery("(max-width: 640px)");
 
@@ -138,8 +113,7 @@ const props = defineProps({
 const router = useRouter();
 const withId = ref(true);
 const columns = ref([]);
-const { delThing, setCurrentShadow } = useThingsAndShadows();
-const { removeConnectionsByClientId } = useMqtt();
+const { setCurrentShadow } = useThingsAndShadows();
 const {
   objectToBeView,
   titleOfViewer,
@@ -152,18 +126,6 @@ const viewThing = (thing) => {
   if (thing.thingId) {
     setCurrentShadow({ fromList: true });
     router.push(`/things/${thing.thingId}`);
-  }
-};
-
-const deleteThing = (thing) => {
-  if (thing.thingId) {
-    delThing(thing.thingId).then((ok) => {
-      if (ok) {
-        // console.log("deleted", thing.thingId);
-        removeConnectionsByClientId(thing.thingId);
-        notifyDone(`Delete ${thing.thingId}`);
-      }
-    });
   }
 };
 

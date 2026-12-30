@@ -25,6 +25,8 @@
     "resizeToDefaultHeight": "调整为默认高度",
     "resizeToMaximumHeight": "调整为最大高度",
     "example": "示例",
+    "copied": "已复制",
+    "more": "更多",
     "total": "总计"
   },
   "nav": {
@@ -114,7 +116,9 @@
     "allStatus": "全部状态",
     "sqlMode": "SQL 查询",
     "simpleMode": "简易筛选",
+    "deleteThing": "删除设备",
     "deleteThingConfirm": "确认删除该设备？",
+    "deleteThingConfirmWithId": "确认删除设备「{id}」？此操作不可撤销。",
     "kickOutConfirm": "确认将设备「{id}」踢下线？",
     "viewInBroker": "在 Broker 中查看连接",
     "noDeltaTitle": "无差异",
@@ -220,6 +224,11 @@
     "editDesiredProp": "编辑期望值",
     "objectSummary": "{n} 个字段",
     "arraySummary": "{n} 项",
+    "modeForm": "表单",
+    "modeApi": "API",
+    "copyCurl": "复制 curl",
+    "requestBody": "请求体",
+    "sendRequest": "发送请求",
     "querySuggestions": {
       "selectAll": "查询所有",
       "sortByCreated": "按创建时间排序",
@@ -380,7 +389,9 @@
     "createClientConfirm": "当前还没有匹配的 MQTT 客户端，是否创建一个？",
     "connectClientConfirm": "当前没有已连接的匹配客户端，是否连接第一个匹配的客户端？",
     "subscribeSuggestedAfterConnect": "连接成功后会自动订阅所有推荐主题。",
-    "create": "创建"
+    "create": "创建",
+    "cborHint": "当前使用 CBOR 编码，Web MQTT 客户端仅发送文本/JSON，设备或服务端可能无法解码。",
+    "suggestedTemplates": "建议主题模板"
   },
   "login": {
     "title": "登录",

@@ -138,20 +138,22 @@ watch(
 <style scoped lang="scss">
 .shadow-tags-card {
   width: 100%;
-  padding: 10px 16px;
-  background: transparent;
+  padding: 12px 16px;
+  border: 1px solid var(--tio-border);
+  border-radius: var(--tio-radius-lg);
+  background: var(--tio-surface);
 
   .shadow-tags-card-header {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    margin-bottom: 8px;
+    margin-bottom: 10px;
 
     > span {
       color: var(--tio-text-strong);
       font-size: 13px;
-      font-weight: 750;
-      letter-spacing: 0.02em;
+      font-weight: 650;
+      letter-spacing: 0.01em;
     }
   }
 
@@ -222,7 +224,7 @@ watch(
 
 @media (max-width: 640px) {
   .shadow-tags-card {
-    padding: 8px 4px;
+    padding: 12px 14px;
   }
 }
 </style>

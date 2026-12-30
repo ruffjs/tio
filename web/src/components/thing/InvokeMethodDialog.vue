@@ -1,12 +1,38 @@
 <template>
   <el-dialog
     :model-value="visible"
-    :title="t('things.requestDirectMethod')"
     width="560px"
     append-to-body
     destroy-on-close
     @close="emit('close')"
   >
+    <template #header>
+      <div class="dialog-header-row">
+        <span class="dialog-header-title">{{ t('things.requestDirectMethod') }}</span>
+        <div class="dialog-mode-switch" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="mode === 'form'"
+            :class="{ 'is-active': mode === 'form' }"
+            @click="mode = 'form'"
+          >
+            {{ t('things.modeForm') }}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="mode === 'api'"
+            :class="{ 'is-active': mode === 'api' }"
+            @click="mode = 'api'"
+          >
+            {{ t('things.modeApi') }}
+          </button>
+        </div>
+      </div>
+    </template>
+
+    <template v-if="mode === 'form'">
     <el-form
       :model="form"
       label-position="top"
@@ -61,6 +87,15 @@
       </div>
       <pre class="invoke-result-body">{{ result.text }}</pre>
     </div>
+    </template>
+
+    <ApiRequestPreview
+      v-else
+      method="POST"
+      :path="apiPath"
+      :body="apiBody"
+      :response="result"
+    />
 
     <template #footer>
       <div class="dialog-footer">
@@ -71,7 +106,7 @@
           :disabled="hasJSONError || !form.name.trim()"
           @click="handleSubmit"
         >
-          {{ t('things.invoke') }}
+          {{ mode === 'api' ? t('things.sendRequest') : t('things.invoke') }}
         </el-button>
       </div>
     </template>
@@ -79,11 +114,12 @@
 </template>
 
 <script setup>
-import { reactive, ref, watch } from "vue";
+import { computed, reactive, ref, watch } from "vue";
 import { ElMessage } from "element-plus";
 import { useI18n } from "vue-i18n";
 import { invokeDirectMethod } from "@/apis";
 import JSONEditor from "@/components/common/JSONEditor.vue";
+import ApiRequestPreview from "@/components/thing/ApiRequestPreview.vue";
 import { notifyThingStateChange, TSCE_HTTP } from "@/utils/event";
 
 const RECENT_KEY = "$tiopg/recent-methods";
@@ -100,6 +136,7 @@ const props = defineProps({
 
 const { t } = useI18n();
 const submitting = ref(false);
+const mode = ref("form");
 const hasJSONError = ref(false);
 const recentMethods = ref([]);
 const result = ref(null);
@@ -107,6 +144,26 @@ const form = reactive({
   name: "",
   respTimeout: 10,
   data: "{}",
+});
+
+const apiPath = computed(() => {
+  const name = form.name.trim();
+  const seg = name ? encodeURIComponent(name) : "{methodName}";
+  return `/api/v1/things/${encodeURIComponent(props.thingId)}/methods/${seg}`;
+});
+
+const apiBody = computed(() => {
+  let data = {};
+  try {
+    const trimmed = String(form.data || "").trim();
+    data = trimmed ? JSON.parse(trimmed) : {};
+  } catch (_err) {
+    data = {};
+  }
+  return {
+    respTimeout: Number(form.respTimeout || 0),
+    data,
+  };
 });
 
 const loadRecentMethods = () => {
@@ -133,6 +190,7 @@ watch(
   (visible) => {
     if (!visible) return;
     loadRecentMethods();
+    mode.value = "form";
     result.value = null;
     hasJSONError.value = false;
     form.name = "";
@@ -175,10 +233,13 @@ const handleSubmit = async () => {
     emit("done");
   } catch (error) {
     const elapsedMs = Math.round(performance.now() - startedAt);
+    const errPayload =
+      error?.response?.data ??
+      (error instanceof Error ? { error: error.message } : error);
     result.value = {
       ok: false,
       elapsedMs,
-      text: JSON.stringify(error?.response?.data || error?.message || error, null, 2),
+      text: JSON.stringify(errPayload, null, 2),
     };
   } finally {
     submitting.value = false;
@@ -187,6 +248,47 @@ const handleSubmit = async () => {
 </script>
 
 <style scoped lang="scss">
+.dialog-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-right: 28px;
+}
+
+.dialog-header-title {
+  color: var(--tio-text-strong);
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.dialog-mode-switch {
+  display: inline-flex;
+  padding: 2px;
+  border: 1px solid var(--tio-border);
+  border-radius: var(--tio-radius);
+  background: var(--tio-surface-soft);
+  flex: 0 0 auto;
+
+  button {
+    padding: 2px 9px;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--tio-muted);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
+
+    &.is-active {
+      background: var(--tio-surface);
+      color: var(--tio-text-strong);
+    }
+  }
+}
+
 .invoke-form {
   :deep(.el-form-item) {
     margin-bottom: 14px;

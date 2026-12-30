@@ -31,7 +31,7 @@
               v-model.trim="form.topic"
               :disabled="form.keep"
               type="textarea"
-              placeholder="$iothub/things/#"
+              :placeholder="topicPlaceholder"
               size="small"
             >
             </el-input>
@@ -41,17 +41,41 @@
                 size="small"
                 plain
                 @click="toggleTplsCardVisable"
-                >Suggestions</el-button
+                >{{ $t('mqtt.suggestions') }}</el-button
               >
             </div>
             <div v-if="isTplsCardVisable" class="mqtt-tpls-list">
+              <div class="mqtt-tpls-head">
+                <div v-if="canSwitchProtocol" class="proto-switch" role="tablist">
+                  <button
+                    type="button"
+                    role="tab"
+                    :aria-selected="serverProtocol === 'simple'"
+                    :class="{ 'is-active': serverProtocol === 'simple' }"
+                    @click="serverProtocol = 'simple'"
+                  >
+                    simple
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    :aria-selected="serverProtocol === 'legacy'"
+                    :class="{ 'is-active': serverProtocol === 'legacy' }"
+                    @click="serverProtocol = 'legacy'"
+                  >
+                    legacy
+                  </button>
+                </div>
+                <el-tag v-else size="small" effect="plain">{{ effectiveProtocol }}</el-tag>
+              </div>
               <div
-                v-for="t in topics"
+                v-for="item in topics"
+                :key="item.topic"
                 class="mqtt-tpls-item"
-                @click="handleSelectTopic(t)"
+                @click="handleSelectTopic(item)"
               >
-                <el-tag class="mqtt-tpls-name">{{ t.name }}</el-tag>
-                <span class="mqtt-tpls-code">{{ t.topic }}</span>
+                <el-tag class="mqtt-tpls-name">{{ item.name }}</el-tag>
+                <span class="mqtt-tpls-code">{{ item.topic }}</span>
               </div>
             </div>
           </el-form-item>
@@ -139,11 +163,14 @@
 
 <script setup>
 import { computed, ref, reactive, watch } from "vue";
+import { useStore } from "vuex";
 import { qosOptions } from "@/configs/tool";
-import { serverSubTopics, thingSubTopics } from "@/utils/subs";
+import { getSubTopics } from "@/utils/subs";
+import { getDeployProtocolMode, resolveThingProtocol } from "@/utils/protocol";
 import useLayout from "@/reactives/useLayout";
 import { useI18n } from 'vue-i18n';
 
+const store = useStore();
 const { t } = useI18n();
 
 const formLabelWidth = "80px";
@@ -177,16 +204,29 @@ const form = reactive({ ...initModel });
 const isEdit = computed(() => formData.value !== null);
 const isCreate = computed(() => formData.value === null);
 const isThing = computed(() => connConfig.value?.userrole === "thing");
-const topics = computed(() => {
+const deployMode = computed(() => getDeployProtocolMode(store.state.app.tioConfig));
+const serverProtocol = ref("simple");
+const canSwitchProtocol = computed(() => !isThing.value && deployMode.value === "dual");
+const effectiveProtocol = computed(() => {
   if (isThing.value) {
-    return thingSubTopics.map(({ name, topicResolver }) => ({
-      name,
-      topic: topicResolver({ thingId: connConfig.value?.username }),
-    }));
+    return resolveThingProtocol(
+      connConfig.value?.username,
+      store.state.app.things,
+      store.state.app.tioConfig
+    );
   }
-  return serverSubTopics.map(({ name, topicResolver }) => ({
+  if (deployMode.value === "dual") return serverProtocol.value;
+  return deployMode.value;
+});
+const topicPlaceholder = computed(() =>
+  effectiveProtocol.value === "simple" ? "tio/+/down/+" : "$iothub/things/#"
+);
+const topics = computed(() => {
+  const role = isThing.value ? "thing" : "server";
+  const targetId = isThing.value ? connConfig.value?.username : "+";
+  return getSubTopics(role, effectiveProtocol.value).map(({ name, topicResolver }) => ({
     name,
-    topic: topicResolver({ thingId: "+" }),
+    topic: topicResolver({ thingId: targetId }),
   }));
 });
 
@@ -292,6 +332,38 @@ watch(
         border: 1px solid var(--tio-border);
         box-shadow: none;
         z-index: 100;
+
+        .mqtt-tpls-head {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          padding: 4px 0 6px;
+          border-bottom: 1px solid var(--tio-border);
+        }
+
+        .proto-switch {
+          display: inline-flex;
+          padding: 2px;
+          border: 1px solid var(--tio-border);
+          border-radius: var(--tio-radius);
+          background: var(--tio-surface-soft);
+
+          button {
+            padding: 1px 8px;
+            border: 0;
+            border-radius: 4px;
+            background: transparent;
+            color: var(--tio-muted);
+            font-size: 11px;
+            font-weight: 600;
+            cursor: pointer;
+
+            &.is-active {
+              background: var(--tio-surface);
+              color: var(--tio-text-strong);
+            }
+          }
+        }
 
         .mqtt-tpls-item {
           line-height: 24px;

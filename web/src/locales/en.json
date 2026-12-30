@@ -21,7 +21,9 @@
     "text": "Text",
     "resizeToDefaultHeight": "Resize to default height",
     "resizeToMaximumHeight": "Resize to maximum height",
-    "example": "Example"
+    "example": "Example",
+    "copied": "Copied",
+    "more": "More"
   },
   "nav": {
     "logOut": "Log Out",
@@ -110,7 +112,9 @@
     "allStatus": "All status",
     "sqlMode": "SQL",
     "simpleMode": "Simple",
+    "deleteThing": "Delete Thing",
     "deleteThingConfirm": "Are you sure to delete this Thing?",
+    "deleteThingConfirmWithId": "Delete thing \"{id}\"? This action cannot be undone.",
     "kickOutConfirm": "Disconnect thing \"{id}\" now?",
     "viewInBroker": "View connection in Broker",
     "noDeltaTitle": "No Delta",
@@ -216,6 +220,11 @@
     "editDesiredProp": "Edit desired",
     "objectSummary": "{n} keys",
     "arraySummary": "{n} items",
+    "modeForm": "Form",
+    "modeApi": "API",
+    "copyCurl": "Copy curl",
+    "requestBody": "Request Body",
+    "sendRequest": "Send",
     "querySuggestions": {
       "selectAll": "SELECT All",
       "sortByCreated": "Sort By Created Time",
@@ -376,7 +385,9 @@
     "createClientConfirm": "No matching client yet, would you like to create one?",
     "connectClientConfirm": "No connected matching client yet, would you like to connect the first one of matching clients?",
     "subscribeSuggestedAfterConnect": "It will subscribe all suggested topics after connected.",
-    "create": "Create"
+    "create": "Create",
+    "cborHint": "CBOR encoding is active; the web MQTT client only sends text/JSON payloads.",
+    "suggestedTemplates": "Suggested Topic Templates"
   },
   "login": {
     "title": "Login",

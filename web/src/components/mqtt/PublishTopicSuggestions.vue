@@ -2,15 +2,39 @@
   <el-drawer
     :model-value="visible"
     :size="drawerSize"
-    title="Suggested Topic Templates"
+    :title="t('mqtt.suggestedTemplates')"
     class="publish-topic-suggestions"
     modal-class="publish-topic-suggestions-mask"
     append-to-body
     @close="emit('close')"
   >
+    <div class="publish-topic-proto-bar">
+      <div v-if="canSwitchProtocol" class="proto-switch" role="tablist">
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="serverProtocol === 'simple'"
+          :class="{ 'is-active': serverProtocol === 'simple' }"
+          @click="serverProtocol = 'simple'"
+        >
+          simple
+        </button>
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="serverProtocol === 'legacy'"
+          :class="{ 'is-active': serverProtocol === 'legacy' }"
+          @click="serverProtocol = 'legacy'"
+        >
+          legacy
+        </button>
+      </div>
+      <el-tag v-else size="small" effect="plain">{{ effectiveProtocol }}</el-tag>
+    </div>
     <div class="publish-topic-suggestions-list">
       <div
         v-for="suggestion in suggestions"
+        :key="suggestion.code"
         class="publish-topic-suggestions-item"
         @click="handleSelect(suggestion)"
       >
@@ -25,8 +49,11 @@
 </template>
 
 <script setup>
-import { computed } from "vue";
-import { serverPubTopics, thingPubTopics } from "@/utils/subs";
+import { computed, ref } from "vue";
+import { useStore } from "vuex";
+import { useI18n } from "vue-i18n";
+import { getPubTopics } from "@/utils/subs";
+import { getDeployProtocolMode, resolveThingProtocol } from "@/utils/protocol";
 import useMediaQuery from "@/reactives/useMediaQuery";
 
 const emit = defineEmits(["close", "select"]);
@@ -37,17 +64,30 @@ const props = defineProps({
     required: true,
   },
 });
+const store = useStore();
+const { t } = useI18n();
 const isMobile = useMediaQuery("(max-width: 900px)");
 const drawerSize = computed(() =>
   isMobile.value ? "100%" : "calc(50vw - 250px)"
 );
 const isThing = computed(() => props.connConfig?.userrole === "thing");
-const suggestions = computed(() => {
+const deployMode = computed(() => getDeployProtocolMode(store.state.app.tioConfig));
+const serverProtocol = ref("simple");
+const canSwitchProtocol = computed(() => !isThing.value && deployMode.value === "dual");
+const effectiveProtocol = computed(() => {
   if (isThing.value) {
-    return thingPubTopics;
+    return resolveThingProtocol(
+      props.connConfig?.username,
+      store.state.app.things,
+      store.state.app.tioConfig
+    );
   }
-  return serverPubTopics;
+  if (deployMode.value === "dual") return serverProtocol.value;
+  return deployMode.value;
 });
+const suggestions = computed(() =>
+  getPubTopics(isThing.value ? "thing" : "server", effectiveProtocol.value)
+);
 
 const handleSelect = (suggestion) => {
   let thingId = "+";
@@ -64,6 +104,36 @@ const handleSelect = (suggestion) => {
 
 <style scoped lang="scss">
 .publish-topic-suggestions {
+  .publish-topic-proto-bar {
+    display: flex;
+    align-items: center;
+    margin-bottom: 10px;
+  }
+
+  .proto-switch {
+    display: inline-flex;
+    padding: 2px;
+    border: 1px solid var(--tio-border);
+    border-radius: var(--tio-radius);
+    background: var(--tio-surface-soft);
+
+    button {
+      padding: 2px 10px;
+      border: 0;
+      border-radius: 4px;
+      background: transparent;
+      color: var(--tio-muted);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+
+      &.is-active {
+        background: var(--tio-surface);
+        color: var(--tio-text-strong);
+      }
+    }
+  }
+
   .publish-topic-suggestions-list {
     width: 100%;
     height: auto;

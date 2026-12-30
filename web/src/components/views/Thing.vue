@@ -38,36 +38,65 @@
           <el-tooltip :content="$t('things.editThing')">
             <el-button icon="Edit" plain circle @click="editVisible = true" />
           </el-tooltip>
-          <el-tooltip :content="$t('nav.kickOut')">
-            <el-button v-if="shadow?.connected" type="danger" plain circle icon="RemoveFilled"
-              @click="handleKickOutSelected" />
-          </el-tooltip>
           <el-tooltip :content="$t('things.reloadData')">
             <el-button icon="RefreshRight" plain circle @click="refreshThingData" />
           </el-tooltip>
+          <el-dropdown trigger="click" popper-class="thing-more-dropdown" @command="handleMoreCommand">
+            <el-button icon="MoreFilled" plain circle :aria-label="$t('common.more')" />
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item v-if="shadow?.connected" command="kickOut" class="danger-menu-item">
+                  <el-icon><RemoveFilled /></el-icon>
+                  <span>{{ $t('nav.kickOut') }}</span>
+                </el-dropdown-item>
+                <el-dropdown-item command="delete" class="danger-menu-item">
+                  <el-icon><Delete /></el-icon>
+                  <span>{{ $t('things.deleteThing') }}</span>
+                </el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
         </div>
       </template>
       <template v-else>
         <div class="thing-summary-bar">
-          <div class="thing-summary-bar-left">
-            <el-button class="thing-back-button" link circle icon="Back" @click="handleBack2List" />
-            <h2 class="thing-mobile-id">{{ thingId }}</h2>
-            <span :class="['thing-status-pill', shadow?.connected ? 'connected' : '']">
-              <i></i>
-              {{ shadow?.connected ? $t('things.connected') : $t('things.disconnected') }}
-            </span>
-          </div>
+          <el-button class="thing-back-button" link circle icon="Back" @click="handleBack2List" />
+          <span
+            class="thing-status-dot"
+            :class="{ connected: shadow?.connected }"
+            :title="shadow?.connected ? $t('things.connected') : $t('things.disconnected')"
+            :aria-label="shadow?.connected ? $t('things.connected') : $t('things.disconnected')"
+          ></span>
+          <h2 class="thing-mobile-id">{{ thingId }}</h2>
           <div class="thing-summary-actions">
-            <el-button v-if="shadow?.connected" icon="Connection" plain circle
-              :aria-label="$t('things.viewInBroker')" @click="viewInBroker" />
-            <el-button icon="Edit" plain circle :aria-label="$t('things.editThing')" @click="editVisible = true" />
-            <el-button v-if="shadow?.connected" type="danger" plain circle icon="RemoveFilled"
-              :aria-label="$t('nav.kickOut')" @click="handleKickOutSelected" />
             <el-button icon="RefreshRight" plain circle :aria-label="$t('things.reloadData')"
               @click="refreshThingData" />
+            <el-dropdown trigger="click" popper-class="thing-more-dropdown" @command="handleMoreCommand">
+              <el-button icon="MoreFilled" plain circle :aria-label="$t('common.more')" />
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item command="edit">
+                    <el-icon><Edit /></el-icon>
+                    <span>{{ $t('things.editThing') }}</span>
+                  </el-dropdown-item>
+                  <el-dropdown-item v-if="shadow?.connected" command="broker">
+                    <el-icon><Connection /></el-icon>
+                    <span>{{ $t('things.viewInBroker') }}</span>
+                  </el-dropdown-item>
+                  <el-dropdown-item v-if="shadow?.connected" command="kickOut" divided class="danger-menu-item">
+                    <el-icon><RemoveFilled /></el-icon>
+                    <span>{{ $t('nav.kickOut') }}</span>
+                  </el-dropdown-item>
+                  <el-dropdown-item command="delete" :divided="!shadow?.connected" class="danger-menu-item">
+                    <el-icon><Delete /></el-icon>
+                    <span>{{ $t('things.deleteThing') }}</span>
+                  </el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
           </div>
         </div>
-        <div v-if="thing.remoteAddr || thing.version" class="thing-meta-strip">
+        <div v-if="thing.remoteAddr || thing.version" class="thing-meta-strip is-mobile-meta">
           <span v-if="thing.remoteAddr" class="thing-meta-chip">
             <el-icon><Location /></el-icon>
             {{ thing.remoteAddr }}
@@ -97,13 +126,15 @@
             </el-icon>
           </button>
           <h3 v-else>{{ $t('things.basicInfo') }}</h3>
-          <KeyValueDisplayer v-if="!isMobile || basicInfoOpen" :data="metaData" :fields="metaFields" />
+          <div v-if="!isMobile || basicInfoOpen" :class="{ 'thing-basic-body': isMobile }">
+            <KeyValueDisplayer :data="metaData" :fields="metaFields" />
+          </div>
         </section>
 
-        <section class="thing-side-section">
+        <section class="thing-side-section" :class="{ 'is-action-only': isMobile }">
           <h3 v-if="!isMobile">{{ $t('things.actions') }}</h3>
           <div class="thing-action-stack">
-            <el-button icon="TopRight" @click="invokeVisible = true" block>
+            <el-button class="thing-method-btn" icon="TopRight" @click="invokeVisible = true" block>
               {{ $t('things.requestDirectMethod') }}
             </el-button>
             <MqttClients v-if="!isMobile" />
@@ -161,6 +192,7 @@ import { useI18n } from "vue-i18n";
 import { getThing, kickOutClient, patchThing, setShadowTags } from "@/apis";
 import useThingsAndShadows from "@/reactives/useThingsAndShadows";
 import useMediaQuery from "@/reactives/useMediaQuery";
+import useMqtt from "@/reactives/useMqtt";
 import { createMetaFields } from "@/configs/thing";
 import KeyValueDisplayer from "@/components/common/KeyValueDisplayer.vue";
 import ShadowTags from "@/components/thing/ShadowTags.vue";
@@ -196,7 +228,9 @@ const {
   setCurrentShadow,
   updateCurrentShadow,
   updateThings,
+  delThing,
 } = useThingsAndShadows();
+const { removeConnectionsByClientId } = useMqtt();
 const { onSomethingStatusChange } = useThingEvent();
 const isFromList = ref(false);
 const thing = reactive({});
@@ -305,7 +339,10 @@ onSomethingStatusChange(async ({ thingId: eventThingId, type, about }) => {
         break;
     }
   } else if (eventThingId === "*" && type === TSCE_MSGO) {
-    if (about.topic.startsWith(`$iothub/things/${thingId.value}/`)) {
+    if (
+      about.topic.startsWith(`$iothub/things/${thingId.value}/`) ||
+      about.topic.startsWith(`tio/${thingId.value}/`)
+    ) {
       await nextTick();
       updateCurrentShadow();
     }
@@ -339,6 +376,41 @@ const handleKickOutSelected = async () => {
   }
 };
 
+const handleMoreCommand = (command) => {
+  if (command === "edit") {
+    editVisible.value = true;
+  } else if (command === "broker") {
+    viewInBroker();
+  } else if (command === "kickOut") {
+    handleKickOutSelected();
+  } else if (command === "delete") {
+    handleDeleteThing();
+  }
+};
+
+const handleDeleteThing = async () => {
+  try {
+    await ElMessageBox.confirm(
+      t("things.deleteThingConfirmWithId", { id: thingId.value }),
+      t("common.confirmDelete"),
+      {
+        type: "warning",
+        confirmButtonText: t("common.delete"),
+        cancelButtonText: t("common.cancel"),
+        confirmButtonClass: "el-button--danger",
+      }
+    );
+  } catch (_err) {
+    return;
+  }
+  const ok = await delThing(thingId.value);
+  if (ok) {
+    removeConnectionsByClientId(thingId.value);
+    ElMessage.success(t("common.success"));
+    router.replace("/");
+  }
+};
+
 onMounted(() => {
   if (shadow.value?.fromList) isFromList.value = true;
   getBasicInfo();
@@ -359,26 +431,24 @@ onMounted(() => {
   .thing-summary {
     display: flex;
     justify-content: space-between;
-    align-items: flex-start;
-    gap: 18px;
-    margin-bottom: 12px;
-    padding: 0 2px 12px;
-    border-bottom: 1px solid var(--tio-line);
+    align-items: center;
+    gap: 16px;
+    margin-bottom: 14px;
+    padding: 2px 0 4px;
     background: transparent;
 
     .thing-summary-main {
       display: flex;
-      align-items: flex-start;
-      gap: 14px;
+      align-items: center;
+      gap: 12px;
       min-width: 0;
     }
 
     .thing-back-button {
-      width: 30px;
-      height: 30px;
-      margin-top: 2px;
-      border: 1px solid var(--tio-line);
-      background: var(--tio-surface-soft);
+      width: 32px;
+      height: 32px;
+      border: 1px solid var(--tio-border);
+      background: var(--tio-surface);
       flex: 0 0 auto;
     }
 
@@ -396,8 +466,8 @@ onMounted(() => {
         margin: 0;
         overflow: hidden;
         color: var(--tio-text-strong);
-        font-size: 20px;
-        font-weight: 750;
+        font-size: 19px;
+        font-weight: 700;
         line-height: 1.25;
         text-overflow: ellipsis;
         white-space: nowrap;
@@ -458,47 +528,58 @@ onMounted(() => {
 
     .thing-summary-actions {
       display: flex;
+      align-items: center;
       gap: 8px;
       flex: 0 0 auto;
+
+      :deep(.el-button.is-circle) {
+        width: 32px;
+        height: 32px;
+      }
+
+      :deep(.el-button + .el-button) {
+        margin-left: 0;
+      }
     }
   }
 
   .thing-workspace {
     display: grid;
     grid-template-columns: 300px minmax(0, 1fr);
-    gap: 16px;
+    gap: 14px;
     flex: 1;
     min-height: 0;
     overflow: hidden;
-    padding: 16px;
-    border-radius: var(--tio-radius-lg);
-    background: var(--tio-bg-elevated);
+    padding: 0;
+    background: transparent;
 
     .thing-sidebar {
       display: flex;
       flex-direction: column;
       gap: 12px;
       min-height: 0;
-      padding: 2px 16px 0 0;
-      border-right: 1px solid var(--tio-line);
+      padding: 0;
       overflow-y: auto;
     }
 
     .thing-side-section {
-      padding: 0 0 14px;
-      border-bottom: 1px solid var(--tio-line);
-      background: transparent;
+      padding: 14px 16px;
+      border: 1px solid var(--tio-border);
+      border-radius: var(--tio-radius-lg);
+      background: var(--tio-surface);
 
-      &:last-child {
-        border-bottom: 0;
+      &.is-action-only {
+        padding: 0;
+        border: 0;
+        background: transparent;
       }
 
       h3 {
-        margin: 0 0 12px;
+        margin: 0 0 10px;
         color: var(--tio-text-strong);
         font-size: 13px;
-        font-weight: 750;
-        letter-spacing: 0.02em;
+        font-weight: 650;
+        letter-spacing: 0.01em;
       }
 
       .thing-side-toggle {
@@ -506,54 +587,54 @@ onMounted(() => {
         align-items: center;
         justify-content: space-between;
         width: 100%;
-        padding: 4px 0;
+        padding: 0;
         border: 0;
         background: transparent;
         color: var(--tio-text-strong);
         font-size: 13px;
-        font-weight: 750;
-        letter-spacing: 0.02em;
+        font-weight: 650;
+        letter-spacing: 0.01em;
         cursor: pointer;
       }
 
-      :deep(.key-value-item) {
-        min-height: 30px;
-        margin-top: 0;
-        border-width: 0 0 1px;
-        border-radius: 0;
-        background: transparent;
-        padding: 4px 0;
-
-        &:last-child {
-          border-bottom: 0;
-        }
+      .thing-basic-body {
+        margin-top: 10px;
+        padding-top: 6px;
+        border-top: 1px solid var(--tio-border);
       }
     }
 
     .thing-action-stack {
       display: flex;
       flex-direction: column;
-      gap: 12px;
+      gap: 0;
 
       > .el-button {
         width: 100%;
         margin-left: 0;
+      }
+
+      .thing-method-btn {
+        min-height: 40px;
+        border-color: var(--tio-border);
+        background: var(--tio-surface);
+        font-weight: 500;
       }
     }
 
     .thing-shadow-panel {
       display: flex;
       flex-direction: column;
+      gap: 12px;
       min-width: 0;
       min-height: 0;
       overflow: hidden;
-      padding-left: 2px;
+      padding: 0;
       background: transparent;
 
       .thing-shadow-state {
         flex: 1;
         min-height: 0;
-        border-top: 1px solid var(--tio-line);
       }
     }
   }
@@ -566,16 +647,12 @@ onMounted(() => {
 
     .thing-summary {
       flex-direction: column;
-      gap: 12px;
+      align-items: stretch;
+      gap: 10px;
 
       .thing-summary-main {
-        flex-direction: column;
+        align-items: center;
         gap: 10px;
-      }
-
-      .thing-title-row {
-        align-items: flex-start;
-        flex-direction: column;
       }
 
       .thing-summary-actions {
@@ -591,17 +668,6 @@ onMounted(() => {
       .thing-shadow-panel {
         overflow: visible;
       }
-
-      .thing-sidebar {
-        padding-right: 0;
-        padding-bottom: 12px;
-        border-right: 0;
-        border-bottom: 1px solid var(--tio-line);
-      }
-
-      .thing-shadow-panel {
-        padding-left: 0;
-      }
     }
   }
 }
@@ -609,24 +675,11 @@ onMounted(() => {
 @media (max-width: 900px) {
   .thing-view {
     .thing-workspace {
-      .thing-side-section {
-        :deep(.key-value-item) {
-          gap: 12px;
-          align-items: flex-start;
+      gap: 10px;
 
-          .key-value-label {
-            flex: 0 0 auto;
-            margin-right: 0;
-            white-space: nowrap;
-          }
-
-          .key-value-value {
-            flex: 1;
-            max-width: none;
-            min-width: 0;
-            overflow-wrap: anywhere;
-          }
-        }
+      .thing-sidebar,
+      .thing-shadow-panel {
+        gap: 10px;
       }
     }
   }
@@ -637,33 +690,41 @@ onMounted(() => {
     .thing-summary {
       gap: 6px;
       margin-bottom: 10px;
-      padding: 0 0 8px;
+      padding: 0 0 10px;
 
       .thing-summary-bar {
         display: flex;
-        flex-wrap: wrap;
+        flex-wrap: nowrap;
         align-items: center;
-        justify-content: space-between;
         gap: 8px;
         width: 100%;
       }
 
-      .thing-summary-bar-left {
-        display: flex;
-        flex-wrap: wrap;
-        align-items: center;
-        gap: 8px;
-        flex: 1 1 auto;
-        min-width: 0;
+      .thing-status-dot {
+        width: 9px;
+        height: 9px;
+        flex: 0 0 auto;
+        border-radius: 50%;
+        background: var(--tio-muted);
+        box-shadow: 0 0 0 3px var(--tio-surface-soft);
+
+        &.connected {
+          background: var(--tio-success);
+          box-shadow: 0 0 0 3px var(--tio-success-soft);
+        }
       }
 
       .thing-mobile-id {
+        flex: 1;
+        min-width: 0;
         margin: 0;
+        overflow: hidden;
         color: var(--tio-text-strong);
         font-size: 16px;
         font-weight: 700;
         line-height: 1.25;
-        word-break: break-all;
+        text-overflow: ellipsis;
+        white-space: nowrap;
       }
 
       .thing-back-button {
@@ -671,23 +732,56 @@ onMounted(() => {
       }
 
       .thing-summary-actions {
-        margin-left: auto;
+        gap: 6px;
+        flex: 0 0 auto;
         justify-content: flex-end;
+
+        :deep(.el-button.is-circle) {
+          width: 32px;
+          height: 32px;
+        }
       }
 
-      .thing-meta-strip {
-        margin-top: 4px;
+      .thing-meta-strip.is-mobile-meta {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px 10px;
+        margin-top: 2px;
+        padding-left: 38px;
+      }
+
+      .thing-status-pill {
+        height: 22px;
+        padding: 0 8px;
+        font-size: 11px;
       }
     }
 
     .thing-workspace {
-      gap: 12px;
-      padding: 10px;
+      gap: 10px;
+      padding: 0;
 
       .thing-side-section {
-        padding: 0 0 10px;
+        padding: 12px 14px;
+
+        &.is-action-only {
+          padding: 0;
+        }
       }
     }
+  }
+}
+</style>
+
+<style lang="scss">
+.thing-more-dropdown .danger-menu-item {
+  color: var(--tio-danger);
+
+  &:hover,
+  &:focus {
+    background: var(--tio-danger-soft);
+    color: var(--tio-danger);
   }
 }
 </style>

@@ -199,7 +199,9 @@ onSomethingStatusChange(({ thingId, type, about }) => {
 <style scoped lang="scss">
 .thing-mqtt-clients {
   width: 100%;
-  margin-top: 4px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--tio-border);
   text-align: left;
 
   .thing-mqtt-clients-title {
@@ -208,9 +210,9 @@ onSomethingStatusChange(({ thingId, type, about }) => {
     justify-content: space-between;
     width: 100%;
     margin-bottom: 8px;
-    color: var(--tio-muted);
-    font-size: 13px;
-    font-weight: 700;
+    color: var(--tio-text-strong);
+    font-size: 12px;
+    font-weight: 650;
   }
 
   .thing-mqtt-count {
@@ -301,8 +303,7 @@ onSomethingStatusChange(({ thingId, type, about }) => {
   }
 
   .thing-mqtt-empty {
-    padding: 10px 0 2px;
-    border-top: 1px solid var(--tio-border);
+    padding: 4px 0 2px;
 
     p {
       margin: 0 0 10px;

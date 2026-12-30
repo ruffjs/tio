@@ -1,4 +1,5 @@
 import { suggestedSubTopics, suggestedPubTopics } from "@/configs/tool";
+import { simpleSubTopics, simplePubTopics } from "@/configs/mqtt-suggestions/simple-topics";
 
 import { genSubscriptionId } from "./generators";
 import { notifyDone, notifyFail, notifyWarn } from "./layout";
@@ -9,16 +10,40 @@ export const serverSubTopics = [];
 export const thingSubTopics = [];
 const suggestedTopicsForThing = [];
 
-export const getSuggestedTopicsForThing = (thingId) => {
-  return suggestedTopicsForThing.map(({ name, code, topicResolver }) => {
+const simpleServerPubTopics = simplePubTopics.filter((t) => t.forServer);
+const simpleThingPubTopics = simplePubTopics.filter((t) => t.forThing);
+const simpleServerSubTopics = simpleSubTopics.filter((t) => t.forServer);
+const simpleThingSubTopics = simpleSubTopics.filter((t) => t.forThing);
+const simpleSuggestedTopicsForThing = simpleSubTopics.filter(
+  (t) => t.forThing && t.suggested
+);
+
+export const getSuggestedTopicsForThing = (thingId, protocol = "legacy") => {
+  const list =
+    protocol === "simple" ? simpleSuggestedTopicsForThing : suggestedTopicsForThing;
+  return list.map(({ name, qos = 0, topicResolver }) => {
     return {
       id: genSubscriptionId(),
       name,
       keep: true,
-      opts: { qos: 0 },
+      opts: { qos },
       topic: topicResolver({ thingId }),
     };
   });
+};
+
+export const getSubTopics = (role, protocol = "legacy") => {
+  if (protocol === "simple") {
+    return role === "thing" ? simpleThingSubTopics : simpleServerSubTopics;
+  }
+  return role === "thing" ? thingSubTopics : serverSubTopics;
+};
+
+export const getPubTopics = (role, protocol = "legacy") => {
+  if (protocol === "simple") {
+    return role === "thing" ? simpleThingPubTopics : simpleServerPubTopics;
+  }
+  return role === "thing" ? thingPubTopics : serverPubTopics;
 };
 
 export const subscribeAll = ({ config, subMap, subscribe }) => {
