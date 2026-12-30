@@ -2,6 +2,8 @@ import dayjs from "dayjs";
 import store from "@/store";
 import { genDelegateId, genMessageId } from "@/utils/generators";
 import { convertPayloadByType, createClient } from "@/utils/mqtt";
+import { bytesToHex, decodeCbor } from "@/utils/cbor";
+import { getDeployDefaultEncoding, resolveThingEncoding } from "@/utils/protocol";
 import {
   TSCE_MQTO,
   TSCE_MQTT,
@@ -205,13 +207,55 @@ class MqttDelegate {
     }
     notifyDone("Disconnected");
   }
+  getEffectiveEncoding() {
+    if (this.role === "thing") {
+      return resolveThingEncoding(
+        this.thingId,
+        store.state.app.things,
+        store.state.app.tioConfig
+      );
+    }
+    return getDeployDefaultEncoding(store.state.app.tioConfig);
+  }
+
   onmessage(topic, payload, packet) {
     const { qos, retain, properties } = packet;
-    const convertPayload = convertPayloadByType(
-      payload,
-      this.receivedMsgType,
-      "receive"
-    );
+    let convertPayload;
+    let cborMeta = null;
+
+    if (typeof payload !== "string" && payload?.length > 0) {
+      const effectiveEncoding = this.getEffectiveEncoding();
+      const first = payload[0];
+      const looksLikeCborContainer =
+        (first >= 0xa0 && first <= 0xbf) || (first >= 0x80 && first <= 0x9f);
+      const shouldTryCbor =
+        effectiveEncoding === "cbor" ||
+        this.receivedMsgType === "CBOR" ||
+        (this.receivedMsgType === "Plaintext" && looksLikeCborContainer);
+
+      if (shouldTryCbor) {
+        try {
+          const decoded = decodeCbor(payload);
+          convertPayload = JSON.stringify(decoded, null, 2) ?? "null";
+          cborMeta = {
+            encoding: "cbor",
+            byteLength: payload.length,
+            rawHex: payload.length <= 8192 ? bytesToHex(payload) : "",
+          };
+        } catch (_err) {
+          // Fall back to standard conversion when payload is not valid CBOR.
+        }
+      }
+    }
+
+    if (convertPayload === undefined) {
+      convertPayload = convertPayloadByType(
+        payload,
+        this.receivedMsgType,
+        "receive"
+      );
+    }
+
     const receivedMessage = {
       id: genMessageId(),
       out: false,
@@ -221,6 +265,7 @@ class MqttDelegate {
       qos,
       retain,
       properties,
+      ...(cborMeta || {}),
     };
     this.push(receivedMessage);
   }
@@ -293,8 +338,16 @@ class MqttDelegate {
       return false;
     }
 
-    const args = [topic];
-    args.push(convertPayloadByType(payload, paytype || "JSON"));
+    const actualType = paytype || "JSON";
+    let wirePayload;
+    try {
+      wirePayload = convertPayloadByType(payload, actualType, "publish");
+    } catch (err) {
+      notifyFail(`Invalid ${actualType} payload: ${err?.message || err}`);
+      return false;
+    }
+
+    const args = [topic, wirePayload];
     if (opts) args.push(opts);
     args.push((err) => {
       if (err) {
@@ -305,12 +358,22 @@ class MqttDelegate {
           return notifyFail(err?.toString() || "Publishing failure");
         }
       }
+      const cborMeta =
+        actualType === "CBOR" && typeof wirePayload !== "string"
+          ? {
+              encoding: "cbor",
+              byteLength: wirePayload.length,
+              rawHex: wirePayload.length <= 8192 ? bytesToHex(wirePayload) : "",
+            }
+          : null;
       const message = {
+        id: genMessageId(),
         out: true,
         createAt: dayjs().format("YYYY-MM-DD HH:mm:ss:SSS"),
         topic,
         payload,
         ...(opts || {}),
+        ...(cborMeta || {}),
       };
       this.push(message);
       cb();

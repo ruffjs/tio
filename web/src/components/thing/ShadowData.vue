@@ -230,7 +230,7 @@ import isEqual from "lodash/isEqual";
 import { ElMessageBox } from "element-plus";
 import { useI18n } from "vue-i18n";
 import { genClientToken, genConnectedCallbackToken } from "@/utils/generators";
-import { resolveThingProtocol } from "@/utils/protocol";
+import { resolveThingEncoding, resolveThingProtocol } from "@/utils/protocol";
 import MqttPublish from "@/components/thing/MqttPublishForThingView.vue";
 import JSONEditor from "../common/JSONEditor.vue";
 import useThingsAndShadows from "@/reactives/useThingsAndShadows";
@@ -435,7 +435,12 @@ const showSetReportedForm = (config) => {
       2
     );
   }
-  mqttPublishPaytype.value = "JSON";
+  const encoding = resolveThingEncoding(
+    thingId,
+    store.state.app.things,
+    store.state.app.tioConfig
+  );
+  mqttPublishPaytype.value = encoding === "cbor" ? "CBOR" : "JSON";
   isMqttPublishShown.value = true;
 };
 

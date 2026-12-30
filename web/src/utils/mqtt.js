@@ -1,8 +1,11 @@
 import mqtt from "mqtt";
+import { Buffer } from "buffer";
 import store from "@/store";
 import { ElNotification } from "element-plus";
 import _ from "lodash";
 import dayjs from "dayjs";
+import { decodeCbor, encodeCbor } from "./cbor";
+import { notifyWarn } from "./layout";
 
 const getSSLFile = (sslPath) => {
   const { ca, cert, key } = sslPath;
@@ -172,10 +175,15 @@ export const convertPayloadByType = (value, type, way) => {
     try {
       JSON.parse(jsonValue);
     } catch (error) {
-      this.$message.warning(`${warnMessage} ${error.toString()}`);
+      notifyWarn(`${warnMessage} ${error.toString()}`);
     }
   };
   const genPublishPayload = (publishType, publishValue) => {
+    if (publishType === "CBOR") {
+      const trimmed = publishValue.trim();
+      const parsed = trimmed ? JSON.parse(trimmed) : {};
+      return Buffer.from(encodeCbor(parsed));
+    }
     if (publishType === "Base64" || publishType === "Hex") {
       const $type = publishType.toLowerCase();
       return Buffer.from(publishValue, $type);
@@ -186,6 +194,9 @@ export const convertPayloadByType = (value, type, way) => {
     return publishValue;
   };
   const genReceivePayload = (receiveType, receiveValue) => {
+    if (receiveType === "CBOR") {
+      return JSON.stringify(decodeCbor(receiveValue), null, 2);
+    }
     if (receiveType === "Base64" || receiveType === "Hex") {
       const $type = receiveType.toLowerCase();
       return receiveValue.toString($type);

@@ -1,6 +1,7 @@
 package codec
 
 import (
+	jsonv1 "encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -194,4 +195,114 @@ func TestJSONCompatibility(t *testing.T) {
 		var value any
 		require.Error(t, c.Unmarshal(input, &value))
 	}
+}
+
+func TestCBORMarshalJSONNumber(t *testing.T) {
+	c, err := New("cbor")
+	require.NoError(t, err)
+
+	t.Run("direct", func(t *testing.T) {
+		raw, err := c.Marshal(jsonv1.Number("42"))
+		require.NoError(t, err)
+		var got any
+		require.NoError(t, c.Unmarshal(raw, &got))
+		assert.Equal(t, uint64(42), got)
+	})
+
+	t.Run("nested_map_and_slice_no_mutation", func(t *testing.T) {
+		original := map[string]any{
+			"int":    jsonv1.Number("42"),
+			"neg":    jsonv1.Number("-7"),
+			"ts":     jsonv1.Number("1798595519123"),
+			"maxU64": jsonv1.Number("18446744073709551615"),
+			"float":  jsonv1.Number("1.5"),
+			"sci":    jsonv1.Number("1e3"),
+			"str":    "1.5",
+			"arr":    []any{jsonv1.Number("0.5"), jsonv1.Number("3"), "3"},
+		}
+		raw, err := c.Marshal(original)
+		require.NoError(t, err)
+
+		// Original caller value must not be mutated.
+		assert.Equal(t, jsonv1.Number("1.5"), original["float"])
+
+		var got map[string]any
+		require.NoError(t, c.Unmarshal(raw, &got))
+		assert.Equal(t, uint64(42), got["int"])
+		assert.Equal(t, int64(-7), got["neg"])
+		assert.Equal(t, uint64(1798595519123), got["ts"])
+		assert.Equal(t, uint64(18446744073709551615), got["maxU64"])
+		assert.Equal(t, float64(1.5), got["float"])
+		assert.Equal(t, float64(1000), got["sci"])
+		assert.Equal(t, "1.5", got["str"])
+		assert.Equal(t, []any{float64(0.5), uint64(3), "3"}, got["arr"])
+	})
+
+	t.Run("struct_and_pointer", func(t *testing.T) {
+		type req struct {
+			ID     string `cbor:"id"`
+			Method string `cbor:"method"`
+			Data   any    `cbor:"data"`
+		}
+		in := req{
+			ID:     "abc",
+			Method: "ping",
+			Data: map[string]any{
+				"x": jsonv1.Number("1.5"),
+				"n": jsonv1.Number("42"),
+				"s": "1.5",
+			},
+		}
+
+		for _, tc := range []struct {
+			name string
+			val  any
+		}{
+			{"value", in},
+			{"pointer", &in},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw, err := c.Marshal(tc.val)
+				require.NoError(t, err)
+
+				var got map[string]any
+				require.NoError(t, c.Unmarshal(raw, &got))
+				data, ok := got["data"].(map[string]any)
+				require.True(t, ok)
+				assert.Equal(t, float64(1.5), data["x"])
+				assert.Equal(t, uint64(42), data["n"])
+				assert.Equal(t, "1.5", data["s"])
+			})
+		}
+
+		origData := in.Data.(map[string]any)
+		assert.Equal(t, jsonv1.Number("1.5"), origData["x"])
+	})
+
+	t.Run("named_map_type", func(t *testing.T) {
+		type stateMap map[string]any
+		type wrapper struct {
+			Desired stateMap `cbor:"desired"`
+		}
+		in := wrapper{
+			Desired: stateMap{
+				"temp": jsonv1.Number("22.5"),
+				"cnt":  jsonv1.Number("3"),
+				"tag":  "22.5",
+			},
+		}
+		raw, err := c.Marshal(in)
+		require.NoError(t, err)
+
+		// Original named map must not be mutated.
+		assert.Equal(t, jsonv1.Number("22.5"), in.Desired["temp"])
+
+		var got map[string]any
+		require.NoError(t, c.Unmarshal(raw, &got))
+		desired, ok := got["desired"].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, float64(22.5), desired["temp"])
+		assert.Equal(t, uint64(3), desired["cnt"])
+		assert.Equal(t, "22.5", desired["tag"])
+	})
 }

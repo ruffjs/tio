@@ -390,7 +390,7 @@
     "connectClientConfirm": "当前没有已连接的匹配客户端，是否连接第一个匹配的客户端？",
     "subscribeSuggestedAfterConnect": "连接成功后会自动订阅所有推荐主题。",
     "create": "创建",
-    "cborHint": "当前使用 CBOR 编码，Web MQTT 客户端仅发送文本/JSON，设备或服务端可能无法解码。",
+    "cborHint": "当前使用 CBOR 编码，编辑器输入 JSON 会自动编码为 CBOR 二进制发送，收到 CBOR 消息也会自动解码显示。",
     "suggestedTemplates": "建议主题模板"
   },
   "login": {

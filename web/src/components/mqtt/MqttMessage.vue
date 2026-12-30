@@ -14,8 +14,23 @@
               <span class="mqtt-message-meta-label qos">{{ $t('mqtt.qos') }}:</span>
               <span class="mqtt-message-meta-value retain">{{ message.qos }}</span>
               <span v-if="message.retain" class="mqtt-message-meta-label retain">{{ $t('mqtt.retained') }}</span>
+              <button
+                v-if="message.encoding === 'cbor'"
+                type="button"
+                class="mqtt-cbor-badge"
+                :class="{ 'is-hex': hexModeIds.has(message.id) }"
+                :disabled="!message.rawHex"
+                @click="toggleHex(message.id)"
+              >
+                CBOR · {{ message.byteLength }}B<template v-if="message.rawHex"> · {{ hexModeIds.has(message.id) ? 'JSON' : 'HEX' }}</template>
+              </button>
             </div>
-            <div class="mqtt-message-data">{{ String(message.payload) }}</div>
+            <div
+              class="mqtt-message-data"
+              :class="{ 'is-mono': message.encoding === 'cbor' }"
+            >
+              {{ formatMessagePayload(message) }}
+            </div>
           </div>
           <div class="mqtt-message-time">{{ message.createAt }}</div>
         </div>
@@ -103,7 +118,27 @@ const messages = computed(() => {
   }
   return [];
 });
+const hexModeIds = ref(new Set());
+const toggleHex = (id) => {
+  if (!id) return;
+  const next = new Set(hexModeIds.value);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  hexModeIds.value = next;
+};
+const formatMessagePayload = (message) => {
+  if (
+    message.encoding === "cbor" &&
+    hexModeIds.value.has(message.id) &&
+    message.rawHex
+  ) {
+    return message.rawHex;
+  }
+  return String(message.payload);
+};
+
 const handleClearMessages = () => {
+  hexModeIds.value = new Set();
   clearMessages(selectedConn.value.config);
 };
 const switchTeleport = (toGlobal = false) => {
@@ -196,6 +231,29 @@ onUnmounted(() => {
           .mqtt-message-meta-value {
             font-weight: 400;
           }
+          .mqtt-cbor-badge {
+            margin-left: 12px;
+            padding: 1px 6px;
+            border: 1px solid var(--tio-border);
+            border-radius: 999px;
+            background: var(--tio-accent-soft);
+            color: var(--tio-link);
+            font-family: var(--tio-mono);
+            font-size: 10.5px;
+            font-weight: 600;
+            line-height: 1.4;
+            cursor: pointer;
+
+            &.is-hex {
+              background: var(--tio-surface);
+              color: var(--tio-text-strong);
+            }
+
+            &:disabled {
+              cursor: default;
+              opacity: 0.8;
+            }
+          }
         }
 
         .mqtt-message-data {
@@ -204,6 +262,13 @@ onUnmounted(() => {
           word-break: break-word;
           word-wrap: break-word;
           overflow: hidden;
+
+          &.is-mono {
+            font-family: var(--tio-mono);
+            font-size: 12px;
+            line-height: 1.45;
+            white-space: pre-wrap;
+          }
         }
       }
       .mqtt-message-time {

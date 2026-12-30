@@ -386,7 +386,7 @@
     "connectClientConfirm": "No connected matching client yet, would you like to connect the first one of matching clients?",
     "subscribeSuggestedAfterConnect": "It will subscribe all suggested topics after connected.",
     "create": "Create",
-    "cborHint": "CBOR encoding is active; the web MQTT client only sends text/JSON payloads.",
+    "cborHint": "CBOR encoding is active: JSON input is automatically encoded as CBOR binary, and incoming CBOR messages are decoded automatically.",
     "suggestedTemplates": "Suggested Topic Templates"
   },
   "login": {

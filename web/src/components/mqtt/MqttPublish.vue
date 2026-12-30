@@ -129,7 +129,7 @@ import { useI18n } from 'vue-i18n';
 const store = useStore();
 const { t } = useI18n();
 
-const payloadOptions = ["Plaintext", "Base64", "JSON", "Hex"];
+const payloadOptions = ["JSON", "CBOR", "Plaintext", "Base64", "Hex"];
 const emit = defineEmits(["publish"]);
 const props = defineProps({
   connConfig: {
@@ -216,11 +216,12 @@ const handleSelectTopic = ({ topic, paytype, payload }) => {
   form.topic = topic;
   form.payload = payload;
   if (paytype) {
-    payloadType.value = paytype;
-    if (paytype === "JSON") {
+    if (paytype === "JSON" && effectiveEncoding.value === "cbor") {
+      payloadType.value = "CBOR";
       payloadLang.value = "json";
     } else {
-      payloadLang.value = "plaintext";
+      payloadType.value = paytype;
+      payloadLang.value = paytype === "JSON" || paytype === "CBOR" ? "json" : "plaintext";
     }
   }
 };
@@ -264,7 +265,7 @@ watch(
   () => {
     if (props.paytype) {
       payloadType.value = props.paytype;
-      if (props.paytype === "JSON") {
+      if (props.paytype === "JSON" || props.paytype === "CBOR") {
         payloadLang.value = "json";
         form.payload = props.payload || "{}";
       } else {
@@ -272,14 +273,20 @@ watch(
         form.payload = props.payload || "";
       }
     } else {
-      payloadType.value = "JSON";
+      payloadType.value = effectiveEncoding.value === "cbor" ? "CBOR" : "JSON";
+      payloadLang.value = "json";
       form.payload = props.payload || "{}";
     }
   },
   { deep: true, immediate: true }
 );
+watch([effectiveEncoding, () => props.connConfig?.id], () => {
+  if (!props.paytype) {
+    payloadType.value = effectiveEncoding.value === "cbor" ? "CBOR" : "JSON";
+  }
+});
 watch(payloadType, () => {
-  if (payloadType.value === "JSON") {
+  if (payloadType.value === "JSON" || payloadType.value === "CBOR") {
     payloadLang.value = "json";
   } else {
     payloadLang.value = "plaintext";
@@ -384,8 +391,8 @@ watch(
     padding: 4px 8px;
     border-top: 1px solid var(--tio-border);
     border-bottom: 1px solid var(--tio-border);
-    background: var(--tio-warning-soft);
-    color: var(--tio-warning);
+    background: var(--tio-accent-soft);
+    color: var(--tio-text);
     font-size: 11.5px;
     line-height: 1.4;
   }
