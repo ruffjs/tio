@@ -43,21 +43,23 @@ type sysVarzFullEnvelope struct {
 		ID   string `json:"id"`
 	} `json:"server"`
 	Data struct {
-		ID             string  `json:"server_id"`
-		Name           string  `json:"server_name"`
-		Version        string  `json:"version"`
-		Connections    int     `json:"connections"`
-		Subscriptions  uint32  `json:"subscriptions"`
-		Mem            int64                `json:"mem"`
-		CPU            float64              `json:"cpu"`
-		Cores          int                  `json:"cores"`
-		Uptime         string               `json:"uptime"`
-		SlowConsumers  int64                `json:"slow_consumers"`
-		JetStream      server.JetStreamVarz `json:"jetstream"`
-		InClientMsgs   int64                `json:"in_client_msgs"`
-		OutClientMsgs  int64   `json:"out_client_msgs"`
-		InClientBytes  int64   `json:"in_client_bytes"`
-		OutClientBytes int64   `json:"out_client_bytes"`
+		ID            string  `json:"server_id"`
+		Name          string  `json:"server_name"`
+		Version       string  `json:"version"`
+		Connections   int     `json:"connections"`
+		Subscriptions uint32  `json:"subscriptions"`
+		Mem           int64   `json:"mem"`
+		CPU           float64 `json:"cpu"`
+		Cores         int     `json:"cores"`
+		Uptime        string  `json:"uptime"`
+		SlowConsumers int64   `json:"slow_consumers"`
+		JetStream     struct {
+			Stats *server.JetStreamStats `json:"stats"`
+		} `json:"jetstream"`
+		InClientMsgs   int64 `json:"in_client_msgs"`
+		OutClientMsgs  int64 `json:"out_client_msgs"`
+		InClientBytes  int64 `json:"in_client_bytes"`
+		OutClientBytes int64 `json:"out_client_bytes"`
 	} `json:"data"`
 }
 
@@ -172,7 +174,7 @@ func sysPingVarz(ctx context.Context, sys *nats.Conn) ([]*server.Varz, error) {
 			Cores:          env.Data.Cores,
 			Uptime:         env.Data.Uptime,
 			SlowConsumers:  env.Data.SlowConsumers,
-			JetStream:      env.Data.JetStream,
+			JetStream:      server.JetStreamVarz{Stats: env.Data.JetStream.Stats},
 			InClientMsgs:   env.Data.InClientMsgs,
 			OutClientMsgs:  env.Data.OutClientMsgs,
 			InClientBytes:  env.Data.InClientBytes,
